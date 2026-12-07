@@ -22,6 +22,7 @@ type NormalizedTool struct {
 	IsError    bool
 	Locations  []acp.ToolLocation
 	Diff       *NormalizedToolDiff
+	Diffs      []NormalizedToolDiff
 }
 
 var (
@@ -222,10 +223,21 @@ func NormalizeToolUpdate(rec map[string]any) NormalizedTool {
 	locations := extractLocations(rec["locations"])
 
 	var rawInput map[string]any
+	var hadToolSummaryOnly bool
 	for _, k := range []string{"rawInput", "input", "arguments"} {
 		if m, ok := rec[k].(map[string]any); ok {
+			_, hasSummary := m["toolSummary"]
+			_, hasDesc := m["description"]
+			_, hasDescCap := m["Description"]
+			hadToolSummaryOnly = hasSummary && !hasDesc && !hasDescCap
 			rawInput = NormalizeToolInput(m)
 			break
+		}
+	}
+	if rawInput != nil && (strings.HasPrefix(toolName, "mcp__") || toolName == "mcp_call") {
+		delete(rawInput, "toolSummary")
+		if hadToolSummaryOnly {
+			delete(rawInput, "description")
 		}
 	}
 	if (rawInput == nil || strings.TrimSpace(stringVal(rawInput["path"])) == "") && len(locations) > 0 {
@@ -288,7 +300,12 @@ func NormalizeToolUpdate(rec map[string]any) NormalizedTool {
 		}
 	}
 	rawOutput, hasOut := formatRawOutput(outSrc)
-	diff := extractToolDiff(rec["content"], locations, rawInput)
+	diffs := extractToolDiffs(rec["content"], locations, rawInput)
+	var firstDiff *NormalizedToolDiff
+	if len(diffs) > 0 {
+		cp := diffs[0]
+		firstDiff = &cp
+	}
 	statusLower := strings.ToLower(strings.TrimSpace(status))
 	isErr := rec["isError"] == true || statusLower == "failed" || statusLower == "error" || statusLower == "cancelled" || statusLower == "canceled"
 	if m, ok := outSrc.(map[string]any); ok {
@@ -315,7 +332,8 @@ func NormalizeToolUpdate(rec map[string]any) NormalizedTool {
 		Status:     status,
 		IsError:    isErr,
 		Locations:  locations,
-		Diff:       diff,
+		Diff:       firstDiff,
+		Diffs:      diffs,
 	}
 }
 

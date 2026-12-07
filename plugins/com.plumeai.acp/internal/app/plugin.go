@@ -20,7 +20,7 @@ import (
 
 const (
 	PluginID      = "com.plumeai.acp"
-	PluginVersion = "0.1.0"
+	PluginVersion = "0.1.1"
 
 	versionSuccessTTL = 60 * time.Second
 	versionFailureTTL = 10 * time.Second
@@ -28,11 +28,13 @@ const (
 
 // Options 允许测试覆写连接池空闲超时或探测等待时长。
 type Options struct {
-	IdleTimeout  time.Duration
-	CommandsWait time.Duration
-	UsageWait    time.Duration
-	UsageTimeout time.Duration
-	TitleTimeout time.Duration
+	IdleTimeout           time.Duration
+	CommandsWait          time.Duration
+	UsageWait             time.Duration
+	UsageTimeout          time.Duration
+	TitleTimeout          time.Duration
+	MCPReadyWait          time.Duration
+	ChildObserverInterval time.Duration
 }
 
 type activeTurnRecord struct {
@@ -47,8 +49,9 @@ type activeTurnRecord struct {
 	cancel          context.CancelFunc
 	interactCtx     context.Context
 	interactCancel  context.CancelFunc
+	promptCtx       context.Context
+	flight          *turnFlight
 	cancelOnce      sync.Once
-	steerWG         sync.WaitGroup
 	mu              sync.Mutex
 	cancelRequested bool
 	closed          bool

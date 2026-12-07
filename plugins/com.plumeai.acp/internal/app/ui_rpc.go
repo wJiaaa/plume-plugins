@@ -20,6 +20,7 @@ type saveSettingsInput struct {
 	OverridePath      string
 	SandboxMode       string
 	PermissionPolicy  string
+	AutoTitleMode     string
 	ExtraBlockedRoots any
 }
 
@@ -57,6 +58,7 @@ func (p *Plugin) handleUIRPC(ctx context.Context, req pluginapi.UIRPCRequest, ho
 			OverridePath:      cur.OverridePath,
 			SandboxMode:       cur.SandboxMode,
 			PermissionPolicy:  cur.PermissionPolicy,
+			AutoTitleMode:     cur.AutoTitleMode,
 			ExtraBlockedRoots: cur.ExtraBlockedRoots,
 		}
 		if v, ok := firstPresent(args, "overridePath", SettingKeyOverridePath); ok {
@@ -72,6 +74,11 @@ func (p *Plugin) handleUIRPC(ctx context.Context, req pluginapi.UIRPCRequest, ho
 		if v, ok := firstPresent(args, "permissionPolicy", SettingKeyPermissionPolicy); ok {
 			if s, ok := v.(string); ok {
 				in.PermissionPolicy = s
+			}
+		}
+		if v, ok := firstPresent(args, "autoTitleMode", SettingKeyAutoTitleMode); ok {
+			if s, ok := v.(string); ok {
+				in.AutoTitleMode = s
 			}
 		}
 		if v, ok := firstPresent(args, "extraBlockedRoots", SettingKeyExtraBlockedRoots); ok {
@@ -157,6 +164,10 @@ func (p *Plugin) applySaveSettings(ctx context.Context, host *pluginsdk.Host, in
 	if err != nil {
 		return NormalizedSettings{}, 0, err
 	}
+	autoTitleMode, err := ValidateAutoTitleMode(in.AutoTitleMode)
+	if err != nil {
+		return NormalizedSettings{}, 0, err
+	}
 	roots, err := ParseExtraBlockedRootsInput(in.ExtraBlockedRoots)
 	if err != nil {
 		return NormalizedSettings{}, 0, err
@@ -166,6 +177,7 @@ func (p *Plugin) applySaveSettings(ctx context.Context, host *pluginsdk.Host, in
 		OverridePath:      overridePath,
 		SandboxMode:       sandboxMode,
 		PermissionPolicy:  policy,
+		AutoTitleMode:     autoTitleMode,
 		ExtraBlockedRoots: roots,
 	}
 	if err := PersistNormalizedSettings(ctx, host, next); err != nil {

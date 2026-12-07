@@ -18,6 +18,7 @@ import (
 const (
 	defaultVersionTimeout = 10 * time.Second
 	maxVersionOutputBytes = 64 * 1024
+	RecommendedMinVersion = "1.5.15"
 )
 
 // VersionCheckOptions 配置 agy 版本探测参数。
@@ -38,6 +39,7 @@ type VersionCheckResult struct {
 	ProtectedDirs []string `json:"protectedDirs,omitempty"`
 	Version       string   `json:"version,omitempty"`
 	Supported     bool     `json:"supported"`
+	Outdated      bool     `json:"outdated,omitempty"`
 	Error         string   `json:"error,omitempty"`
 }
 
@@ -166,6 +168,9 @@ func CheckVersion(ctx context.Context, opts VersionCheckOptions) (VersionCheckRe
 		return base, nil
 	}
 	base.Supported = true
+	if recCmp, recErr := CompareSemver(ver, RecommendedMinVersion); recErr == nil && recCmp < 0 {
+		base.Outdated = true
+	}
 	return base, nil
 }
 

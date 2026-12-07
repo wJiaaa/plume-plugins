@@ -20,7 +20,8 @@ const (
 	PromptBudgetBytes         = 176 * 1024
 	DiffMaxBytes              = 256 * 1024
 	DiffMaxJSONBytes          = 240 * 1024
-	DiscoveryTempDirEnvKey    = "AGY_DISCOVERY_TMP"
+	AgyAppDataAllowWriteDir   = "~/.gemini/antigravity-cli"
+	HostTempDirPlaceholder    = "${PLUME_TEMP_DIR}"
 )
 
 var (
@@ -45,15 +46,16 @@ var DefaultDialect = Dialect{}
 
 // LaunchOptions 配置 agy 受控子进程启动选项。
 type LaunchOptions struct {
-	OverridePath   string
-	CWDMode        string
-	SandboxMode    string
-	AllowWriteDirs []string
-	ExtraArgs      []string
-	Env            map[string]string
-	TempDir        bool
-	TempDirEnvKey  string
-	GeminiDir      string
+	OverridePath     string
+	CWDMode          string
+	SandboxMode      string
+	AllowWriteDirs   []string
+	ExtraArgs        []string
+	Env              map[string]string
+	TempDir          bool
+	TempDirEnvKey    string
+	TempDirSeedFiles []acp.TempDirSeedFile
+	GeminiDir        string
 }
 
 // SanitizeLaunchArgs 剥离绕过审批的高危参数及含 NUL 的非法项。
@@ -138,11 +140,10 @@ func BuildLaunchSpec(opts LaunchOptions) acp.LaunchSpec {
 	}
 	if opts.TempDir {
 		spec.TempDir = true
-		key := strings.TrimSpace(opts.TempDirEnvKey)
-		if key == "" {
-			key = DiscoveryTempDirEnvKey
+		spec.TempDirEnvKey = strings.TrimSpace(opts.TempDirEnvKey)
+		if len(opts.TempDirSeedFiles) > 0 {
+			spec.TempDirSeedFiles = append([]acp.TempDirSeedFile(nil), opts.TempDirSeedFiles...)
 		}
-		spec.TempDirEnvKey = key
 	}
 	return spec
 }
@@ -276,6 +277,9 @@ func (Dialect) DetectProtocolVersion(initResult acp.InitializeResult) int {
 	}
 	if numVer < 2 {
 		return 1
+	}
+	if len(initResult.Info) > 0 {
+		return 2
 	}
 	caps := initResult.AgentCapabilities
 	sessionCaps, _ := caps["sessionCapabilities"].(map[string]any)

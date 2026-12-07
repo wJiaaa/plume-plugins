@@ -19,14 +19,6 @@ import (
 
 const maxStreamBufBytes = pluginapi.MaxPayloadBytes + 4096
 
-type trackedToolCall struct {
-	toolName   string
-	rawInput   map[string]any
-	started    bool
-	done       bool
-	lastOutput string
-}
-
 type turnStreamState struct {
 	ctx              context.Context
 	interactCtx      context.Context
@@ -41,15 +33,19 @@ type turnStreamState struct {
 	textBuf           strings.Builder
 	thinkingBuf       strings.Builder
 	compactDraft      strings.Builder
+	noticeBuf         strings.Builder
 	tools             map[string]*trackedToolCall
 	planSeq           int
 	currentMode       string
 	peakContextTokens int
+	lastUsedTokens    int
 	compacted         bool
 	poisoned          bool
 	fatalNoticeErr    string
 	verificationReq   bool
 	verificationURL   string
+	verNoticeOffset   int
+	hasVerOffset      bool
 }
 
 func newTurnStreamState(ctx context.Context, run pluginsdk.EngineTurnRun, dialect antigravity.Dialect, evalCtx acp.PermissionEvalContext) *turnStreamState {
@@ -65,6 +61,10 @@ func newTurnStreamState(ctx context.Context, run pluginsdk.EngineTurnRun, dialec
 		OnStart: func(toolCallID, toolName string, toolInput map[string]any) {
 			rawIn, _ := json.Marshal(toolInput)
 			st.emit(pluginapi.EngineTurnEvent{Kind: "tool_use_start", ToolCallID: toolCallID, ToolName: toolName})
+			st.emit(pluginapi.EngineTurnEvent{Kind: "tool_start", ToolCallID: toolCallID, ToolName: toolName, ToolInput: rawIn})
+		},
+		OnUpdateStart: func(toolCallID, toolName string, toolInput map[string]any) {
+			rawIn, _ := json.Marshal(toolInput)
 			st.emit(pluginapi.EngineTurnEvent{Kind: "tool_start", ToolCallID: toolCallID, ToolName: toolName, ToolInput: rawIn})
 		},
 		OnDelta: func(toolCallID, delta string) {
@@ -104,8 +104,24 @@ func (s *turnStreamState) wasCompacted() bool {
 	return s.compacted
 }
 
-func (s *turnStreamState) finishAll() { s.subagent.FinishAll() }
-func (s *turnStreamState) dispose()   { s.subagent.Dispose() }
+func (s *turnStreamState) finishAll() {
+	s.flushNoticeBuffer()
+	s.subagent.FinishAll()
+}
+func (s *turnStreamState) dispose() { s.subagent.Dispose() }
+
+// insertSteerBoundary 在原 prompt 让出并晋升并发引导 prompt 时插入可见段落分隔，防止两段正文黏连。
+func (s *turnStreamState) insertSteerBoundary() {
+	s.mu.Lock()
+	needSep := s.textBuf.Len() > 0 && !strings.HasSuffix(s.textBuf.String(), "\n")
+	if needSep {
+		appendBounded(&s.textBuf, "\n\n")
+	}
+	s.mu.Unlock()
+	if needSep {
+		s.emit(pluginapi.EngineTurnEvent{Kind: "text", Text: "\n\n"})
+	}
+}
 
 func (s *turnStreamState) text() string {
 	s.mu.Lock()
@@ -125,27 +141,44 @@ func (s *turnStreamState) peakTokens() int {
 	return s.peakContextTokens
 }
 
+func (s *turnStreamState) latestUsedTokens() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.lastUsedTokens
+}
+
 func (s *turnStreamState) fatalError() string {
+	s.flushNoticeBuffer()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.fatalNoticeErr
 }
 
 func (s *turnStreamState) clearFatalError() {
+	s.flushNoticeBuffer()
 	s.mu.Lock()
 	s.fatalNoticeErr = ""
 	s.verificationReq = false
+	s.verificationURL = ""
+	if s.hasVerOffset && s.verNoticeOffset >= 0 && s.verNoticeOffset <= s.textBuf.Len() {
+		kept := s.textBuf.String()[:s.verNoticeOffset]
+		s.textBuf.Reset()
+		s.textBuf.WriteString(kept)
+	}
+	s.hasVerOffset = false
+	s.verNoticeOffset = 0
 	s.mu.Unlock()
 }
 
 func (s *turnStreamState) isPoisoned(err error) bool {
+	s.flushNoticeBuffer()
 	s.mu.Lock()
 	p := s.poisoned
 	s.mu.Unlock()
 	if p {
 		return true
 	}
-	return err != nil && antigravity.IsSessionPoisoned(err.Error())
+	return err != nil && (antigravity.IsSessionPoisoned(err.Error()) || antigravity.IsSessionLostError(err.Error()))
 }
 
 func (s *turnStreamState) pendingReinject(wasPending, consumed bool) bool {
@@ -162,6 +195,7 @@ func (s *turnStreamState) pendingReinject(wasPending, consumed bool) bool {
 }
 
 func (s *turnStreamState) verificationChallenge(err error) (string, bool) {
+	s.flushNoticeBuffer()
 	s.mu.Lock()
 	req := s.verificationReq
 	url := s.verificationURL
@@ -178,6 +212,10 @@ func (s *turnStreamState) verificationChallenge(err error) (string, bool) {
 		}
 	}
 	return url, req
+}
+
+func (s *turnStreamState) handleChildObserverEvent(payload map[string]any) {
+	s.subagent.HandleChildUpdate(payload)
 }
 
 func (s *turnStreamState) handleNotification(method string, params json.RawMessage) {
@@ -244,6 +282,43 @@ func (s *turnStreamState) handleMessageChunk(txt string) {
 	if txt == "" {
 		return
 	}
+	s.mu.Lock()
+	buffering := s.noticeBuf.Len() > 0
+	if !buffering && !antigravity.MayStartNoticeChunk(txt) {
+		appendBounded(&s.textBuf, txt)
+		s.mu.Unlock()
+		s.emit(pluginapi.EngineTurnEvent{Kind: "text", Text: txt})
+		return
+	}
+	s.noticeBuf.WriteString(txt)
+	shouldFlush := strings.Contains(txt, "\n") || s.noticeBuf.Len() >= antigravity.MaxNoticeBufferBytes
+	var flushed string
+	if shouldFlush {
+		flushed = s.noticeBuf.String()
+		s.noticeBuf.Reset()
+	}
+	s.mu.Unlock()
+	if shouldFlush {
+		s.dispatchNoticeOrText(flushed)
+	}
+}
+
+func (s *turnStreamState) flushNoticeBuffer() {
+	s.mu.Lock()
+	if s.noticeBuf.Len() == 0 {
+		s.mu.Unlock()
+		return
+	}
+	flushed := s.noticeBuf.String()
+	s.noticeBuf.Reset()
+	s.mu.Unlock()
+	s.dispatchNoticeOrText(flushed)
+}
+
+func (s *turnStreamState) dispatchNoticeOrText(txt string) {
+	if txt == "" {
+		return
+	}
 	if retry := antigravity.ParseRetryNotice(txt); retry != nil {
 		s.emit(pluginapi.EngineTurnEvent{
 			Kind:         "retry",
@@ -254,114 +329,34 @@ func (s *turnStreamState) handleMessageChunk(txt string) {
 		return
 	}
 	if notice := antigravity.ParseErrorOrQuotaNotice(txt); notice != nil {
+		safe := antigravity.RedactVerificationTokens(txt)
 		s.mu.Lock()
-		if notice.PoisonSession {
+		if notice.PoisonSession || antigravity.IsSessionLostError(txt) {
 			s.poisoned = true
 		}
 		if notice.FatalTurnError && notice.Message != "" {
 			s.fatalNoticeErr = notice.Message
 		}
 		if notice.IsVerificationRequired {
+			if !s.hasVerOffset {
+				s.verNoticeOffset = s.textBuf.Len()
+				s.hasVerOffset = true
+			}
 			s.verificationReq = true
 			if notice.VerificationURL != "" {
 				s.verificationURL = notice.VerificationURL
 			}
 		}
-		s.mu.Unlock()
-		safe := antigravity.RedactVerificationTokens(txt)
-		s.mu.Lock()
 		appendBounded(&s.textBuf, safe)
 		s.mu.Unlock()
 		s.emit(pluginapi.EngineTurnEvent{Kind: "text", Text: safe})
 		return
 	}
+	safe := antigravity.RedactVerificationTokens(txt)
 	s.mu.Lock()
-	appendBounded(&s.textBuf, txt)
+	appendBounded(&s.textBuf, safe)
 	s.mu.Unlock()
-	s.emit(pluginapi.EngineTurnEvent{Kind: "text", Text: txt})
-}
-
-func (s *turnStreamState) handleToolEvent(upd acp.RawSessionUpdate) {
-	rawID := strings.TrimSpace(strField(upd, "toolCallId", "id"))
-	if rawID == "" {
-		return
-	}
-	if !antigravity.ShouldIncludeToolCall(rawID) {
-		s.subagent.HandleRelayedToolUpdate(upd)
-		return
-	}
-
-	norm := antigravity.NormalizeToolUpdate(upd)
-	s.mu.Lock()
-	tc := s.tools[rawID]
-	if tc == nil {
-		tc = &trackedToolCall{toolName: norm.ToolName, rawInput: map[string]any{}}
-		s.tools[rawID] = tc
-	}
-	if norm.ToolName != "" && (tc.toolName == "" || tc.toolName == "tool" || tc.toolName == "other") {
-		tc.toolName = norm.ToolName
-	}
-	prevPath, _ := tc.rawInput["path"].(string)
-	if len(norm.RawInput) > 0 {
-		for k, v := range norm.RawInput {
-			tc.rawInput[k] = v
-		}
-	}
-	nextPath, _ := tc.rawInput["path"].(string)
-	pathNewlyNamed := tc.started && !tc.done && strings.TrimSpace(prevPath) == "" && strings.TrimSpace(nextPath) != ""
-	needStart := !tc.started
-	if needStart {
-		tc.started = true
-	}
-	toolName := tc.toolName
-	inputCopy := make(map[string]any, len(tc.rawInput))
-	for k, v := range tc.rawInput {
-		inputCopy[k] = v
-	}
-	statusLower := strings.ToLower(strings.TrimSpace(norm.Status))
-	isTerminal := statusLower == "completed" || statusLower == "failed" || statusLower == "error" || statusLower == "cancelled" || statusLower == "canceled"
-	needDone := isTerminal && !tc.done
-	if needDone {
-		tc.done = true
-	}
-	var delta string
-	if !isTerminal && norm.HasOutput && norm.RawOutput != "" && norm.RawOutput != tc.lastOutput {
-		if tc.lastOutput != "" && strings.HasPrefix(norm.RawOutput, tc.lastOutput) {
-			delta = norm.RawOutput[len(tc.lastOutput):]
-		} else {
-			delta = norm.RawOutput
-		}
-		tc.lastOutput = norm.RawOutput
-	}
-	s.mu.Unlock()
-
-	rawIn, _ := json.Marshal(inputCopy)
-	if needStart {
-		s.emit(pluginapi.EngineTurnEvent{Kind: "tool_use_start", ToolCallID: rawID, ToolName: toolName})
-		s.emit(pluginapi.EngineTurnEvent{Kind: "tool_start", ToolCallID: rawID, ToolName: toolName, ToolInput: rawIn})
-	} else if pathNewlyNamed && !needDone {
-		// 中间仅带 locations 的 tool_call_update 补全了文件路径时，立刻刷新运行中工具行的目标文件展示。
-		s.emit(pluginapi.EngineTurnEvent{Kind: "tool_start", ToolCallID: rawID, ToolName: toolName, ToolInput: rawIn})
-	}
-	if delta != "" {
-		s.emit(pluginapi.EngineTurnEvent{Kind: "tool_output_delta", ToolCallID: rawID, ToolName: toolName, ToolOutput: delta})
-	}
-	if needDone {
-		ev := pluginapi.EngineTurnEvent{
-			Kind:       "tool_done",
-			ToolCallID: rawID,
-			ToolName:   toolName,
-			ToolInput:  rawIn,
-			ToolOutput: norm.RawOutput,
-			IsError:    norm.IsError,
-		}
-		if norm.Diff != nil {
-			ev.DiffPath = norm.Diff.Path
-			ev.DiffOld = norm.Diff.OldText
-			ev.DiffNew = norm.Diff.NewText
-		}
-		s.emit(ev)
-	}
+	s.emit(pluginapi.EngineTurnEvent{Kind: "text", Text: safe})
 }
 
 func (s *turnStreamState) handleUsageUpdate(upd acp.RawSessionUpdate) {
@@ -374,6 +369,9 @@ func (s *turnStreamState) handleUsageUpdate(upd acp.RawSessionUpdate) {
 		return
 	}
 	s.mu.Lock()
+	if used > 0 {
+		s.lastUsedTokens = used
+	}
 	if s.peakContextTokens > 0 && used > 0 && used*2 < s.peakContextTokens {
 		s.compacted = true
 		s.peakContextTokens = used

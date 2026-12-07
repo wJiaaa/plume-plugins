@@ -25,6 +25,7 @@ const (
 	FieldOverridePath      = "override_path"
 	FieldSandboxMode       = "sandbox_mode"
 	FieldPermissionPolicy  = "permission_policy"
+	FieldAutoTitleMode     = "auto_title_mode"
 	FieldExtraBlockedRoots = "extra_blocked_roots"
 
 	maxDisplayModels       = 16
@@ -36,6 +37,7 @@ type SettingsFormValues struct {
 	OverridePath      string
 	SandboxMode       string
 	PermissionPolicy  string
+	AutoTitleMode     string
 	ExtraBlockedRoots string
 }
 
@@ -108,6 +110,13 @@ func buildPreambleSection(m uiMessages, st NativeSettingsState) []uischema.Node 
 			Title: m.cliStatusErrTitle,
 			Text:  sanitizeText(cliErr, m.cliCheckHint),
 		})
+	} else if st.CLI.Found && st.CLI.Supported && st.CLI.Outdated {
+		nodes = append(nodes, uischema.Node{
+			Kind:  uischema.NodeCallout,
+			Tone:  uischema.ToneWarning,
+			Title: m.cliOutdatedTitle,
+			Text:  sanitizeText(fmt.Sprintf(m.cliOutdatedTextFmt, st.CLI.Version, antigravity.RecommendedMinVersion), m.cliCheckHint),
+		})
 	}
 	if warn := strings.TrimSpace(st.SSHWarning); warn != "" {
 		if !strings.Contains(warn, "`") {
@@ -174,7 +183,7 @@ func buildCLIKPINode(m uiMessages, st NativeSettingsState) uischema.Node {
 			val = m.kpiCLIOld
 		}
 		switch {
-		case !st.CLI.Supported || strings.TrimSpace(st.AuthWarning) != "":
+		case !st.CLI.Supported || st.CLI.Outdated || strings.TrimSpace(st.AuthWarning) != "":
 			tone = uischema.ToneWarning
 		default:
 			tone = uischema.ToneSuccess
@@ -199,7 +208,7 @@ func buildUsageKPINode(m uiMessages, st NativeSettingsState) uischema.Node {
 		val = m.kpiQuotaBroken
 		tone = uischema.ToneWarning
 	case st.UsageSnapshot != nil && len(st.UsageSnapshot.Windows) > 0:
-		w := st.UsageSnapshot.Windows[0]
+		w := pickMostConstrainedWindow(st.UsageSnapshot.Windows)
 		rem := clampPercentValue(w.RemainingPercent)
 		group := localizeGroupName(m, w.Group)
 		if group != "" {
@@ -360,4 +369,14 @@ func kpiToneForRemaining(remPct float64) uischema.Tone {
 	default:
 		return uischema.ToneSuccess
 	}
+}
+
+func pickMostConstrainedWindow(windows []quota.UsageWindow) quota.UsageWindow {
+	best := windows[0]
+	for _, w := range windows[1:] {
+		if w.RemainingPercent < best.RemainingPercent {
+			best = w
+		}
+	}
+	return best
 }

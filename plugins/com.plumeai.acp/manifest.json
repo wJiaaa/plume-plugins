@@ -1,7 +1,7 @@
 {
   "manifestVersion": 2,
   "id": "com.plumeai.acp",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "displayName": "Antigravity (ACP)",
   "description": "独立外部 ACP 协议执行引擎插件，安全接入本机 Antigravity (agy) CLI。",
   "api": {
@@ -167,6 +167,22 @@
           "zh": "管理任务"
         },
         "targetExpr": "args.Action"
+      }
+    },
+    {
+      "kind": "tool_line",
+      "id": "acp-tool-swarm",
+      "title": "Swarm",
+      "tools": [
+        "swarm"
+      ],
+      "toolLine": {
+        "tool": "swarm",
+        "verb": "Swarm",
+        "verbByLang": {
+          "zh": "协作集群"
+        },
+        "targetExpr": "args.action"
       }
     }
   ],

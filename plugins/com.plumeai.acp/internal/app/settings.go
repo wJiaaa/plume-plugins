@@ -21,12 +21,16 @@ const (
 	SettingKeyOverridePath      = "override_path"
 	SettingKeySandboxMode       = "sandbox_mode"
 	SettingKeyPermissionPolicy  = "permission_policy"
+	SettingKeyAutoTitleMode     = "auto_title_mode"
 	SettingKeyExtraBlockedRoots = "extra_blocked_roots"
 
 	StoreKeyUsageSnapshot   = "usage_snapshot"
 	SessionKeyACPSession    = "acp_session"
 	DefaultSandboxMode      = "workspace-write"
 	DefaultPermissionPolicy = "follow"
+	AutoTitleModeNativeOnly = "native_only"
+	AutoTitleModeDedicated  = "dedicated"
+	DefaultAutoTitleMode    = AutoTitleModeNativeOnly
 )
 
 // NormalizedSettings 描述校验归一化后的插件设置快照。
@@ -34,6 +38,7 @@ type NormalizedSettings struct {
 	OverridePath      string   `json:"overridePath"`
 	SandboxMode       string   `json:"sandboxMode"`
 	PermissionPolicy  string   `json:"permissionPolicy"`
+	AutoTitleMode     string   `json:"autoTitleMode"`
 	ExtraBlockedRoots []string `json:"extraBlockedRoots"`
 }
 
@@ -85,6 +90,20 @@ func ValidatePermissionPolicy(raw string) (string, error) {
 	}
 }
 
+// ValidateAutoTitleMode 校验首轮自动标题策略（native_only / dedicated）。
+func ValidateAutoTitleMode(raw string) (string, error) {
+	v := strings.TrimSpace(raw)
+	if v == "" {
+		return DefaultAutoTitleMode, nil
+	}
+	switch v {
+	case AutoTitleModeNativeOnly, AutoTitleModeDedicated:
+		return v, nil
+	default:
+		return "", fmt.Errorf("不支持的自动标题模式 %q（可选 native_only / dedicated）。", v)
+	}
+}
+
 // ParseExtraBlockedRootsInput 支持字符串切片或按换行分隔的文本输入并逐条强校验绝对路径。
 func ParseExtraBlockedRootsInput(raw any) ([]string, error) {
 	var lines []string
@@ -128,11 +147,12 @@ func ParseExtraBlockedRootsInput(raw any) ([]string, error) {
 	return out, nil
 }
 
-// LoadNormalizedSettings 从宿主 settings 单次读取全部设置（回退逐键读取）并容错归一化四项配置。
+// LoadNormalizedSettings 从宿主 settings 单次读取全部设置（回退逐键读取）并容错归一化五项配置。
 func LoadNormalizedSettings(ctx context.Context, host *pluginsdk.Host) NormalizedSettings {
 	out := NormalizedSettings{
 		SandboxMode:       DefaultSandboxMode,
 		PermissionPolicy:  DefaultPermissionPolicy,
+		AutoTitleMode:     DefaultAutoTitleMode,
 		ExtraBlockedRoots: []string{},
 	}
 	if host == nil {
@@ -142,8 +162,8 @@ func LoadNormalizedSettings(ctx context.Context, host *pluginsdk.Host) Normalize
 		return normalizeSettingsMap(all)
 	}
 	sc := host.Settings()
-	rawMap := make(map[string]json.RawMessage, 4)
-	for _, k := range []string{SettingKeyOverridePath, SettingKeySandboxMode, SettingKeyPermissionPolicy, SettingKeyExtraBlockedRoots} {
+	rawMap := make(map[string]json.RawMessage, 5)
+	for _, k := range []string{SettingKeyOverridePath, SettingKeySandboxMode, SettingKeyPermissionPolicy, SettingKeyAutoTitleMode, SettingKeyExtraBlockedRoots} {
 		if raw, found, err := sc.Get(ctx, k); err == nil && found && len(raw) > 0 {
 			rawMap[k] = raw
 		}
@@ -169,6 +189,7 @@ func normalizeSettingsMap(rawMap map[string]json.RawMessage) NormalizedSettings 
 	out := NormalizedSettings{
 		SandboxMode:       DefaultSandboxMode,
 		PermissionPolicy:  DefaultPermissionPolicy,
+		AutoTitleMode:     DefaultAutoTitleMode,
 		ExtraBlockedRoots: []string{},
 	}
 	readStr := func(keys ...string) string {
@@ -192,6 +213,9 @@ func normalizeSettingsMap(rawMap map[string]json.RawMessage) NormalizedSettings 
 	}
 	if v, err := ValidatePermissionPolicy(readStr(SettingKeyPermissionPolicy, "permissionPolicy")); err == nil {
 		out.PermissionPolicy = v
+	}
+	if v, err := ValidateAutoTitleMode(readStr(SettingKeyAutoTitleMode, "autoTitleMode")); err == nil {
+		out.AutoTitleMode = v
 	}
 	for _, k := range []string{SettingKeyExtraBlockedRoots, "extraBlockedRoots"} {
 		raw := rawMap[k]
@@ -236,7 +260,7 @@ func (p *Plugin) setCachedSettings(s NormalizedSettings) {
 	p.mu.Unlock()
 }
 
-// PersistNormalizedSettings 原子写入四项设置到宿主 settings.write。
+// PersistNormalizedSettings 原子写入五项设置到宿主 settings.write。
 func PersistNormalizedSettings(ctx context.Context, host *pluginsdk.Host, s NormalizedSettings) error {
 	sc := host.Settings()
 	if err := sc.Set(ctx, SettingKeyOverridePath, s.OverridePath); err != nil {
@@ -246,6 +270,9 @@ func PersistNormalizedSettings(ctx context.Context, host *pluginsdk.Host, s Norm
 		return err
 	}
 	if err := sc.Set(ctx, SettingKeyPermissionPolicy, s.PermissionPolicy); err != nil {
+		return err
+	}
+	if err := sc.Set(ctx, SettingKeyAutoTitleMode, s.AutoTitleMode); err != nil {
 		return err
 	}
 	return sc.Set(ctx, SettingKeyExtraBlockedRoots, strings.Join(s.ExtraBlockedRoots, "\n"))

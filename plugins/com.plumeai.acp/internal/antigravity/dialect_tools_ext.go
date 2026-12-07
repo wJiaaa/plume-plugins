@@ -1,4 +1,4 @@
-// dialect_tools_ext.go 实现 Diff 提取与双字节安全截断及后台工具保活判定。
+// dialect_tools_ext.go 实现 Diff 提取与双字节安全截断及 Shell 命令包装解包。
 package antigravity
 
 import (
@@ -23,16 +23,12 @@ type NormalizedToolDiff struct {
 }
 
 var (
-	backgroundCommandTools = map[string]bool{
-		"run_command": true, "bash": true, "shell": true, "execute_command": true, "exec_command": true,
-	}
-	bgOutputHintRe      = regexp.MustCompile(`(?i)running\s+in\s+(?:the\s+)?background|background\s+task`)
 	posixShellWrapperRe = regexp.MustCompile(`(?is)^(?:/usr/bin/env\s+)?(?:/(?:usr/)?(?:local/)?bin/)?(?:zsh|bash|sh|fish|dash|ksh|ash)\s+-[a-z]*c[a-z]*\s+(.+)$`)
 	cmdShellWrapperRe   = regexp.MustCompile(`(?is)^(?:[a-z]:\\[^\s]*\\)?cmd(?:\.exe)?(?:\s+/[a-z])*\s+/c\s+(.+)$`)
 	psShellWrapperRe    = regexp.MustCompile(`(?is)^(?:[a-z]:\\[^\s]*\\)?(?:pwsh|powershell)(?:\.exe)?(?:\s+(?:-[a-z]+(?:\s+[^\s-]+)?))*\s+-(?:command|c)\s+(.+)$`)
 )
 
-func extractToolDiff(content any, locs []acp.ToolLocation, rawInput map[string]any) *NormalizedToolDiff {
+func extractToolDiffs(content any, locs []acp.ToolLocation, rawInput map[string]any) []NormalizedToolDiff {
 	arr, ok := content.([]any)
 	if !ok || len(arr) == 0 {
 		return nil
@@ -43,6 +39,7 @@ func extractToolDiff(content any, locs []acp.ToolLocation, rawInput map[string]a
 	}
 	fbIn := strings.TrimSpace(stringVal(rawInput["path"]))
 
+	var out []NormalizedToolDiff
 	for _, item := range arr {
 		entry, ok := item.(map[string]any)
 		if !ok {
@@ -72,16 +69,73 @@ func extractToolDiff(content any, locs []acp.ToolLocation, rawInput map[string]a
 		if !hasOld && !hasNew {
 			continue
 		}
-		diff := &NormalizedToolDiff{Path: p, HasOld: hasOld, HasNew: hasNew}
+		diff := NormalizedToolDiff{Path: p, HasOld: hasOld, HasNew: hasNew}
 		if hasOld {
 			diff.OldText = TruncateDiffText(oldText, DiffMaxBytes, DiffMaxJSONBytes)
 		}
 		if hasNew {
 			diff.NewText = TruncateDiffText(newText, DiffMaxBytes, DiffMaxJSONBytes)
 		}
-		return diff
+		out = append(out, diff)
 	}
-	return nil
+	return out
+}
+
+// MergeToolDiffs 将同一工具产生的多块 Diff 合并为符合 v2.1 单 DiffPath 契约的主 Diff 与跨文件补充摘要。
+func MergeToolDiffs(diffs []NormalizedToolDiff) (*NormalizedToolDiff, string) {
+	if len(diffs) == 0 {
+		return nil, ""
+	}
+	if len(diffs) == 1 {
+		cp := diffs[0]
+		return &cp, ""
+	}
+	primaryPath := diffs[0].Path
+	var (
+		samePath  []NormalizedToolDiff
+		otherPath []NormalizedToolDiff
+	)
+	for _, d := range diffs {
+		if d.Path == primaryPath {
+			samePath = append(samePath, d)
+		} else {
+			otherPath = append(otherPath, d)
+		}
+	}
+	primary := samePath[0]
+	if len(samePath) > 1 {
+		var oldParts, newParts []string
+		for i, d := range samePath {
+			hdr := fmt.Sprintf("--- hunk %d ---\n", i+1)
+			oldParts = append(oldParts, hdr+d.OldText)
+			newParts = append(newParts, hdr+d.NewText)
+			primary.HasOld = primary.HasOld || d.HasOld
+			primary.HasNew = primary.HasNew || d.HasNew
+		}
+		primary.OldText = TruncateDiffText(strings.Join(oldParts, "\n"), DiffMaxBytes, DiffMaxJSONBytes)
+		primary.NewText = TruncateDiffText(strings.Join(newParts, "\n"), DiffMaxBytes, DiffMaxJSONBytes)
+	}
+	if len(otherPath) == 0 {
+		return &primary, ""
+	}
+	var b strings.Builder
+	b.WriteString("\n[其他修改文件 Diff]\n")
+	for _, d := range otherPath {
+		b.WriteString("File: ")
+		b.WriteString(d.Path)
+		b.WriteByte('\n')
+		if d.OldText != "" {
+			b.WriteString("- ")
+			b.WriteString(TruncateDiffText(d.OldText, 4096, 4096))
+			b.WriteByte('\n')
+		}
+		if d.NewText != "" {
+			b.WriteString("+ ")
+			b.WriteString(TruncateDiffText(d.NewText, 4096, 4096))
+			b.WriteByte('\n')
+		}
+	}
+	return &primary, strings.TrimSpace(b.String())
 }
 
 // TruncateDiffText 按 UTF-8 与 JSON 编码双字节预算安全截断 Diff 文本。
@@ -129,47 +183,6 @@ func jsonRuneBytes(r rune) int {
 		return 6
 	}
 	return utf8.RuneLen(r)
-}
-
-// KeepsTurnOpen 判定后台工具是否应延后结轮；强制排除 IsDaemon=true 与周期 CronExpression。
-func KeepsTurnOpen(toolName string, rawInput map[string]any, rawOutput string) bool {
-	trimmed := strings.TrimSpace(toolName)
-	if stripped, ok := stripRunToolPrefix(trimmed); ok {
-		trimmed = stripped
-	}
-	norm := strings.ToLower(trimmed)
-	if rawInput["IsDaemon"] == true || rawInput["is_daemon"] == true || rawInput["isDaemon"] == true {
-		return false
-	}
-	if norm == "schedule" {
-		cron := firstString(rawInput, "CronExpression", "cron_expression", "cronExpression")
-		if strings.TrimSpace(cron) != "" {
-			return false
-		}
-		for _, k := range []string{"DurationSeconds", "duration_seconds", "durationSeconds"} {
-			if rawInput[k] != nil {
-				n, ok := finiteFloat(rawInput[k])
-				return ok && n > 0
-			}
-		}
-		return true
-	}
-	explicitBG := rawInput["background"] == true || rawInput["Background"] == true ||
-		rawInput["run_in_background"] == true || rawInput["RunInBackground"] == true ||
-		rawInput["async"] == true || rawInput["Async"] == true ||
-		strings.EqualFold(firstString(rawInput, "mode", "Mode"), "background")
-	if !explicitBG {
-		if n, ok := finiteFloat(rawInput["NotificationTimeoutSeconds"]); ok && n > 0 {
-			explicitBG = true
-		}
-	}
-	if backgroundCommandTools[norm] {
-		if explicitBG {
-			return true
-		}
-		return bgOutputHintRe.MatchString(rawOutput)
-	}
-	return explicitBG
 }
 
 // ConvertStepsToTodos 将 update_steps / ACP plan 条目转换为 Plume Todo 卡片所需的 todos 结构。

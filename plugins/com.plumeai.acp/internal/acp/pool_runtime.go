@@ -101,6 +101,7 @@ func (p *SharedServerPool) startServer(ctx context.Context, opts AcquireOptions,
 		TempDir:        opts.LaunchSpec.TempDir,
 		TempDirEnvKey:  opts.LaunchSpec.TempDirEnvKey,
 	}
+	spawnedAt := time.Now()
 	spawned, err := p.bridge.Spawn(ctx, spawnReq)
 	if err != nil {
 		return nil, err
@@ -114,7 +115,10 @@ func (p *SharedServerPool) startServer(ctx context.Context, opts AcquireOptions,
 		return nil, fmt.Errorf("ACP server start cancelled after spawn for profileKey %q", opts.ProfileKey)
 	}
 
-	rec := &serverRecord{sessions: make(map[string]*SessionHandlers)}
+	rec := &serverRecord{
+		sessions:     make(map[string]*sessionSlot),
+		earlyUpdates: make(map[string][]RawSessionUpdate),
+	}
 	rpc, err := NewRPCClient(RPCClientOptions{
 		Bridge:          p.bridge,
 		ProcID:          spawned.ProcID,
@@ -163,6 +167,7 @@ func (p *SharedServerPool) startServer(ctx context.Context, opts AcquireOptions,
 		PID:         spawned.PID,
 		ResolvedCWD: spawned.ResolvedCWD,
 		TempDir:     spawned.TempDir,
+		SpawnedAt:   spawnedAt,
 		RPC:         rpc,
 		Connection:  conn,
 		InitResult:  initRes,
@@ -189,36 +194,58 @@ func (p *SharedServerPool) buildRoutingHandlers(rec *serverRecord, onUnrouted fu
 	return ConnectionHandlers{
 		OnSessionUpdate: func(sessionID string, update RawSessionUpdate) {
 			rec.mu.Lock()
-			h := rec.sessions[sessionID]
-			rec.mu.Unlock()
-			if h != nil && h.OnSessionUpdate != nil {
-				h.OnSessionUpdate(update)
+			slot := rec.sessions[sessionID]
+			if slot != nil {
+				if slot.replaying {
+					slot.pending = append(slot.pending, update)
+					rec.mu.Unlock()
+					return
+				}
+				fn := slot.handlers.OnSessionUpdate
+				rec.mu.Unlock()
+				if fn != nil {
+					fn(update)
+				}
 				return
 			}
+			if rec.creatingCount > 0 && sessionID != "" {
+				bufferEarlyUpdateLocked(rec, sessionID, update)
+				rec.mu.Unlock()
+				return
+			}
+			rec.mu.Unlock()
 			if onUnrouted != nil {
 				onUnrouted(sessionID, update)
 			}
 		},
 		OnPermission: func(ctx context.Context, req PermissionRequest) PermissionOutcome {
 			rec.mu.Lock()
-			h := rec.sessions[req.SessionID]
+			slot := rec.sessions[req.SessionID]
+			var fn func(context.Context, PermissionRequest) PermissionOutcome
+			if slot != nil {
+				fn = slot.handlers.OnPermission
+			}
 			rec.mu.Unlock()
-			if h == nil || h.OnPermission == nil {
+			if fn == nil {
 				return PermissionOutcome{Outcome: "cancelled"}
 			}
-			return h.OnPermission(ctx, req)
+			return fn(ctx, req)
 		},
 		OnElicitation: func(ctx context.Context, req ElicitationRequest) ElicitationResult {
 			if req.SessionID == "" {
 				return ElicitationResult{Action: "cancel"}
 			}
 			rec.mu.Lock()
-			h := rec.sessions[req.SessionID]
+			slot := rec.sessions[req.SessionID]
+			var fn func(context.Context, ElicitationRequest) ElicitationResult
+			if slot != nil {
+				fn = slot.handlers.OnElicitation
+			}
 			rec.mu.Unlock()
-			if h == nil || h.OnElicitation == nil {
+			if fn == nil {
 				return ElicitationResult{Action: "cancel"}
 			}
-			return h.OnElicitation(ctx, req)
+			return fn(ctx, req)
 		},
 		OnNotification: func(method string, params json.RawMessage) {
 			var obj map[string]any
@@ -230,10 +257,14 @@ func (p *SharedServerPool) buildRoutingHandlers(rec *serverRecord, onUnrouted fu
 				return
 			}
 			rec.mu.Lock()
-			h := rec.sessions[target]
+			slot := rec.sessions[target]
+			var fn func(string, json.RawMessage)
+			if slot != nil {
+				fn = slot.handlers.OnNotification
+			}
 			rec.mu.Unlock()
-			if h != nil && h.OnNotification != nil {
-				h.OnNotification(method, params)
+			if fn != nil {
+				fn(method, params)
 			}
 		},
 	}
@@ -304,6 +335,9 @@ func (p *SharedServerPool) teardownRecord(rec *serverRecord, reason string, shou
 	rec.retired = true
 	p.clearIdleTimerLocked(rec)
 	clear(rec.sessions)
+	clear(rec.earlyUpdates)
+	rec.earlyOrder = nil
+	rec.creatingCount = 0
 	entry := rec.entry
 	rec.mu.Unlock()
 

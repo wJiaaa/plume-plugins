@@ -12,6 +12,12 @@ import (
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/acp"
 )
 
+// ElicitationOption 表示表单问题的单个可选项（界面展示 Label，提交写回 Value）。
+type ElicitationOption struct {
+	Label string
+	Value string
+}
+
 // ElicitationQuestion 表示从 elicitation/create 表单折叠解析出的单个问题。
 type ElicitationQuestion struct {
 	ID          string
@@ -19,9 +25,32 @@ type ElicitationQuestion struct {
 	Type        string
 	MultiSelect bool
 	Options     []string
+	OptionItems []ElicitationOption
 	AllowOther  bool
 	OtherKey    string
 	Required    bool
+	MinItems    int
+	MaxItems    int
+	MinLength   int
+}
+
+// ResolveChoiceValue 将用户选择的展示文案（Label）或原始值（Value）映射为服务端期望的 canonical Value。
+func (q ElicitationQuestion) ResolveChoiceValue(raw string) (string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", false
+	}
+	for _, opt := range q.OptionItems {
+		if trimmed == opt.Label || trimmed == opt.Value {
+			return opt.Value, true
+		}
+	}
+	for _, lbl := range q.Options {
+		if trimmed == lbl {
+			return lbl, true
+		}
+	}
+	return "", false
 }
 
 // ElicitationAnswer 表示用户对单个问题的回答（选项或自定义填写）。
@@ -67,11 +96,14 @@ func ParseElicitationQuestions(req acp.ElicitationRequest) []ElicitationQuestion
 	})
 
 	consumedOther := map[string]bool{}
+	otherKeyFor := map[string]string{}
 	for _, k := range keys {
-		if m := elicitationQKeyRe.FindStringSubmatch(k); len(m) == 2 {
-			other := "q" + m[1] + "_other"
-			if _, exists := props[other]; exists {
-				consumedOther[other] = true
+		for _, suffix := range []string{"_other", "__other", "_custom"} {
+			cand := k + suffix
+			if _, exists := props[cand]; exists && !consumedOther[cand] {
+				consumedOther[cand] = true
+				otherKeyFor[k] = cand
+				break
 			}
 		}
 	}
@@ -84,15 +116,13 @@ func ParseElicitationQuestions(req acp.ElicitationRequest) []ElicitationQuestion
 		if !ok {
 			continue
 		}
-		otherKey := ""
-		if m := elicitationQKeyRe.FindStringSubmatch(k); len(m) == 2 {
-			cand := "q" + m[1] + "_other"
-			if _, exists := props[cand]; exists {
-				otherKey = cand
-			}
-		}
+		otherKey := otherKeyFor[k]
 		propType := strings.ToLower(strings.TrimSpace(stringVal(prop["type"])))
-		opts := extractSchemaOptions(prop, propType)
+		optItems := extractSchemaOptions(prop, propType)
+		opts := make([]string, len(optItems))
+		for i, item := range optItems {
+			opts[i] = item.Label
+		}
 		prompt := strings.TrimSpace(firstString(prop, "title", "description"))
 		if prompt == "" {
 			if msg := strings.TrimSpace(req.Message); msg != "" && !elicitationCountMsgRe.MatchString(msg) {
@@ -102,30 +132,54 @@ func ParseElicitationQuestions(req acp.ElicitationRequest) []ElicitationQuestion
 		if prompt == "" {
 			prompt = k
 		}
+		minItems, _ := finitePosInt(prop["minItems"])
+		maxItems, _ := finitePosInt(prop["maxItems"])
+		minLength, _ := finitePosInt(prop["minLength"])
 		questions = append(questions, ElicitationQuestion{
 			ID:          k,
 			Prompt:      prompt,
 			Type:        propType,
 			MultiSelect: propType == "array",
 			Options:     opts,
+			OptionItems: optItems,
 			AllowOther:  otherKey != "" || len(opts) == 0,
 			OtherKey:    otherKey,
 			Required:    reqSet[k],
+			MinItems:    minItems,
+			MaxItems:    maxItems,
+			MinLength:   minLength,
 		})
 	}
 	return questions
 }
 
-func extractSchemaOptions(prop map[string]any, propType string) []string {
+func extractSchemaOptions(prop map[string]any, propType string) []ElicitationOption {
 	if propType == "boolean" {
-		return []string{"true", "false"}
+		return []ElicitationOption{{Label: "true", Value: "true"}, {Label: "false", Value: "false"}}
 	}
-	var opts []string
-	seen := map[string]bool{}
-	add := func(v any) {
-		if s, ok := v.(string); ok && strings.TrimSpace(s) != "" && !seen[s] {
-			seen[s] = true
-			opts = append(opts, s)
+	var opts []ElicitationOption
+	seenVal := map[string]bool{}
+	addPair := func(val, label string) {
+		v := strings.TrimSpace(val)
+		l := strings.TrimSpace(label)
+		if v == "" && l == "" {
+			return
+		}
+		if v == "" {
+			v = l
+		}
+		if l == "" {
+			l = v
+		}
+		if seenVal[v] {
+			return
+		}
+		seenVal[v] = true
+		opts = append(opts, ElicitationOption{Label: l, Value: v})
+	}
+	addScalar := func(raw any) {
+		if s, ok := raw.(string); ok {
+			addPair(s, s)
 		}
 	}
 	addBranches := func(raw any) {
@@ -135,23 +189,21 @@ func extractSchemaOptions(prop map[string]any, propType string) []string {
 		}
 		for _, branch := range arr {
 			if m, ok := branch.(map[string]any); ok {
-				if m["const"] != nil {
-					add(m["const"])
-				} else {
-					add(m["title"])
-				}
+				val, _ := m["const"].(string)
+				title, _ := m["title"].(string)
+				addPair(val, title)
 			}
 		}
 	}
 	if arr, ok := prop["enum"].([]any); ok {
 		for _, item := range arr {
-			add(item)
+			addScalar(item)
 		}
 	}
 	if items, ok := prop["items"].(map[string]any); ok {
 		if arr, ok := items["enum"].([]any); ok {
 			for _, item := range arr {
-				add(item)
+				addScalar(item)
 			}
 		}
 		addBranches(items["anyOf"])
@@ -159,10 +211,21 @@ func extractSchemaOptions(prop map[string]any, propType string) []string {
 	}
 	addBranches(prop["oneOf"])
 	addBranches(prop["anyOf"])
+
+	// 不同 Value 撞车同名 Label 时追加 (Value) 消歧，避免界面回传无法唯一映射。
+	labelCount := make(map[string]int, len(opts))
+	for _, o := range opts {
+		labelCount[o.Label]++
+	}
+	for i := range opts {
+		if labelCount[opts[i].Label] > 1 && opts[i].Label != opts[i].Value {
+			opts[i].Label = opts[i].Label + " (" + opts[i].Value + ")"
+		}
+	}
 	return opts
 }
 
-// BuildElicitationContent 构造写回载荷：当存在 otherKey 且填写自定义答案时写入 qN_other，按 schema 类型写回数组或布尔值。
+// BuildElicitationContent 构造写回载荷：当存在 otherKey 且填写自定义答案时写入 otherKey，按 schema 类型写回数组或布尔值。
 func BuildElicitationContent(questions []ElicitationQuestion, answers map[string]ElicitationAnswer) map[string]any {
 	content := map[string]any{}
 	for _, q := range questions {
@@ -175,6 +238,11 @@ func BuildElicitationContent(questions []ElicitationQuestion, answers map[string
 			content[q.OtherKey] = custom
 			if len(ans.Choices) > 0 {
 				content[q.ID] = ans.Choices
+			} else if q.Required && !q.MultiSelect {
+				// 若必填单选枚举显式含 other 哨兵项，补写该哨兵值以满足服务端 required 校验。
+				if sentinel := findOtherSentinelValue(q.OptionItems); sentinel != "" {
+					content[q.ID] = sentinel
+				}
 			}
 			continue
 		}
@@ -195,6 +263,15 @@ func BuildElicitationContent(questions []ElicitationQuestion, answers map[string
 		}
 	}
 	return content
+}
+
+func findOtherSentinelValue(opts []ElicitationOption) string {
+	for _, o := range opts {
+		if strings.EqualFold(strings.TrimSpace(o.Value), "other") {
+			return o.Value
+		}
+	}
+	return ""
 }
 
 func coerceElicitationScalar(propType, val string) any {

@@ -24,7 +24,10 @@ var (
 	turnFailureNoticeRe    = regexp.MustCompile(`(?i)^(?:⚠\x{FE0F}?\s*)?(?:There was a network issue connecting to the server,\s*please try again\.|API key not valid\.\s*Please pass a valid API key\.|Agent execution error:\s*failed to create Gemini client:|Agent connection was lost and could not be re-established:\s*Failed to rebuild agent:)`)
 	quotaLeadNoticeRe      = regexp.MustCompile(`(?i)^⚠\x{FE0F}?\s*(?:Individual quota reached|You have exhausted your (?:quota|capacity) on this model)\b`)
 	quotaExhaustedRe       = regexp.MustCompile(`(?i)quota\s+exceeded|usage\s+limit|rate\s+limit\s+reached|model\s+quota\s+(?:exceeded|exhausted)|exhausted.*quota|resets?\s+in\s+\d+\s*(?:d|day|days|h|hr|hrs|hour|hours|m|min|mins|minute|minutes|s|sec|secs|second|seconds)\b`)
-	sessionPoisonedRe      = regexp.MustCompile(`(?i)MODEL_PLACEHOLDER_|corrupted\s+thought\s+signature|messages\.\d+\.content\.\d+(?:\.thinking\.signature:\s*Field\s+required|:\s*Invalid\s+` + "`" + `?signature` + "`" + `?\s+in\s+` + "`" + `?thinking` + "`" + `?\s+block)|failed\s+to\s+rebuild\s+agent:|failed\s+to\s+construct\s+executor:\s*plan\s+model\s+not\s+specified`)
+	sessionPoisonedRe      = regexp.MustCompile(`(?i)MODEL_PLACEHOLDER_|messages\.\d+\.content\.\d+(?:\.thinking\.signature:\s*Field\s+required|:\s*Invalid\s+` + "`" + `?signature` + "`" + `?\s+in\s+` + "`" + `?thinking` + "`" + `?\s+block)|failed\s+to\s+rebuild\s+agent:|failed\s+to\s+construct\s+executor:\s*plan\s+model\s+not\s+specified`)
+	corruptedThoughtSigRe  = regexp.MustCompile(`(?i)corrupted\s+thought\s+signature`)
+	invalidArg400Re        = regexp.MustCompile(`(?i)\bINVALID_ARGUMENT\b|\bcode\s+400\b|\bstatus\s+400\b|\b400\b`)
+	sessionNotFoundRe      = regexp.MustCompile(`(?i)\bsession\s+not\s+found\b`)
 	blankLineBreakRe       = regexp.MustCompile(`\r?\n[ \t]*\r?\n`)
 	unknownModelErrorRe    = regexp.MustCompile(`(?i)unknown\s+model\s+id`)
 	slashLineRe            = regexp.MustCompile(`^([ \t]*)/([a-zA-Z0-9._-]+)(.*)$`)
@@ -151,13 +154,60 @@ func ParseRetryNotice(text string) *RetryNotice {
 	return notice
 }
 
-// ParseErrorOrQuotaNotice 仅对流式助手文本中带前导 ⚠ 的结构化告警进行分类，避免误伤正常对话正文。
+// MaxNoticeBufferBytes 限制跨 chunk 告警缓冲的最大字节数，避免大段正文占用内存。
+const MaxNoticeBufferBytes = 16 * 1024
+
+var nonWarningNoticePrefixes = []string{
+	"api key not valid",
+	"agent execution error:",
+	"agent connection was lost",
+	"there was a network issue connecting to the server",
+}
+
+// MayStartNoticeChunk 判断单个流式正文片是否可能属于告警或含验证令牌，
+// 普通正文返回 false 可零缓冲即时转发，告警分片则进入行/段缓冲避免跨 chunk 漏检与漏脱敏。
+func MayStartNoticeChunk(chunk string) bool {
+	trimmed := strings.TrimSpace(chunk)
+	if trimmed == "" {
+		return false
+	}
+	if strings.HasPrefix(trimmed, "⚠") {
+		return true
+	}
+	lower := strings.ToLower(trimmed)
+	if strings.Contains(lower, "validation_url") || strings.Contains(lower, "plt=") || strings.Contains(lower, "accounts.google.com") {
+		return true
+	}
+	for _, pref := range nonWarningNoticePrefixes {
+		if strings.HasPrefix(lower, pref) || (len(lower) < len(pref) && strings.HasPrefix(pref, lower)) {
+			return true
+		}
+	}
+	return false
+}
+
+// ParseErrorOrQuotaNotice 对流式助手文本中的结构化告警进行分类：
+// 带前导 ⚠ 走全量告警识别；无前导 ⚠ 仅放行精确锚定的非警告失败通知（单段且 <= 16 KiB），避免误伤正常正文。
 func ParseErrorOrQuotaNotice(text string) *ErrorNotice {
 	trimmed := strings.TrimSpace(text)
-	if trimmed == "" || !strings.HasPrefix(trimmed, "⚠") {
+	if trimmed == "" {
 		return nil
 	}
-	return classifyNoticeText(trimmed, true)
+	if strings.HasPrefix(trimmed, "⚠") {
+		return classifyNoticeText(trimmed, true)
+	}
+	if len(trimmed) > MaxNoticeBufferBytes || blankLineBreakRe.MatchString(trimmed) {
+		return nil
+	}
+	if turnFailureNoticeRe.MatchString(trimmed) {
+		return &ErrorNotice{
+			Code:           "executor_error",
+			Message:        sanitizeInlineMessage(RedactVerificationTokens(trimmed), 400),
+			PoisonSession:  IsSessionPoisoned(trimmed),
+			FatalTurnError: true,
+		}
+	}
+	return nil
 }
 
 // ParseRPCErrorNotice 对显式 JSON-RPC 错误文本进行验证拦截/配额/执行器错误分类（不要求前导 ⚠）。
@@ -170,7 +220,7 @@ func ParseRPCErrorNotice(text string) *ErrorNotice {
 }
 
 func classifyNoticeText(trimmed string, requireWarningPrefix bool) *ErrorNotice {
-	poisoned := sessionPoisonedRe.MatchString(trimmed)
+	poisoned := IsSessionPoisoned(trimmed)
 	isSingleParagraph := !blankLineBreakRe.MatchString(trimmed)
 	if verificationRequiredRe.MatchString(trimmed) {
 		return &ErrorNotice{
@@ -212,9 +262,20 @@ func classifyNoticeText(trimmed string, requireWarningPrefix bool) *ErrorNotice 
 	return nil
 }
 
-// IsSessionPoisoned 识别不可恢复的会话中毒错误。
+// IsSessionPoisoned 识别不可恢复的会话中毒错误（corrupted thought signature 须伴随 INVALID_ARGUMENT / 400）。
 func IsSessionPoisoned(text string) bool {
-	return text != "" && sessionPoisonedRe.MatchString(text)
+	if text == "" {
+		return false
+	}
+	if sessionPoisonedRe.MatchString(text) {
+		return true
+	}
+	return corruptedThoughtSigRe.MatchString(text) && invalidArg400Re.MatchString(text)
+}
+
+// IsSessionLostError 识别服务端会话已丢失（如 Session not found）需要下次重建原生会话的错误。
+func IsSessionLostError(text string) bool {
+	return text != "" && sessionNotFoundRe.MatchString(text)
 }
 
 // IsUnknownModelError 识别 Unknown model ID 错误。

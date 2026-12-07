@@ -12,6 +12,7 @@ import (
 func buildPreferencesTab(m uiMessages, st NativeSettingsState) []uischema.Node {
 	sandboxVal := normalizeSelectValue(st.Form.SandboxMode, []string{"workspace-write", "read-only", "none"}, "workspace-write")
 	policyVal := normalizeSelectValue(st.Form.PermissionPolicy, []string{"follow", "ask", "auto"}, "follow")
+	autoTitleVal := normalizeSelectValue(st.Form.AutoTitleMode, []string{"native_only", "dedicated"}, "native_only")
 
 	nodes := []uischema.Node{
 		{Kind: uischema.NodeDivider, Label: m.tabPrefs},
@@ -37,6 +38,17 @@ func buildPreferencesTab(m uiMessages, st NativeSettingsState) []uischema.Node {
 				{ID: "follow", Label: m.optPolicyFollow},
 				{ID: "ask", Label: m.optPolicyAsk},
 				{ID: "auto", Label: m.optPolicyAuto},
+			},
+		},
+		{
+			Kind:    uischema.NodeSelect,
+			ID:      FieldAutoTitleMode,
+			Label:   m.fieldAutoTitle,
+			Value:   autoTitleVal,
+			Tooltip: autoTitleModeTooltip(m, autoTitleVal),
+			Options: []uischema.Option{
+				{ID: "native_only", Label: m.optAutoTitleNative},
+				{ID: "dedicated", Label: m.optAutoTitleDedicated},
 			},
 		},
 		{Kind: uischema.NodeDivider},
@@ -252,6 +264,13 @@ func permissionPolicyTooltip(m uiMessages, policy string) string {
 	default:
 		return m.tipPolicyFollow
 	}
+}
+
+func autoTitleModeTooltip(m uiMessages, mode string) string {
+	if mode == "dedicated" {
+		return m.tipAutoTitleDedicated
+	}
+	return m.tipAutoTitleNative
 }
 
 func normalizeSelectValue(cur string, allowed []string, fallback string) string {

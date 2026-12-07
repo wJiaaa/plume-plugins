@@ -16,7 +16,7 @@ import (
 )
 
 func TestToolPrefixStripUpdateStepsConversionAndWindowsShellUnwrap(t *testing.T) {
-	// 1. "Run " / "Running " 前缀剥离并映射标准工具名及 KeepsTurnOpen。
+	// 1. "Run " / "Running " 前缀剥离并映射标准工具名。
 	cases := []struct {
 		raw  string
 		want string
@@ -32,12 +32,6 @@ func TestToolPrefixStripUpdateStepsConversionAndWindowsShellUnwrap(t *testing.T)
 		if got := CanonicalizeToolName(tc.raw, "other", false); got != tc.want {
 			t.Fatalf("CanonicalizeToolName(%q) = %q, want %q", tc.raw, got, tc.want)
 		}
-	}
-	if !KeepsTurnOpen("Running schedule", map[string]any{"DurationSeconds": 30}, "") {
-		t.Fatal("Running schedule one-shot timer must keep turn open")
-	}
-	if KeepsTurnOpen("Running schedule", map[string]any{"CronExpression": "0 * * * *"}, "") {
-		t.Fatal("Running schedule cron must NOT keep turn open")
 	}
 
 	// 2. update_steps -> todo_write 自动将 steps 转换为 Plume Todo 卡格式（done -> completed）。

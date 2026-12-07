@@ -7,11 +7,9 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"sort"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/acp"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/antigravity"
@@ -20,7 +18,7 @@ import (
 )
 
 const (
-	MaxAttachmentImageBytes = 16 * 1024 * 1024
+	MaxAttachmentImageBytes = 10 * 1024 * 1024
 	MaxAttachmentTextBytes  = 1 * 1024 * 1024
 	MaxTotalAttachmentBytes = 20 * 1024 * 1024
 	mediaReadChunkBytes     = 180 * 1024
@@ -28,7 +26,7 @@ const (
 
 var (
 	supportedRasterImageMimes = map[string]bool{
-		"image/png": true, "image/jpeg": true, "image/webp": true, "image/gif": true, "image/bmp": true,
+		"image/png": true, "image/jpeg": true, "image/webp": true, "image/bmp": true,
 	}
 	supportedAudioMimes = map[string]bool{
 		"audio/aac": true, "audio/flac": true, "audio/mp3": true, "audio/mpeg": true, "audio/mp4": true,
@@ -130,23 +128,39 @@ func ToACPHTTPMCPServers(servers []pluginapi.EngineMCPServer) []acp.HTTPMCPServe
 	return out
 }
 
-// ComputeMCPServersFingerprint 仅对排序后的 name + url 取 SHA-256 摘要，绝不持久化任何请求头或令牌明文。
-func ComputeMCPServersFingerprint(servers []pluginapi.EngineMCPServer) string {
+// CollectMCPServerKeys 返回排序去重后的 MCP 服务器标识列表（仅 name\x00url，不含任何请求头/令牌）。
+func CollectMCPServerKeys(servers []pluginapi.EngineMCPServer) []string {
 	if len(servers) == 0 {
-		return ""
+		return nil
 	}
+	seen := make(map[string]struct{}, len(servers))
 	entries := make([]string, 0, len(servers))
 	for _, s := range servers {
 		name := strings.TrimSpace(s.Name)
 		u := strings.TrimSpace(s.URL)
-		if name != "" && u != "" {
-			entries = append(entries, name+"\x00"+u)
+		if name == "" || u == "" {
+			continue
 		}
+		key := name + "\x00" + u
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		entries = append(entries, key)
 	}
+	if len(entries) == 0 {
+		return nil
+	}
+	sort.Strings(entries)
+	return entries
+}
+
+// ComputeMCPServersFingerprint 仅对排序后的 name + url 取 SHA-256 摘要，绝不持久化任何请求头或令牌明文。
+func ComputeMCPServersFingerprint(servers []pluginapi.EngineMCPServer) string {
+	entries := CollectMCPServerKeys(servers)
 	if len(entries) == 0 {
 		return ""
 	}
-	sort.Strings(entries)
 	sum := sha256.Sum256([]byte(strings.Join(entries, "\n")))
 	return hex.EncodeToString(sum[:8])
 }
@@ -234,7 +248,7 @@ func BuildPromptBlocksWithCaps(
 		}
 		rawBytes, readMime, tooLarge, err := readMediaChunked(ctx, host, uri)
 		if tooLarge {
-			fallbackNotes = append(fallbackNotes, fmt.Sprintf("[附件 %s：体积超过 16 MiB 上限，已跳过发送]", attachmentLabel(att, uri)))
+			fallbackNotes = append(fallbackNotes, fmt.Sprintf("[附件 %s：体积超过 10 MiB 上限，已跳过发送]", attachmentLabel(att, uri)))
 			continue
 		}
 		if err != nil {
@@ -244,6 +258,11 @@ func BuildPromptBlocksWithCaps(
 		actualMime := normalizeAttachmentMIME(readMime)
 		if actualMime == "" {
 			actualMime = mime
+		}
+		if sniffed := sniffRasterImageMIME(rawBytes); sniffed != "" {
+			actualMime = sniffed
+		} else if supportedRasterImageMimes[actualMime] && len(rawBytes) >= 4 && isGIFHeader(rawBytes) {
+			actualMime = "image/gif"
 		}
 		if len(rawBytes) == 0 {
 			fallbackNotes = append(fallbackNotes, fmt.Sprintf("[附件 %s：内容为空，已跳过]", attachmentLabel(att, uri)))
@@ -269,7 +288,8 @@ func BuildPromptBlocksWithCaps(
 				Data:     base64.StdEncoding.EncodeToString(rawBytes),
 			})
 		case isSupportedTextMIME(actualMime) && caps.EmbeddedContext:
-			if len(rawBytes) > MaxAttachmentTextBytes || !utf8.Valid(rawBytes) || strings.ContainsRune(string(rawBytes), '\x00') {
+			decodedText, okText := decodeAttachmentText(rawBytes)
+			if len(rawBytes) > MaxAttachmentTextBytes || !okText {
 				fallbackNotes = append(fallbackNotes, fmt.Sprintf("[附件 %s：文本超出 1 MiB 或含二进制字节，已跳过内嵌]", attachmentLabel(att, uri)))
 				continue
 			}
@@ -279,7 +299,7 @@ func BuildPromptBlocksWithCaps(
 				Resource: &acp.EmbeddedResource{
 					URI:      uri,
 					MimeType: actualMime,
-					Text:     string(rawBytes),
+					Text:     decodedText,
 				},
 			})
 		default:
@@ -308,90 +328,4 @@ func BuildPromptBlocksWithCaps(
 		out = append(out, acp.ContentBlock{Type: "text", Text: userProcessed})
 	}
 	return out, nil
-}
-
-func readMediaChunked(ctx context.Context, host *pluginsdk.Host, uri string) ([]byte, string, bool, error) {
-	var (
-		offset   int
-		buf      []byte
-		mimeType string
-	)
-	for {
-		payload, err := json.Marshal(map[string]any{
-			"mediaRef": uri,
-			"uri":      uri,
-			"offset":   offset,
-			"maxBytes": mediaReadChunkBytes,
-		})
-		if err != nil {
-			return nil, "", false, err
-		}
-		res, err := host.Capability(ctx, pluginapi.CapMediaRW, "read", "", "", payload)
-		if err != nil {
-			return nil, "", false, err
-		}
-		var chunk struct {
-			MIME       string `json:"mime"`
-			MimeType   string `json:"mimeType"`
-			DataBase64 string `json:"dataBase64"`
-			Size       int    `json:"size"`
-			NextOffset int    `json:"nextOffset"`
-			EOF        bool   `json:"eof"`
-		}
-		if err := json.Unmarshal(res.Data, &chunk); err != nil {
-			return nil, "", false, err
-		}
-		if chunk.Size > MaxAttachmentImageBytes {
-			return nil, "", true, nil
-		}
-		if mimeType == "" {
-			mimeType = strings.TrimSpace(chunk.MimeType)
-			if mimeType == "" {
-				mimeType = strings.TrimSpace(chunk.MIME)
-			}
-		}
-		if chunk.DataBase64 != "" {
-			decoded, derr := base64.StdEncoding.DecodeString(chunk.DataBase64)
-			if derr != nil {
-				return nil, "", false, derr
-			}
-			if len(buf)+len(decoded) > MaxAttachmentImageBytes {
-				return nil, "", true, nil
-			}
-			buf = append(buf, decoded...)
-		}
-		if chunk.EOF || chunk.NextOffset <= offset {
-			break
-		}
-		offset = chunk.NextOffset
-	}
-	return buf, mimeType, false, nil
-}
-
-func normalizeAttachmentMIME(raw string) string {
-	if idx := strings.IndexByte(raw, ';'); idx >= 0 {
-		raw = raw[:idx]
-	}
-	return strings.ToLower(strings.TrimSpace(raw))
-}
-
-func isSupportedTextMIME(mime string) bool {
-	return strings.HasPrefix(mime, "text/") || supportedTextMimes[mime]
-}
-
-func isAnySupportedAttachmentMIME(mime string, caps PromptAttachmentCapabilities) bool {
-	if supportedRasterImageMimes[mime] && caps.Image {
-		return true
-	}
-	if supportedAudioMimes[mime] && caps.Audio {
-		return true
-	}
-	return isSupportedTextMIME(mime) && caps.EmbeddedContext
-}
-
-func attachmentLabel(att pluginapi.MediaRef, fallback string) string {
-	if alt := strings.TrimSpace(att.Alt); alt != "" {
-		return alt
-	}
-	return fallback
 }

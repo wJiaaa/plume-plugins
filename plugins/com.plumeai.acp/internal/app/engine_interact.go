@@ -249,7 +249,11 @@ func (s *turnStreamState) handleElicitation(ctx context.Context, req acp.Elicita
 			return acp.ElicitationResult{Action: "decline"}
 		}
 		if q.MultiSelect && len(res.Answers) > 0 {
-			answers[q.ID] = buildMultiSelectFromAnswers(q, res.Answers)
+			ans := buildMultiSelectFromAnswers(q, res.Answers)
+			if q.MinItems > 0 && len(ans.Choices) < q.MinItems && strings.TrimSpace(ans.Custom) == "" {
+				return acp.ElicitationResult{Action: "decline"}
+			}
+			answers[q.ID] = ans
 			continue
 		}
 		val := strings.TrimSpace(res.Answer)
@@ -260,16 +264,23 @@ func (s *turnStreamState) handleElicitation(ctx context.Context, req acp.Elicita
 			continue
 		}
 		if q.MultiSelect {
-			answers[q.ID] = parseMultiSelectElicitationAnswer(q, val)
+			ans := parseMultiSelectElicitationAnswer(q, val)
+			if q.MinItems > 0 && len(ans.Choices) < q.MinItems && strings.TrimSpace(ans.Custom) == "" {
+				return acp.ElicitationResult{Action: "decline"}
+			}
+			answers[q.ID] = ans
 			continue
 		}
 		if q.Type == "boolean" {
 			answers[q.ID] = antigravity.ElicitationAnswer{Choice: normalizeBoolChoice(val)}
 			continue
 		}
-		if containsExact(q.Options, val) {
-			answers[q.ID] = antigravity.ElicitationAnswer{Choice: val}
+		if canonical, ok := q.ResolveChoiceValue(val); ok {
+			answers[q.ID] = antigravity.ElicitationAnswer{Choice: canonical}
 		} else {
+			if q.MinLength > 0 && len([]rune(val)) < q.MinLength {
+				return acp.ElicitationResult{Action: "decline"}
+			}
 			answers[q.ID] = antigravity.ElicitationAnswer{Custom: val}
 		}
 	}
@@ -287,14 +298,17 @@ func buildMultiSelectFromAnswers(q antigravity.ElicitationQuestion, rawAnswers [
 		if part == "" {
 			continue
 		}
-		if containsExact(q.Options, part) {
-			if !seen[part] {
-				seen[part] = true
-				choices = append(choices, part)
+		if canonical, ok := q.ResolveChoiceValue(part); ok {
+			if !seen[canonical] {
+				seen[canonical] = true
+				choices = append(choices, canonical)
 			}
 		} else {
 			customs = append(customs, part)
 		}
+	}
+	if q.MaxItems > 0 && len(choices) > q.MaxItems {
+		choices = choices[:q.MaxItems]
 	}
 	return antigravity.ElicitationAnswer{
 		Choices: choices,
@@ -303,20 +317,23 @@ func buildMultiSelectFromAnswers(q antigravity.ElicitationQuestion, rawAnswers [
 }
 
 func parseMultiSelectElicitationAnswer(q antigravity.ElicitationQuestion, raw string) antigravity.ElicitationAnswer {
-	if containsExact(q.Options, raw) {
-		return antigravity.ElicitationAnswer{Choices: []string{raw}}
+	if canonical, ok := q.ResolveChoiceValue(raw); ok {
+		return antigravity.ElicitationAnswer{Choices: []string{canonical}}
 	}
 	var choices, customs []string
 	seen := map[string]bool{}
 	for _, part := range splitCommaList(raw) {
-		if containsExact(q.Options, part) {
-			if !seen[part] {
-				seen[part] = true
-				choices = append(choices, part)
+		if canonical, ok := q.ResolveChoiceValue(part); ok {
+			if !seen[canonical] {
+				seen[canonical] = true
+				choices = append(choices, canonical)
 			}
 		} else if part != "" {
 			customs = append(customs, part)
 		}
+	}
+	if q.MaxItems > 0 && len(choices) > q.MaxItems {
+		choices = choices[:q.MaxItems]
 	}
 	return antigravity.ElicitationAnswer{
 		Choices: choices,

@@ -153,15 +153,23 @@ func (p *Plugin) handleUIAction(ctx context.Context, req pluginapi.UIActionReque
 		return nil
 
 	case ui.ActionSaveSettings:
+		cur := p.getSettings(ctx, host)
 		rawOverride := stringFromMap(values, ui.FieldOverridePath, "overridePath")
 		rawSandbox := stringFromMap(values, ui.FieldSandboxMode, "sandboxMode")
 		rawPolicy := stringFromMap(values, ui.FieldPermissionPolicy, "permissionPolicy")
+		rawAutoTitle := cur.AutoTitleMode
+		if v, ok := firstPresent(values, ui.FieldAutoTitleMode, "autoTitleMode"); ok {
+			if s, ok := v.(string); ok {
+				rawAutoTitle = s
+			}
+		}
 		rawBlocked := stringFromMap(values, ui.FieldExtraBlockedRoots, "extraBlockedRoots")
 
 		saved, retired, err := p.applySaveSettings(ctx, host, saveSettingsInput{
 			OverridePath:      rawOverride,
 			SandboxMode:       rawSandbox,
 			PermissionPolicy:  rawPolicy,
+			AutoTitleMode:     rawAutoTitle,
 			ExtraBlockedRoots: rawBlocked,
 		})
 		if err != nil {
@@ -170,6 +178,7 @@ func (p *Plugin) handleUIAction(ctx context.Context, req pluginapi.UIActionReque
 				OverridePath:      rawOverride,
 				SandboxMode:       rawSandbox,
 				PermissionPolicy:  rawPolicy,
+				AutoTitleMode:     rawAutoTitle,
 				ExtraBlockedRoots: rawBlocked,
 			}
 			p.formError = err.Error()

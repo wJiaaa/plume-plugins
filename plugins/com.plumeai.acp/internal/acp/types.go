@@ -22,6 +22,39 @@ type ResolveResult struct {
 	ProtectedDirs []string `json:"protectedDirs,omitempty"`
 }
 
+// TempDirSeedFile 描述启用宿主 TempDir 时由宿主从用户目录只读复制到私有临时目录的配置小文件。
+type TempDirSeedFile struct {
+	Source string `json:"source"`
+	Target string `json:"target"`
+}
+
+// SeededStdioBridge 是 StdioBridge 的可选扩展接口，用于在拉起进程时透传宿主侧 TempDirSeedFiles。
+type SeededStdioBridge interface {
+	SpawnWithSeeds(ctx context.Context, req pluginsdk.ProcessSpawnRequest, seeds []TempDirSeedFile) (pluginsdk.ProcessSpawnResult, error)
+}
+
+// SpawnWithLaunchSpec 根据 LaunchSpec 拉起受控子进程；若包含 TempDirSeedFiles 且桥接支持则一并透传。
+func SpawnWithLaunchSpec(ctx context.Context, bridge StdioBridge, spec LaunchSpec) (pluginsdk.ProcessSpawnResult, error) {
+	req := pluginsdk.ProcessSpawnRequest{
+		Binary:         spec.Binary,
+		OverridePath:   spec.OverridePath,
+		Args:           spec.Args,
+		CWDMode:        spec.CWDMode,
+		Env:            spec.Env,
+		StripEnv:       spec.StripEnv,
+		SandboxMode:    spec.SandboxMode,
+		AllowWriteDirs: spec.AllowWriteDirs,
+		TempDir:        spec.TempDir,
+		TempDirEnvKey:  spec.TempDirEnvKey,
+	}
+	if len(spec.TempDirSeedFiles) > 0 {
+		if sb, ok := bridge.(SeededStdioBridge); ok {
+			return sb.SpawnWithSeeds(ctx, req, spec.TempDirSeedFiles)
+		}
+	}
+	return bridge.Spawn(ctx, req)
+}
+
 // StdioBridge 抽象受控子进程 stdio 能力，便于生产接入 pluginsdk.Host 与测试注入假实现。
 type StdioBridge interface {
 	Resolve(ctx context.Context, req pluginsdk.ProcessResolveRequest) (ResolveResult, error)
@@ -66,6 +99,8 @@ type InitializeParams struct {
 // InitializeResult 描述 ACP initialize 响应载荷。
 type InitializeResult struct {
 	ProtocolVersion   any            `json:"protocolVersion,omitempty"`
+	Info              map[string]any `json:"info,omitempty"`
+	Capabilities      map[string]any `json:"capabilities,omitempty"`
 	AgentInfo         map[string]any `json:"agentInfo,omitempty"`
 	AgentCapabilities map[string]any `json:"agentCapabilities,omitempty"`
 	AuthMethods       []any          `json:"authMethods,omitempty"`
@@ -309,30 +344,32 @@ type PromptResult struct {
 
 // PersistedSessionState 描述持久化在 session_store 中的会话绑定状态（严禁含明文令牌）。
 type PersistedSessionState struct {
-	NativeSessionID           string `json:"nativeSessionId"`
-	CanonicalCWD              string `json:"canonicalCwd"`
-	Poisoned                  bool   `json:"poisoned,omitempty"`
-	ModelID                   string `json:"modelId,omitempty"`
-	SupportsPlanMode          bool   `json:"supportsPlanMode,omitempty"`
-	BriefingDelivered         bool   `json:"briefingDelivered,omitempty"`
-	PeakContextTokens         int    `json:"peakContextTokens,omitempty"`
-	PendingCompactionReinject bool   `json:"pendingCompactionReinject,omitempty"`
-	MCPFingerprint            string `json:"mcpFingerprint,omitempty"`
-	UpdatedAt                 int64  `json:"updatedAt,omitempty"`
+	NativeSessionID           string   `json:"nativeSessionId"`
+	CanonicalCWD              string   `json:"canonicalCwd"`
+	Poisoned                  bool     `json:"poisoned,omitempty"`
+	ModelID                   string   `json:"modelId,omitempty"`
+	SupportsPlanMode          bool     `json:"supportsPlanMode,omitempty"`
+	BriefingDelivered         bool     `json:"briefingDelivered,omitempty"`
+	PeakContextTokens         int      `json:"peakContextTokens,omitempty"`
+	PendingCompactionReinject bool     `json:"pendingCompactionReinject,omitempty"`
+	MCPFingerprint            string   `json:"mcpFingerprint,omitempty"`
+	MCPServerKeys             []string `json:"mcpServerKeys,omitempty"`
+	UpdatedAt                 int64    `json:"updatedAt,omitempty"`
 }
 
 // LaunchSpec 描述受控 ACP 子进程启动规格。
 type LaunchSpec struct {
-	Binary         string
-	OverridePath   string
-	Args           []string
-	Env            map[string]string
-	StripEnv       []string
-	CWDMode        string
-	SandboxMode    string
-	AllowWriteDirs []string
-	TempDir        bool
-	TempDirEnvKey  string
+	Binary           string
+	OverridePath     string
+	Args             []string
+	Env              map[string]string
+	StripEnv         []string
+	CWDMode          string
+	SandboxMode      string
+	AllowWriteDirs   []string
+	TempDir          bool
+	TempDirEnvKey    string
+	TempDirSeedFiles []TempDirSeedFile
 }
 
 // DialectBridge 暴露 ACP 协议层所需的最小方言回调。

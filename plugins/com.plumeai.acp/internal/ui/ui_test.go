@@ -177,6 +177,7 @@ func TestBuildNativeSettingsDocumentAndActions(t *testing.T) {
 		FieldOverridePath:      json.RawMessage(`"/opt/agy/bin/agy"`),
 		FieldSandboxMode:       json.RawMessage(`"workspace-write"`),
 		FieldPermissionPolicy:  json.RawMessage(`"auto"`),
+		FieldAutoTitleMode:     json.RawMessage(`"dedicated"`),
 		FieldExtraBlockedRoots: json.RawMessage(`"/Users/me/.secrets"`),
 	}
 	for _, actID := range []string{ActionRecheck, ActionQueryUsage, ActionRefreshModels, ActionSaveSettings} {
@@ -236,6 +237,7 @@ func TestBuildNativeSettingsDocumentDashboardContract(t *testing.T) {
 		seenFirstTab     bool
 		sandboxNode      *uischema.Node
 		policyNode       *uischema.Node
+		autoTitleNode    *uischema.Node
 	)
 	for i := range normalDoc.Nodes {
 		n := normalDoc.Nodes[i]
@@ -264,6 +266,10 @@ func TestBuildNativeSettingsDocumentDashboardContract(t *testing.T) {
 			cp := n
 			policyNode = &cp
 		}
+		if n.ID == FieldAutoTitleMode {
+			cp := n
+			autoTitleNode = &cp
+		}
 	}
 	if len(preambleKVs) != 3 {
 		t.Fatalf("expected 3 preamble KPI KVs, got %d", len(preambleKVs))
@@ -287,6 +293,17 @@ func TestBuildNativeSettingsDocumentDashboardContract(t *testing.T) {
 	if policyNode == nil || !strings.Contains(policyNode.Tooltip, "安全读写自动放行") {
 		t.Fatalf("expected dynamic auto tooltip on policy select, got %+v", policyNode)
 	}
+	if autoTitleNode == nil || autoTitleNode.Value != "native_only" || !strings.Contains(autoTitleNode.Tooltip, "不另起 agy 并发进程") {
+		t.Fatalf("expected default native_only select for auto_title_mode, got %+v", autoTitleNode)
+	}
+
+	// 验证英文 locale 与 dedicated 选项合法性。
+	enDoc := BuildNativeSettingsDocument(NativeSettingsState{
+		Locale: "en",
+		Form:   SettingsFormValues{AutoTitleMode: "dedicated"},
+		Now:    now,
+	})
+	assertValidDocument(t, enDoc)
 
 	// 2. 告警状态：验证鉴权提示自动附带反引号命令，熔断态 KPI 正确展示。
 	alertDoc := BuildNativeSettingsDocument(NativeSettingsState{

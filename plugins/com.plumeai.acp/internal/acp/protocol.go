@@ -99,10 +99,10 @@ func (c *Connection) Initialize(ctx context.Context, clientName, clientVersion s
 		clientName = "plume-acp"
 	}
 	if clientVersion == "" {
-		clientVersion = "0.1.0"
+		clientVersion = "0.1.1"
 	}
 	params := InitializeParams{
-		ProtocolVersion:    1,
+		ProtocolVersion:    2,
 		ClientInfo:         ClientInfo{Name: clientName, Version: clientVersion},
 		ClientCapabilities: DefaultClientCapabilities(),
 	}
@@ -282,6 +282,40 @@ func (c *Connection) SessionPrompt(ctx context.Context, sessionID string, prompt
 // SessionCancel 发送单向 session/cancel 通知。
 func (c *Connection) SessionCancel(ctx context.Context, sessionID string) error {
 	return c.rpc.Notify(ctx, "session/cancel", map[string]string{"sessionId": sessionID})
+}
+
+// SessionClose 调用 session/close 单独关闭指定原生会话，避免多会话共享进程被连坐强杀。
+func (c *Connection) SessionClose(ctx context.Context, sessionID string, timeout time.Duration) error {
+	sid := strings.TrimSpace(sessionID)
+	if sid == "" {
+		return nil
+	}
+	if timeout <= 0 {
+		timeout = 5 * time.Second
+	}
+	_, err := c.rpc.Request(ctx, "session/close", map[string]string{"sessionId": sid}, timeout)
+	return err
+}
+
+// SupportsSessionClose 报告远端 Agent 是否宣告支持 session/close。
+func (c *Connection) SupportsSessionClose() bool {
+	initRes := c.InitResult()
+	if initRes == nil {
+		return false
+	}
+	for _, capRoot := range []map[string]any{initRes.AgentCapabilities, initRes.Capabilities} {
+		if len(capRoot) == 0 {
+			continue
+		}
+		for _, k := range []string{"sessionCapabilities", "session_capabilities"} {
+			if sc, ok := capRoot[k].(map[string]any); ok {
+				if _, hasClose := sc["close"]; hasClose {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 // CancelWithGrace 发送 session/cancel 并在 grace 时间内等待 promptDone 收口，超时则调用 onRetire 强杀退休进程。

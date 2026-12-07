@@ -46,6 +46,8 @@ type uiMessages struct {
 	settingsSubtitle       string
 	cliMissingErr          string
 	cliStatusErrTitle      string
+	cliOutdatedTitle       string
+	cliOutdatedTextFmt     string
 	cliCheckHint           string
 	sshWarnTitle           string
 	sshWarnFallback        string
@@ -71,33 +73,38 @@ type uiMessages struct {
 	kpiModelsLive          string
 
 	// 标签页与偏好表单
-	tabPrefs           string
-	tabQuotaModels     string
-	tabDiagnostics     string
-	fieldSandbox       string
-	optSandboxWrite    string
-	optSandboxReadOnly string
-	optSandboxNone     string
-	tipSandboxWrite    string
-	tipSandboxReadOnly string
-	tipSandboxNone     string
-	fieldPolicy        string
-	optPolicyFollow    string
-	optPolicyAsk       string
-	optPolicyAuto      string
-	tipPolicyFollow    string
-	tipPolicyAsk       string
-	tipPolicyAuto      string
-	fieldOverridePath  string
-	phOverridePath     string
-	tipOverridePath    string
-	fieldBlockedRoots  string
-	tipBlockedRoots    string
-	formErrTitle       string
-	formErrFallback    string
-	formOKTitle        string
-	formOKFallback     string
-	btnSaveSettings    string
+	tabPrefs              string
+	tabQuotaModels        string
+	tabDiagnostics        string
+	fieldSandbox          string
+	optSandboxWrite       string
+	optSandboxReadOnly    string
+	optSandboxNone        string
+	tipSandboxWrite       string
+	tipSandboxReadOnly    string
+	tipSandboxNone        string
+	fieldPolicy           string
+	optPolicyFollow       string
+	optPolicyAsk          string
+	optPolicyAuto         string
+	tipPolicyFollow       string
+	tipPolicyAsk          string
+	tipPolicyAuto         string
+	fieldAutoTitle        string
+	optAutoTitleNative    string
+	optAutoTitleDedicated string
+	tipAutoTitleNative    string
+	tipAutoTitleDedicated string
+	fieldOverridePath     string
+	phOverridePath        string
+	tipOverridePath       string
+	fieldBlockedRoots     string
+	tipBlockedRoots       string
+	formErrTitle          string
+	formErrFallback       string
+	formOKTitle           string
+	formOKFallback        string
+	btnSaveSettings       string
 
 	// 配额与模型区块
 	quotaNoPollManual     string
@@ -165,6 +172,8 @@ var zhHansMessages = uiMessages{
 	settingsSubtitle:       "通过受控 agy CLI 接入 Google Antigravity 编程引擎",
 	cliMissingErr:          "未在本机找到 agy CLI，请先安装并确认已加入 PATH，或在「偏好与安全」中配置可执行文件路径。",
 	cliStatusErrTitle:      "CLI 状态异常",
+	cliOutdatedTitle:       "agy 版本偏旧",
+	cliOutdatedTextFmt:     "当前 agy 版本为 %s，建议升级到 >= %s 以避免子代理与后台命令提前结轮。",
 	cliCheckHint:           "请检查 agy 安装状态。",
 	sshWarnTitle:           "SSH 远程会话提示",
 	sshWarnFallback:        "SSH 远程环境登录态与本机隔离。",
@@ -205,6 +214,11 @@ var zhHansMessages = uiMessages{
 	tipPolicyFollow:        "跟随 Plume 全局权限模式设置",
 	tipPolicyAsk:           "所有工具与文件写入操作均需人工确认",
 	tipPolicyAuto:          "工作区内安全读写自动放行，高危操作仍需审批",
+	fieldAutoTitle:         "首轮自动标题",
+	optAutoTitleNative:     "仅原生标题（推荐）",
+	optAutoTitleDedicated:  "独立隔离进程",
+	tipAutoTitleNative:     "不另起 agy 并发进程，优先使用 Plume 全局标题模型或 agy 原生推送标题",
+	tipAutoTitleDedicated:  "未配置全局标题模型时，另起临时隔离 agy 进程生成标题（额外消耗主模型配额）",
 	fieldOverridePath:      "agy 可执行文件路径覆盖",
 	phOverridePath:         "留空则自动从系统 PATH 解析 agy",
 	tipOverridePath:        "留空自动从 PATH 解析，修改后将重建进程池",
@@ -278,6 +292,8 @@ var enMessages = uiMessages{
 	settingsSubtitle:       "Google Antigravity coding engine via managed agy CLI",
 	cliMissingErr:          "agy CLI was not found on this machine. Install it on PATH or configure an override path under Preferences & Security.",
 	cliStatusErrTitle:      "CLI issue",
+	cliOutdatedTitle:       "agy update recommended",
+	cliOutdatedTextFmt:     "Installed agy version is %s. Upgrade to >= %s for reliable subagent and background task handling.",
 	cliCheckHint:           "Please check your agy installation.",
 	sshWarnTitle:           "SSH session notice",
 	sshWarnFallback:        "Remote SSH login credentials are isolated from the local desktop.",
@@ -318,6 +334,11 @@ var enMessages = uiMessages{
 	tipPolicyFollow:        "Follow Plume global permission mode",
 	tipPolicyAsk:           "Require approval for all tool calls and file writes",
 	tipPolicyAuto:          "Auto-approve safe workspace actions; prompt for high-risk actions",
+	fieldAutoTitle:         "First-turn auto-title",
+	optAutoTitleNative:     "Native only (recommended)",
+	optAutoTitleDedicated:  "Dedicated isolated run",
+	tipAutoTitleNative:     "Skip spawning a concurrent agy process; use Plume title model or native agy titles",
+	tipAutoTitleDedicated:  "Spawn a temporary isolated agy process when no global title model is set (uses quota)",
 	fieldOverridePath:      "agy executable override",
 	phOverridePath:         "Leave blank to resolve agy from PATH",
 	tipOverridePath:        "Leave blank to resolve from PATH; changing restarts the shared pool",

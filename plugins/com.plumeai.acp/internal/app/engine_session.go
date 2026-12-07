@@ -46,6 +46,55 @@ func (a *hostStdioAdapter) Spawn(ctx context.Context, req pluginsdk.ProcessSpawn
 	return a.host.ProcessStdio().Spawn(ctx, req)
 }
 
+func (a *hostStdioAdapter) SpawnWithSeeds(ctx context.Context, req pluginsdk.ProcessSpawnRequest, seeds []acp.TempDirSeedFile) (pluginsdk.ProcessSpawnResult, error) {
+	if len(seeds) == 0 {
+		return a.Spawn(ctx, req)
+	}
+	if a.host == nil {
+		return pluginsdk.ProcessSpawnResult{}, errors.New("host is nil")
+	}
+	wire := struct {
+		Binary           string                `json:"binary"`
+		OverridePath     string                `json:"overridePath,omitempty"`
+		Args             []string              `json:"args,omitempty"`
+		CWD              string                `json:"cwd,omitempty"`
+		CWDMode          string                `json:"cwdMode,omitempty"`
+		Env              map[string]string     `json:"env,omitempty"`
+		StripEnv         []string              `json:"stripEnv,omitempty"`
+		SandboxMode      string                `json:"sandboxMode,omitempty"`
+		AllowWriteDirs   []string              `json:"allowWriteDirs,omitempty"`
+		TempDir          bool                  `json:"tempDir,omitempty"`
+		TempDirEnvKey    string                `json:"tempDirEnvKey,omitempty"`
+		TempDirSeedFiles []acp.TempDirSeedFile `json:"tempDirSeedFiles,omitempty"`
+	}{
+		Binary:           req.Binary,
+		OverridePath:     req.OverridePath,
+		Args:             req.Args,
+		CWD:              req.CWD,
+		CWDMode:          req.CWDMode,
+		Env:              req.Env,
+		StripEnv:         req.StripEnv,
+		SandboxMode:      req.SandboxMode,
+		AllowWriteDirs:   req.AllowWriteDirs,
+		TempDir:          req.TempDir,
+		TempDirEnvKey:    req.TempDirEnvKey,
+		TempDirSeedFiles: seeds,
+	}
+	payload, err := json.Marshal(wire)
+	if err != nil {
+		return pluginsdk.ProcessSpawnResult{}, err
+	}
+	res, err := a.host.Capability(ctx, pluginapi.CapProcessStdio, "spawn", "", "", payload)
+	if err != nil {
+		return pluginsdk.ProcessSpawnResult{}, err
+	}
+	var out pluginsdk.ProcessSpawnResult
+	if err := json.Unmarshal(res.Data, &out); err != nil {
+		return pluginsdk.ProcessSpawnResult{}, err
+	}
+	return out, nil
+}
+
 func (a *hostStdioAdapter) Write(ctx context.Context, procID string, data []byte) (pluginsdk.ProcessWriteResult, error) {
 	return a.host.ProcessStdio().Write(ctx, procID, data)
 }
@@ -78,6 +127,26 @@ func (s *hostStoreAdapter) Set(ctx context.Context, key string, val any) error {
 	return s.host.Store().Set(ctx, key, val)
 }
 
+func canReuseMCPServers(persisted *acp.PersistedSessionState, currentKeys []string, currentFP string) bool {
+	if persisted == nil {
+		return false
+	}
+	// agy 会在会话库持久化已接入的 MCP，仅当已记录 MCP 被移除或改 URL 时才强制换新会话，纯新增 MCP 允许继续复用上下文。
+	if len(persisted.MCPServerKeys) > 0 {
+		curSet := make(map[string]struct{}, len(currentKeys))
+		for _, k := range currentKeys {
+			curSet[k] = struct{}{}
+		}
+		for _, prev := range persisted.MCPServerKeys {
+			if _, ok := curSet[prev]; !ok {
+				return false
+			}
+		}
+		return true
+	}
+	return persisted.MCPFingerprint == "" || persisted.MCPFingerprint == currentFP
+}
+
 func establishSession(
 	ctx context.Context,
 	conn *acp.Connection,
@@ -85,13 +154,14 @@ func establishSession(
 	sessCWD string,
 	canonicalCWD string,
 	mcpServers []acp.HTTPMCPServer,
+	mcpKeys []string,
 	mcpFP string,
 	sysDelivery SystemPromptDelivery,
 	resetSession bool,
 ) (acp.SessionNewResult, bool, error) {
-	mcpUnchanged := persisted != nil && persisted.MCPFingerprint == mcpFP
+	mcpOK := canReuseMCPServers(persisted, mcpKeys, mcpFP)
 	canReuse := !resetSession && persisted != nil && !persisted.Poisoned &&
-		persisted.NativeSessionID != "" && persisted.CanonicalCWD == canonicalCWD && mcpUnchanged
+		persisted.NativeSessionID != "" && persisted.CanonicalCWD == canonicalCWD && mcpOK
 	if canReuse {
 		resumeParams := acp.SessionResumeParams{
 			SessionID:    persisted.NativeSessionID,

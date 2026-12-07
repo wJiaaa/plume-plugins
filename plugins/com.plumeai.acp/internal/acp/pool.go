@@ -83,15 +83,17 @@ type AcquireOptions struct {
 
 // SharedServerEntry 表示一条初始化完成的共享 ACP 常驻连接。
 type SharedServerEntry struct {
-	ProfileKey  string
-	ProcID      string
-	PID         int
-	ResolvedCWD string
-	TempDir     string
-	RPC         *RPCClient
-	Connection  *Connection
-	InitResult  InitializeResult
-	Dialect     DialectBridge
+	ProfileKey   string
+	ProcID       string
+	PID          int
+	ResolvedCWD  string
+	TempDir      string
+	SpawnedAt    time.Time
+	MCPReadyOnce sync.Once
+	RPC          *RPCClient
+	Connection   *Connection
+	InitResult   InitializeResult
+	Dialect      DialectBridge
 }
 
 // PoolOptions 配置 SharedServerPool 的并发与空闲参数。
@@ -103,11 +105,14 @@ type PoolOptions struct {
 }
 
 type serverRecord struct {
-	entry     *SharedServerEntry
-	mu        sync.Mutex
-	sessions  map[string]*SessionHandlers
-	idleTimer *time.Timer
-	retired   bool
+	entry         *SharedServerEntry
+	mu            sync.Mutex
+	sessions      map[string]*sessionSlot
+	creatingCount int
+	earlyOrder    []string
+	earlyUpdates  map[string][]RawSessionUpdate
+	idleTimer     *time.Timer
+	retired       bool
 }
 
 type inFlightStart struct {
@@ -254,7 +259,44 @@ func (p *SharedServerPool) Acquire(ctx context.Context, opts AcquireOptions) (*S
 	return p.waitInFlight(ctx, opts.ProfileKey, holder)
 }
 
-// RegisterSession 为指定 profileKey 下的 sessionId 注册独立路由处理器，返回幂等注销函数。
+// BeginSessionSetup 标记指定 profileKey 正处于建连/恢复窗口，
+// 使 session/new 返回前提前到达的 session/update 先按 sessionId 有界缓存，待 RegisterSession 时严格按序回放。
+func (p *SharedServerPool) BeginSessionSetup(profileKey string) func() {
+	p.mu.Lock()
+	rec := p.entries[profileKey]
+	p.mu.Unlock()
+	if rec == nil {
+		return func() {}
+	}
+	rec.mu.Lock()
+	if rec.retired || rec.entry.RPC.IsClosed() {
+		rec.mu.Unlock()
+		return func() {}
+	}
+	rec.creatingCount++
+	p.clearIdleTimerLocked(rec)
+	rec.mu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			rec.mu.Lock()
+			if rec.creatingCount > 0 {
+				rec.creatingCount--
+			}
+			if rec.creatingCount == 0 {
+				clear(rec.earlyUpdates)
+				rec.earlyOrder = nil
+				if !rec.retired && !rec.entry.RPC.IsClosed() && len(rec.sessions) == 0 {
+					p.scheduleIdleTimerLocked(rec)
+				}
+			}
+			rec.mu.Unlock()
+		})
+	}
+}
+
+// RegisterSession 为指定 profileKey 下的 sessionId 注册独立路由处理器，回放建连期缓存事件并返回幂等注销函数。
 func (p *SharedServerPool) RegisterSession(profileKey, sessionID string, handlers SessionHandlers) (func(), error) {
 	if sessionID == "" {
 		return nil, errors.New("RegisterSession requires a non-empty sessionID")
@@ -265,24 +307,32 @@ func (p *SharedServerPool) RegisterSession(profileKey, sessionID string, handler
 	if rec == nil {
 		return nil, fmt.Errorf("no active shared ACP server for profileKey %q", profileKey)
 	}
-	h := handlers
 	rec.mu.Lock()
 	if rec.retired || rec.entry.RPC.IsClosed() {
 		rec.mu.Unlock()
 		return nil, fmt.Errorf("no active shared ACP server for profileKey %q", profileKey)
 	}
 	p.clearIdleTimerLocked(rec)
-	rec.sessions[sessionID] = &h
+	buffered := popEarlyUpdatesLocked(rec, sessionID)
+	slot := &sessionSlot{
+		handlers:  handlers,
+		replaying: len(buffered) > 0,
+	}
+	rec.sessions[sessionID] = slot
 	rec.mu.Unlock()
+
+	if len(buffered) > 0 {
+		replaySessionSlotUpdates(rec, slot, buffered)
+	}
 
 	var once sync.Once
 	return func() {
 		once.Do(func() {
 			rec.mu.Lock()
-			if rec.sessions[sessionID] == &h {
+			if rec.sessions[sessionID] == slot {
 				delete(rec.sessions, sessionID)
 			}
-			if !rec.retired && !rec.entry.RPC.IsClosed() && len(rec.sessions) == 0 {
+			if !rec.retired && !rec.entry.RPC.IsClosed() && len(rec.sessions) == 0 && rec.creatingCount == 0 {
 				p.scheduleIdleTimerLocked(rec)
 			}
 			rec.mu.Unlock()

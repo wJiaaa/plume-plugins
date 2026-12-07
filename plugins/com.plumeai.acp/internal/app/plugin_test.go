@@ -55,6 +55,7 @@ func newFakeAgyHarness(t *testing.T, wsDir string) (*fakeAgyHarness, *plugintest
 		UsageWait:    30 * time.Millisecond,
 		TitleTimeout: 5 * time.Second,
 		UsageTimeout: 5 * time.Second,
+		MCPReadyWait: -1,
 	})
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)
@@ -127,7 +128,14 @@ func (f *fakeAgyHarness) handleProcessStdio(_ context.Context, action string, ra
 		f.mu.Lock()
 		f.seq++
 		pid := fmt.Sprintf("proc-%d", f.seq)
-		st := &mockProcState{id: pid, args: req.Args, tempDir: req.TempDir, pendingReq: make(map[any]chan map[string]any)}
+		isIsolated := req.TempDir
+		for _, a := range req.Args {
+			if a == "--gemini-dir" {
+				isIsolated = true
+				break
+			}
+		}
+		st := &mockProcState{id: pid, args: req.Args, tempDir: isIsolated, pendingReq: make(map[any]chan map[string]any)}
 		f.procs[pid] = st
 		f.mu.Unlock()
 
@@ -533,6 +541,37 @@ func TestPluginEndToEndEngineAndNativeUI(t *testing.T) {
 	if err != nil || compRes.StopReason != "done" || len(compEvs) != 1 || compEvs[0].Kind != "compaction" || compEvs[0].UsedTokens != 0 || compEvs[0].WindowTokens != 500000 {
 		t.Fatalf("compact failed: err=%v res=%+v evs=%+v", err, compRes, compEvs)
 	}
+	if len(fake.lastPromptBlocks) != 1 || fake.lastPromptBlocks[0]["text"] != "/compact" {
+		t.Fatalf("compact must send bare '/compact' without trailing focus text, got %#v", fake.lastPromptBlocks)
+	}
+	// 默认 native_only 模式下，action="title" 不额外拉起临时 agy 进程。
+	fake.mu.Lock()
+	seqBeforeTitle := fake.seq
+	fake.mu.Unlock()
+	skipTitleRes, skipTitleEvs, err := h.RunEngineTurn(pluginapi.EngineTurnRequest{EngineID: "antigravity", Action: "title", Text: "帮我查 bug"})
+	fake.mu.Lock()
+	seqAfterSkipTitle := fake.seq
+	fake.mu.Unlock()
+	if err != nil || skipTitleRes.StopReason != "done" || skipTitleRes.Text != "" || len(skipTitleEvs) != 0 || seqAfterSkipTitle != seqBeforeTitle {
+		t.Fatalf("default native_only title must skip spawning: err=%v res=%+v evs=%+v seq=%d->%d", err, skipTitleRes, skipTitleEvs, seqBeforeTitle, seqAfterSkipTitle)
+	}
+
+	// 显式开启 dedicated 模式不重建主对话进程池，且允许隔离起标题。
+	saveAutoTitleResp, err := h.CallUIRPC(pluginapi.UIRPCRequest{
+		SurfaceID: ui.SettingsSlotID,
+		Method:    "saveSettings",
+		Args:      json.RawMessage(`{"autoTitleMode":"dedicated"}`),
+	})
+	if err != nil {
+		t.Fatalf("saveSettings autoTitleMode=dedicated failed: %v", err)
+	}
+	var saveAutoTitleOut struct {
+		OK          bool `json:"ok"`
+		RetiredPool int  `json:"retiredPool"`
+	}
+	if err := json.Unmarshal(saveAutoTitleResp.Result, &saveAutoTitleOut); err != nil || !saveAutoTitleOut.OK || saveAutoTitleOut.RetiredPool != 0 {
+		t.Fatalf("expected autoTitleMode update ok with 0 retired pools, got %s err=%v", string(saveAutoTitleResp.Result), err)
+	}
 	titleRes, titleEvs, err := h.RunEngineTurn(pluginapi.EngineTurnRequest{EngineID: "antigravity", Action: "title", Text: "帮我查 bug"})
 	if err != nil || titleRes.Text != "沙箱隔离标题" || len(titleEvs) != 1 || titleEvs[0].Kind != "session_title" {
 		t.Fatalf("title failed: err=%v res=%+v evs=%+v", err, titleRes, titleEvs)
@@ -621,6 +660,7 @@ func TestPluginEndToEndEngineAndNativeUI(t *testing.T) {
 			ui.FieldOverridePath:      json.RawMessage(`"/usr/local/bin/agy"`),
 			ui.FieldSandboxMode:       json.RawMessage(`"workspace-write"`),
 			ui.FieldPermissionPolicy:  json.RawMessage(`"auto"`),
+			ui.FieldAutoTitleMode:     json.RawMessage(`"native_only"`),
 			ui.FieldExtraBlockedRoots: json.RawMessage(`"/opt/secrets"`),
 		},
 	})

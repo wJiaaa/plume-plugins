@@ -146,6 +146,7 @@ func (p *Plugin) buildSettingsState(ctx context.Context, host *pluginsdk.Host) u
 		OverridePath:      settings.OverridePath,
 		SandboxMode:       settings.SandboxMode,
 		PermissionPolicy:  settings.PermissionPolicy,
+		AutoTitleMode:     settings.AutoTitleMode,
 		ExtraBlockedRoots: strings.Join(settings.ExtraBlockedRoots, "\n"),
 	}
 	if p.formDraft != nil {

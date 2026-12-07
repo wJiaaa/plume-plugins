@@ -51,15 +51,16 @@ type DiscoveredCatalog struct {
 
 // DiscoverModelsOptions 配置模型目录探测参数。
 type DiscoverModelsOptions struct {
-	Bridge        acp.StdioBridge
-	Store         StoreBridge
-	OverridePath  string
-	Force         bool
-	VersionResult *VersionCheckResult
-	ClientName    string
-	ClientVersion string
-	CommandsWait  time.Duration
-	UsageWait     time.Duration
+	Bridge          acp.StdioBridge
+	Store           StoreBridge
+	OverridePath    string
+	SourceGeminiDir string
+	Force           bool
+	VersionResult   *VersionCheckResult
+	ClientName      string
+	ClientVersion   string
+	CommandsWait    time.Duration
+	UsageWait       time.Duration
 }
 
 // DiscoverModelsResult 表示模型目录探测的最终输出。
@@ -154,24 +155,8 @@ func runLiveDiscovery(ctx context.Context, opts DiscoverModelsOptions, cli Versi
 	if usageWait <= 0 {
 		usageWait = DefaultUsageWait
 	}
-	spec := BuildLaunchSpec(LaunchOptions{
-		OverridePath:  opts.OverridePath,
-		CWDMode:       "isolated-empty",
-		SandboxMode:   "workspace-write",
-		TempDir:       true,
-		TempDirEnvKey: DiscoveryTempDirEnvKey,
-	})
-	spawned, err := opts.Bridge.Spawn(ctx, pluginsdk.ProcessSpawnRequest{
-		Binary:        spec.Binary,
-		OverridePath:  spec.OverridePath,
-		Args:          spec.Args,
-		CWDMode:       spec.CWDMode,
-		SandboxMode:   spec.SandboxMode,
-		Env:           spec.Env,
-		StripEnv:      spec.StripEnv,
-		TempDir:       spec.TempDir,
-		TempDirEnvKey: spec.TempDirEnvKey,
-	})
+	spec := BuildIsolatedProbeLaunchSpec(opts.OverridePath)
+	spawned, err := acp.SpawnWithLaunchSpec(ctx, opts.Bridge, spec)
 	if err != nil {
 		return DiscoveredCatalog{}, err
 	}

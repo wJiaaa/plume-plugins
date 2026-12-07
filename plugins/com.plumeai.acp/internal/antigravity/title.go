@@ -7,9 +7,9 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/acp"
-	"github.com/wJiaaa/plume/pkg/pluginsdk"
 )
 
 const (
@@ -17,6 +17,7 @@ const (
 	maxTitleInputRunes  = 500
 	maxTitleOutputRunes = 30
 	minTitleOutputRunes = 2
+	maxTitleRawBytes    = 4096
 )
 
 var (
@@ -30,6 +31,7 @@ var (
 type TitleGenOptions struct {
 	Bridge           acp.StdioBridge
 	OverridePath     string
+	SourceGeminiDir  string
 	ModelID          string
 	UserMessage      string
 	AssistantMessage string
@@ -43,7 +45,7 @@ func BuildTitlePrompt(userMsg, assistantMsg string) string {
 	u := truncateRunes(strings.TrimSpace(userMsg), maxTitleInputRunes)
 	a := truncateRunes(strings.TrimSpace(assistantMsg), maxTitleInputRunes)
 	var b strings.Builder
-	b.WriteString("请根据以下对话内容生成一个简短的纯文本对话标题（不超过 18 个字，与用户语言一致）。只输出标题文本，不要加引号、序号、Markdown 或任何解释。\n\n用户：")
+	b.WriteString("请根据以下对话内容生成一个简短的纯文本对话标题（不超过 18 个字，与用户语言一致）。只输出标题文本，不要加引号、序号、Markdown 或任何解释；严禁调用任何工具、读取文件或执行命令。\n\n用户：")
 	b.WriteString(u)
 	if a != "" {
 		b.WriteString("\n\n助手：")
@@ -130,24 +132,8 @@ func GenerateSessionTitle(ctx context.Context, opts TitleGenOptions) string {
 	tctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	spec := BuildLaunchSpec(LaunchOptions{
-		OverridePath:  opts.OverridePath,
-		CWDMode:       "isolated-empty",
-		SandboxMode:   "read-only",
-		TempDir:       true,
-		TempDirEnvKey: DiscoveryTempDirEnvKey,
-	})
-	spawned, err := opts.Bridge.Spawn(tctx, pluginsdk.ProcessSpawnRequest{
-		Binary:        spec.Binary,
-		OverridePath:  spec.OverridePath,
-		Args:          spec.Args,
-		CWDMode:       spec.CWDMode,
-		SandboxMode:   spec.SandboxMode,
-		Env:           spec.Env,
-		StripEnv:      spec.StripEnv,
-		TempDir:       spec.TempDir,
-		TempDirEnvKey: spec.TempDirEnvKey,
-	})
+	spec := BuildIsolatedProbeLaunchSpec(opts.OverridePath)
+	spawned, err := acp.SpawnWithLaunchSpec(tctx, opts.Bridge, spec)
 	if err != nil {
 		return ""
 	}
@@ -173,18 +159,33 @@ func GenerateSessionTitle(ctx context.Context, opts TitleGenOptions) string {
 	}
 
 	var (
-		mu   sync.Mutex
-		text strings.Builder
+		mu            sync.Mutex
+		text          strings.Builder
+		abortedByTool bool
 	)
 	conn, err := acp.NewConnection(rpc, DefaultDialect, acp.ConnectionHandlers{
 		OnSessionUpdate: func(_ string, upd acp.RawSessionUpdate) {
-			if firstString(upd, "sessionUpdate", "type") != "agent_message_chunk" {
-				return
-			}
-			chunk := extractUpdateText(upd)
-			if chunk != "" {
+			switch firstString(upd, "sessionUpdate", "type") {
+			case "tool_call", "tool_call_update":
+				// 标题生成严格禁止工具行为：一旦模型尝试调工具立即取消并丢弃输出。
 				mu.Lock()
-				text.WriteString(chunk)
+				abortedByTool = true
+				mu.Unlock()
+				cancel()
+				return
+			case "agent_message_chunk":
+				chunk := extractUpdateText(upd)
+				if chunk == "" {
+					return
+				}
+				mu.Lock()
+				if !abortedByTool && text.Len() < maxTitleRawBytes {
+					rem := maxTitleRawBytes - text.Len()
+					if len(chunk) > rem {
+						chunk = sliceTitleUTF8Bytes(chunk, rem)
+					}
+					text.WriteString(chunk)
+				}
 				mu.Unlock()
 			}
 		},
@@ -219,9 +220,27 @@ func GenerateSessionTitle(ctx context.Context, opts TitleGenOptions) string {
 		return ""
 	}
 	mu.Lock()
+	aborted := abortedByTool
 	raw := text.String()
 	mu.Unlock()
+	if aborted {
+		return ""
+	}
 	return CleanSessionTitle(raw)
+}
+
+func sliceTitleUTF8Bytes(s string, maxBytes int) string {
+	if maxBytes <= 0 || s == "" {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
 }
 
 func extractUpdateText(upd map[string]any) string {

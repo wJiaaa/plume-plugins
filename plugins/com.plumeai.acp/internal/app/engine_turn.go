@@ -62,12 +62,7 @@ func (p *Plugin) executeTurnAttempt(
 
 	canonicalCWD := CanonicalizeWorkspaceCWD(req.CWD)
 	blockedRoots := MergeBlockedRoots(settings.ExtraBlockedRoots, cli.ProtectedDirs)
-	sandboxMode := settings.SandboxMode
-	var allowWrite []string
-	if sandboxMode == "workspace-write" {
-		allowWrite = ComputeSafeAllowWriteDirs(canonicalCWD, blockedRoots)
-	}
-	profileKey := BuildProfileKey(settings, canonicalCWD, false)
+	sandboxMode, allowWrite, profileKey := computeTurnSandbox(settings, canonicalCWD, blockedRoots, req.ReadOnly)
 
 	entry, err := pool.Acquire(ctx, acp.AcquireOptions{
 		ProfileKey: profileKey,
@@ -91,6 +86,7 @@ func (p *Plugin) executeTurnAttempt(
 	defer interactCancel()
 	effectivePermMode := EffectivePermissionMode(settings.PermissionPolicy, req.PermissionMode)
 	promptDone := make(chan struct{})
+	flight := newTurnFlight()
 	rec := &activeTurnRecord{
 		turnID:         req.TurnID,
 		sessionID:      req.SessionID,
@@ -102,6 +98,8 @@ func (p *Plugin) executeTurnAttempt(
 		cancel:         promptCancel,
 		interactCtx:    interactCtx,
 		interactCancel: interactCancel,
+		promptCtx:      promptCtx,
+		flight:         flight,
 	}
 	p.registerActiveTurn(rec)
 	defer p.unregisterActiveTurn(req.TurnID)
@@ -119,14 +117,31 @@ func (p *Plugin) executeTurnAttempt(
 
 	persisted := loadPersistedSession(ctx, run.SessionStore())
 	mcpServers := ToACPHTTPMCPServers(req.MCPServers)
+	mcpKeys := CollectMCPServerKeys(req.MCPServers)
 	mcpFP := ComputeMCPServersFingerprint(req.MCPServers)
 	sysDelivery := ResolveSystemPromptDelivery(&entry.InitResult, entry.Connection.ProtocolVersion(), req.SystemPromptAppend)
+
+	stream := newTurnStreamState(promptCtx, run, antigravity.DefaultDialect, acp.PermissionEvalContext{
+		Dialect:           antigravity.DefaultDialect,
+		WorkspaceCWD:      canonicalCWD,
+		PermissionMode:    effectivePermMode,
+		ReadOnly:          req.ReadOnly,
+		ExtraBlockedRoots: blockedRoots,
+		TrustedMCPServers: collectMCPServerNames(req.MCPServers),
+	})
+	stream.interactCtx = interactCtx
+	stream.cancelCheck = rec.wasCancelled
+	stream.onCommandsUpdate = p.updateCachedSlashCommands
+	defer stream.dispose()
+
+	endSetup := pool.BeginSessionSetup(profileKey)
+	defer endSetup()
 
 	sessCWD := canonicalCWD
 	if sessCWD == "" {
 		sessCWD = entry.ResolvedCWD
 	}
-	sessRes, isFirstTurn, err := establishSession(ctx, entry.Connection, persisted, sessCWD, canonicalCWD, mcpServers, mcpFP, sysDelivery, req.ResetSession)
+	sessRes, isFirstTurn, err := establishSession(ctx, entry.Connection, persisted, sessCWD, canonicalCWD, mcpServers, mcpKeys, mcpFP, sysDelivery, req.ResetSession)
 	if err != nil {
 		close(promptDone)
 		return p.classifyTurnError(err, cli.SSHEnvVar), false
@@ -134,6 +149,21 @@ func (p *Plugin) executeTurnAttempt(
 	rec.mu.Lock()
 	rec.nativeSessionID = sessRes.SessionID
 	rec.mu.Unlock()
+	stream.seedPeakTokens(persistedPeak(persisted, isFirstTurn))
+
+	// 建连完成后立即注册路由并回放建连期缓存事件，再执行 applySessionOptions，防止切模型期间丢失 usage_update / commands。
+	unreg, err := pool.RegisterSession(profileKey, sessRes.SessionID, acp.SessionHandlers{
+		OnSessionUpdate: stream.handleSessionUpdate,
+		OnPermission:    stream.handlePermission,
+		OnElicitation:   stream.handleElicitation,
+		OnNotification:  stream.handleNotification,
+	})
+	endSetup()
+	if err != nil {
+		close(promptDone)
+		return pluginapi.EngineTurnResult{StopReason: "error", ErrorMessage: err.Error()}, false
+	}
+	defer unreg()
 
 	effectiveModelID := modelID
 	if err := applySessionOptions(ctx, entry.Connection, &sessRes, req.ReadOnly, effectiveModelID, req.ThinkingEffort); err != nil {
@@ -150,32 +180,6 @@ func (p *Plugin) executeTurnAttempt(
 		}
 	}
 
-	stream := newTurnStreamState(promptCtx, run, antigravity.DefaultDialect, acp.PermissionEvalContext{
-		Dialect:           antigravity.DefaultDialect,
-		WorkspaceCWD:      canonicalCWD,
-		PermissionMode:    effectivePermMode,
-		ReadOnly:          req.ReadOnly,
-		ExtraBlockedRoots: blockedRoots,
-		TrustedMCPServers: collectMCPServerNames(req.MCPServers),
-	})
-	stream.interactCtx = interactCtx
-	stream.cancelCheck = rec.wasCancelled
-	stream.onCommandsUpdate = p.updateCachedSlashCommands
-	stream.seedPeakTokens(persistedPeak(persisted, isFirstTurn))
-	defer stream.dispose()
-
-	unreg, err := pool.RegisterSession(profileKey, sessRes.SessionID, acp.SessionHandlers{
-		OnSessionUpdate: stream.handleSessionUpdate,
-		OnPermission:    stream.handlePermission,
-		OnElicitation:   stream.handleElicitation,
-		OnNotification:  stream.handleNotification,
-	})
-	if err != nil {
-		close(promptDone)
-		return pluginapi.EngineTurnResult{StopReason: "error", ErrorMessage: err.Error()}, false
-	}
-	defer unreg()
-
 	knownCmds := p.resolveKnownSlashCommands(ctx, run.Host)
 	needBriefing := isFirstTurn || (persisted != nil && !persisted.BriefingDelivered)
 	pendingReinject := persisted != nil && persisted.PendingCompactionReinject && !isFirstTurn
@@ -190,7 +194,24 @@ func (p *Plugin) executeTurnAttempt(
 		return pluginapi.EngineTurnResult{StopReason: "error", ErrorMessage: err.Error()}, false
 	}
 
-	promptRes, promptErr := entry.Connection.SessionPrompt(promptCtx, sessRes.SessionID, blocks, 0)
+	mcpWait := p.opts.MCPReadyWait
+	if mcpWait == 0 {
+		mcpWait = 5 * time.Second
+	}
+	if mcpWait > 0 {
+		entry.MCPReadyOnce.Do(func() {
+			antigravity.WaitForGlobalMCPReady(promptCtx, resolveAgyDataDir(), entry.SpawnedAt, mcpWait)
+		})
+	}
+	childObs := antigravity.NewChildObserver(resolveAgyDataDir(), sessRes.SessionID, p.opts.ChildObserverInterval, stream.handleChildObserverEvent)
+	childObs.SeedExisting()
+	childObs.Start()
+	defer childObs.Stop()
+
+	flight.startPrimary(promptCtx, entry.Connection, sessRes.SessionID, blocks)
+	promptRes, promptErr := flight.waitAll(rec.wasCancelled, func() {
+		stream.insertSteerBoundary()
+	})
 
 	// 处理 Google #3501 验证挑战（单回合最多恢复一次）。
 	if !rec.wasCancelled() {
@@ -203,8 +224,8 @@ func (p *Plugin) executeTurnAttempt(
 	rec.mu.Lock()
 	rec.closed = true
 	rec.mu.Unlock()
-	waitSteerDone(rec, 2*time.Second)
 
+	childObs.Stop()
 	unreg()
 	stream.finishAll()
 
@@ -226,6 +247,7 @@ func (p *Plugin) executeTurnAttempt(
 		PeakContextTokens:         peakTokens,
 		PendingCompactionReinject: stream.pendingReinject(pendingReinject, consumedReinject),
 		MCPFingerprint:            mcpFP,
+		MCPServerKeys:             mcpKeys,
 		UpdatedAt:                 time.Now().UnixMilli(),
 	}
 	savePersistedSession(run.SessionStore(), nextState)
@@ -264,22 +286,10 @@ func (p *Plugin) executeTurnAttempt(
 		out.OutputTokens = promptRes.Usage.OutputTokens
 		out.CacheReadTokens = promptRes.Usage.CachedReadTokens
 		out.CacheWriteTokens = promptRes.Usage.CachedWriteToken
+	} else if used := stream.latestUsedTokens(); used > 0 {
+		out.InputTokens = used
 	}
 	return sanitizeTurnResult(out), false
-}
-
-func waitSteerDone(rec *activeTurnRecord, timeout time.Duration) {
-	done := make(chan struct{})
-	go func() {
-		rec.steerWG.Wait()
-		close(done)
-	}()
-	t := time.NewTimer(timeout)
-	defer t.Stop()
-	select {
-	case <-done:
-	case <-t.C:
-	}
 }
 
 func (p *Plugin) handleVerificationRecovery(

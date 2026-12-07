@@ -4,7 +4,6 @@
 package antigravity
 
 import (
-	"fmt"
 	"strings"
 	"sync"
 	"time"
@@ -17,9 +16,10 @@ const (
 
 // SubagentEmitter 定义子代理追踪器向外发射父会话工具卡片事件的回调。
 type SubagentEmitter struct {
-	OnStart func(toolCallID, toolName string, toolInput map[string]any)
-	OnDelta func(toolCallID, delta string)
-	OnDone  func(toolCallID, toolName, output string, isError bool)
+	OnStart       func(toolCallID, toolName string, toolInput map[string]any)
+	OnUpdateStart func(toolCallID, toolName string, toolInput map[string]any)
+	OnDelta       func(toolCallID, delta string)
+	OnDone        func(toolCallID, toolName, output string, isError bool)
 }
 
 type childTrackState struct {
@@ -31,6 +31,7 @@ type childTrackState struct {
 	truncated  bool
 	pending    []string
 	status     string
+	tokens     int
 	finished   bool
 	isError    bool
 	flushTimer *time.Timer
@@ -61,6 +62,7 @@ func NewSubagentTracker(coalesce time.Duration, emitter SubagentEmitter) *Subage
 }
 
 // HandleChildUpdate 处理 `antigravity/session/child_update` 通知载荷。
+// 严格区分 `type=="update"`（嵌套 ACP SessionUpdate，绝不把内部工具 status 当作子代理终态）与 `type=="status"` / 扁平状态载荷。
 func (t *SubagentTracker) HandleChildUpdate(payload map[string]any) {
 	if len(payload) == 0 {
 		return
@@ -76,22 +78,48 @@ func (t *SubagentTracker) HandleChildUpdate(payload map[string]any) {
 	if childID == "" {
 		return
 	}
+
+	kind := strings.ToLower(strings.TrimSpace(firstString(payload, "type")))
+	isSessionUpdate := kind == "update" || (kind == "" && upd != nil && strings.TrimSpace(firstString(upd, "sessionUpdate")) != "")
 	label := strings.TrimSpace(firstString(payload, "label", "title", "name", "role"))
-	if label == "" && upd != nil {
+	if !isSessionUpdate && label == "" && upd != nil {
 		label = strings.TrimSpace(firstString(upd, "label", "title", "name", "role"))
 	}
-	status := strings.ToLower(strings.TrimSpace(firstString(payload, "status", "state")))
-	line := strings.TrimSpace(firstString(payload, "summary", "output", "message", "text", "delta", "detail"))
-	if upd != nil {
-		if line == "" {
-			line = strings.TrimSpace(firstString(upd, "summary", "output", "message", "text", "delta", "title"))
+
+	if isSessionUpdate {
+		line := ""
+		if upd != nil {
+			sessUpd := strings.ToLower(strings.TrimSpace(firstString(upd, "sessionUpdate", "type")))
+			switch sessUpd {
+			case "tool_call", "tool_call_update":
+				line = formatSubagentToolLine(upd)
+			default:
+				line = extractChildUpdateText(upd)
+			}
 		}
-		if status == "" {
-			status = strings.ToLower(strings.TrimSpace(firstString(upd, "status", "state")))
+		t.recordActivity(childID, label, line, "", 0, false)
+		return
+	}
+
+	status := strings.ToLower(strings.TrimSpace(firstString(payload, "state", "status")))
+	if status == "" && kind == "" && upd != nil {
+		status = strings.ToLower(strings.TrimSpace(firstString(upd, "state", "status")))
+	}
+	line := strings.TrimSpace(firstString(payload, "summary", "output", "message", "text", "delta", "detail"))
+	if line == "" && upd != nil {
+		line = strings.TrimSpace(firstString(upd, "summary", "output", "message", "text", "delta", "title"))
+	}
+	errText := strings.TrimSpace(firstString(payload, "error"))
+	if errText != "" {
+		if line == "" {
+			line = "错误：" + errText
+		} else if !strings.Contains(line, errText) {
+			line = line + "（" + errText + "）"
 		}
 	}
-	isErr := payload["isError"] == true || (upd != nil && upd["isError"] == true)
-	t.recordActivity(childID, label, line, status, isErr)
+	tokens := parsePositiveInt(payload["tokens"])
+	isErr := payload["isError"] == true || (upd != nil && upd["isError"] == true) || errText != ""
+	t.recordActivity(childID, label, line, status, tokens, isErr)
 }
 
 // HandleRelayedToolUpdate 吸收被父时间线过滤的 `<child-uuid>:<call-id>` 中继工具事件。
@@ -105,37 +133,20 @@ func (t *SubagentTracker) HandleRelayedToolUpdate(rawUpdate map[string]any) {
 	if childID == "" {
 		return
 	}
-	norm := NormalizeToolUpdate(rawUpdate)
-	var parts []string
-	if norm.ToolName != "" {
-		parts = append(parts, norm.ToolName)
-	}
-	if p := strings.TrimSpace(stringVal(norm.RawInput["path"])); p != "" {
-		parts = append(parts, p)
-	} else if cmd := strings.TrimSpace(stringVal(norm.RawInput["command"])); cmd != "" {
-		parts = append(parts, truncateRunes(cmd, 80))
-	} else if norm.Title != "" && norm.Title != norm.ToolName {
-		parts = append(parts, norm.Title)
-	}
-	line := ""
-	if len(parts) > 0 {
-		if norm.Status != "" {
-			line = fmt.Sprintf("[%s] %s", norm.Status, strings.Join(parts, " "))
-		} else {
-			line = strings.Join(parts, " ")
-		}
-	}
-	t.recordActivity(childID, "", line, "", false)
+	t.recordActivity(childID, "", formatSubagentToolLine(rawUpdate), "", 0, false)
 }
 
-func (t *SubagentTracker) recordActivity(childID, label, line, status string, isErr bool) {
+func (t *SubagentTracker) recordActivity(childID, label, line, status string, tokens int, isErr bool) {
 	t.mu.Lock()
 	if t.disposed {
 		t.mu.Unlock()
 		return
 	}
 	st, exists := t.children[childID]
-	var startInput map[string]any
+	var (
+		startInput  map[string]any
+		updateInput map[string]any
+	)
 	if !exists {
 		if label == "" {
 			label = "Subagent " + shortChildID(childID)
@@ -150,12 +161,19 @@ func (t *SubagentTracker) recordActivity(childID, label, line, status string, is
 			"label":          st.label,
 			"childSessionId": childID,
 		}
-	} else if label != "" && strings.HasPrefix(st.label, "Subagent ") {
+	} else if !st.finished && label != "" && label != st.label && (st.label == "Subagent" || strings.HasPrefix(st.label, "Subagent ")) {
 		st.label = label
+		updateInput = map[string]any{
+			"label":          st.label,
+			"childSessionId": childID,
+		}
 	}
 	if st.finished {
 		t.mu.Unlock()
 		return
+	}
+	if tokens > st.tokens {
+		st.tokens = tokens
 	}
 	if line != "" {
 		st.appendLine(line)
@@ -203,6 +221,12 @@ func (t *SubagentTracker) recordActivity(childID, label, line, status string, is
 	defer t.emitMu.Unlock()
 	if startInput != nil && t.emitter.OnStart != nil {
 		t.emitter.OnStart(toolID, "subagent", startInput)
+	} else if updateInput != nil {
+		if t.emitter.OnUpdateStart != nil {
+			t.emitter.OnUpdateStart(toolID, "subagent", updateInput)
+		} else if t.emitter.OnStart != nil {
+			t.emitter.OnStart(toolID, "subagent", updateInput)
+		}
 	}
 	if t.emittedDone[toolID] {
 		return

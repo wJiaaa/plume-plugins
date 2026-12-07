@@ -1,11 +1,9 @@
-// engine_compact.go 实现原生 /compact 上下文压缩、隔离自动标题回合、SteerTurn 运行中引导与 CancelTurn 优雅取消。
+// engine_compact.go 实现原生 /compact 上下文压缩、隔离自动标题回合与压缩事件状态收敛。
 package app
 
 import (
 	"context"
 	"encoding/json"
-	"fmt"
-	"os"
 	"strings"
 	"sync"
 	"time"
@@ -44,18 +42,14 @@ func (p *Plugin) runCompactTurn(ctx context.Context, run pluginsdk.EngineTurnRun
 		canonicalCWD = CanonicalizeWorkspaceCWD(req.CWD)
 	}
 	blockedRoots := MergeBlockedRoots(settings.ExtraBlockedRoots, cli.ProtectedDirs)
-	var allowWrite []string
-	if settings.SandboxMode == "workspace-write" {
-		allowWrite = ComputeSafeAllowWriteDirs(canonicalCWD, blockedRoots)
-	}
-	profileKey := BuildProfileKey(settings, canonicalCWD, false)
+	sandboxMode, allowWrite, profileKey := computeTurnSandbox(settings, canonicalCWD, blockedRoots, req.ReadOnly)
 	entry, err := pool.Acquire(ctx, acp.AcquireOptions{
 		ProfileKey: profileKey,
 		Dialect:    antigravity.DefaultDialect,
 		LaunchSpec: antigravity.BuildLaunchSpec(antigravity.LaunchOptions{
 			OverridePath:   settings.OverridePath,
 			CWDMode:        "isolated-empty",
-			SandboxMode:    settings.SandboxMode,
+			SandboxMode:    sandboxMode,
 			AllowWriteDirs: allowWrite,
 		}),
 		ClientName:    PluginID,
@@ -77,13 +71,25 @@ func (p *Plugin) runCompactTurn(ctx context.Context, run pluginsdk.EngineTurnRun
 		SystemPrompt: sysDelivery.V2Param,
 		Meta:         sysDelivery.SessionMeta,
 	}
-	if _, err := entry.Connection.SessionResume(ctx, resumeParams, 20*time.Second); err != nil {
-		if ctx.Err() != nil || antigravity.IsUnauthorizedError(err) {
-			return p.classifyTurnError(err, cli.SSHEnvVar), nil
+	endSetup := pool.BeginSessionSetup(profileKey)
+	defer endSetup()
+
+	var (
+		sessRes acp.SessionNewResult
+		resErr  error
+	)
+	sessRes, resErr = entry.Connection.SessionResume(ctx, resumeParams, 20*time.Second)
+	if resErr != nil {
+		if ctx.Err() != nil || antigravity.IsUnauthorizedError(resErr) {
+			return p.classifyTurnError(resErr, cli.SSHEnvVar), nil
 		}
-		if _, err2 := entry.Connection.SessionLoad(ctx, resumeParams, 20*time.Second); err2 != nil {
-			return p.classifyTurnError(err2, cli.SSHEnvVar), nil
+		sessRes, resErr = entry.Connection.SessionLoad(ctx, resumeParams, 20*time.Second)
+		if resErr != nil {
+			return p.classifyTurnError(resErr, cli.SSHEnvVar), nil
 		}
+	}
+	if sessRes.SessionID == "" {
+		sessRes.SessionID = persisted.NativeSessionID
 	}
 
 	promptCtx, promptCancel := context.WithCancel(context.Background())
@@ -95,7 +101,7 @@ func (p *Plugin) runCompactTurn(ctx context.Context, run pluginsdk.EngineTurnRun
 		turnID:          req.TurnID,
 		sessionID:       req.SessionID,
 		profileKey:      profileKey,
-		nativeSessionID: persisted.NativeSessionID,
+		nativeSessionID: sessRes.SessionID,
 		permissionMode:  EffectivePermissionMode(settings.PermissionPolicy, req.PermissionMode),
 		readOnly:        req.ReadOnly,
 		conn:            entry.Connection,
@@ -103,6 +109,7 @@ func (p *Plugin) runCompactTurn(ctx context.Context, run pluginsdk.EngineTurnRun
 		cancel:          promptCancel,
 		interactCtx:     interactCtx,
 		interactCancel:  interactCancel,
+		promptCtx:       promptCtx,
 	}
 	p.registerActiveTurn(rec)
 	defer p.unregisterActiveTurn(req.TurnID)
@@ -122,7 +129,7 @@ func (p *Plugin) runCompactTurn(ctx context.Context, run pluginsdk.EngineTurnRun
 		summaryBuf strings.Builder
 		compactErr string
 	)
-	unreg, err := pool.RegisterSession(profileKey, persisted.NativeSessionID, acp.SessionHandlers{
+	unreg, err := pool.RegisterSession(profileKey, sessRes.SessionID, acp.SessionHandlers{
 		OnSessionUpdate: func(upd acp.RawSessionUpdate) {
 			switch strField(upd, "sessionUpdate", "type") {
 			case "usage_update":
@@ -170,22 +177,24 @@ func (p *Plugin) runCompactTurn(ctx context.Context, run pluginsdk.EngineTurnRun
 			return acp.ElicitationResult{Action: "cancel"}
 		},
 	})
+	endSetup()
 	if err != nil {
 		close(promptDone)
 		return pluginapi.EngineTurnResult{StopReason: "error", ErrorMessage: err.Error()}, nil
 	}
 	defer unreg()
 
-	// 原生 /compact 严禁插入 \u200B，必须原样以用户斜杠命令发送。
-	cmdText := "/compact"
-	if focus := strings.TrimSpace(req.Text); focus != "" {
-		if strings.HasPrefix(focus, "/compact") {
-			cmdText = focus
-		} else {
-			cmdText = "/compact " + focus
-		}
+	compactModel := strings.TrimSpace(req.ModelID)
+	if compactModel == "" {
+		compactModel = persisted.ModelID
 	}
-	_, promptErr := entry.Connection.SessionPrompt(promptCtx, persisted.NativeSessionID, []acp.ContentBlock{{Type: "text", Text: cmdText}}, 60*time.Second)
+	if optErr := applySessionOptions(ctx, entry.Connection, &sessRes, req.ReadOnly, compactModel, req.ThinkingEffort); optErr != nil && antigravity.IsUnknownModelError(optErr.Error()) && compactModel != "" {
+		// 压缩目标模型已被下线时静默回退默认模型继续压缩。
+		_ = applySessionOptions(ctx, entry.Connection, &sessRes, req.ReadOnly, "", req.ThinkingEffort)
+	}
+
+	// agy 会把 /compact 后附加的任何文本当作下一轮普通对话执行，因此必须只发裸 /compact，且严禁插入 \u200B。
+	_, promptErr := entry.Connection.SessionPrompt(promptCtx, sessRes.SessionID, []acp.ContentBlock{{Type: "text", Text: "/compact"}}, 180*time.Second)
 	close(promptDone)
 	unreg()
 	if rec.wasCancelled() {
@@ -223,6 +232,10 @@ func (p *Plugin) runCompactTurn(ctx context.Context, run pluginsdk.EngineTurnRun
 func (p *Plugin) runTitleTurn(ctx context.Context, run pluginsdk.EngineTurnRun) (pluginapi.EngineTurnResult, error) {
 	req := run.Request
 	settings := p.getSettings(ctx, run.Host)
+	if settings.AutoTitleMode != AutoTitleModeDedicated {
+		// 默认仅接收主回合原生 session_info_update 或 Plume 全局 TitleModel，避免首轮并发拉起额外 agy 进程消耗主模型配额。
+		return pluginapi.EngineTurnResult{StopReason: "done"}, nil
+	}
 	userMsg, assistantMsg := splitTitleRequestPayload(req.Text, req.DisplayText)
 	title := antigravity.GenerateSessionTitle(ctx, antigravity.TitleGenOptions{
 		Bridge:           newHostStdioAdapter(run.Host),
@@ -252,120 +265,6 @@ func splitTitleRequestPayload(text, displayText string) (string, string) {
 		return text, displayText
 	}
 	return displayText, ""
-}
-
-func (p *Plugin) steerTurn(ctx context.Context, req pluginapi.EngineTurnSteerRequest, host *pluginsdk.Host) (pluginapi.EngineTurnSteerResponse, error) {
-	p.mu.Lock()
-	rec := p.activeTurns[req.TurnID]
-	p.mu.Unlock()
-	if rec == nil {
-		return pluginapi.EngineTurnSteerResponse{Accepted: false, Message: "未找到进行中的回合"}, nil
-	}
-	if req.PermissionMode != "" {
-		settings := p.getSettings(ctx, host)
-		wantMode := EffectivePermissionMode(settings.PermissionPolicy, req.PermissionMode)
-		if rec.permissionMode != "" && wantMode != rec.permissionMode {
-			return pluginapi.EngineTurnSteerResponse{Accepted: false, Message: "权限模式已变更，请等待本轮结束或取消后重试"}, nil
-		}
-	}
-	if req.ReadOnly != nil && *req.ReadOnly != rec.readOnly {
-		return pluginapi.EngineTurnSteerResponse{Accepted: false, Message: "只读模式已变更，请等待本轮结束或取消后重试"}, nil
-	}
-	steerText, _ := antigravity.PreprocessPrompt(strings.TrimSpace(req.Text), true, antigravity.PromptBudgetBytes)
-	if steerText == "" {
-		return pluginapi.EngineTurnSteerResponse{Accepted: false, Message: "引导指令为空"}, nil
-	}
-
-	rec.mu.Lock()
-	if rec.cancelRequested || rec.closed {
-		rec.mu.Unlock()
-		return pluginapi.EngineTurnSteerResponse{Accepted: false, Message: "当前回合已结束或取消"}, nil
-	}
-	nativeID := rec.nativeSessionID
-	conn := rec.conn
-	parentCtx := rec.interactCtx
-	if nativeID == "" || conn == nil {
-		rec.mu.Unlock()
-		return pluginapi.EngineTurnSteerResponse{Accepted: false, Message: "回合尚未就绪"}, nil
-	}
-	if parentCtx == nil {
-		parentCtx = context.Background()
-	}
-	rec.steerWG.Add(1)
-	rec.mu.Unlock()
-
-	// 绑定当前回合的取消上下文并发发送引导指令，受 CancelTurn 控制且在回合收尾前等待落盘。
-	errCh := make(chan error, 1)
-	go func() {
-		defer rec.steerWG.Done()
-		_, err := conn.SessionPrompt(parentCtx, nativeID, []acp.ContentBlock{{Type: "text", Text: steerText}}, 0)
-		errCh <- err
-		if err != nil && parentCtx.Err() == nil {
-			_, _ = fmt.Fprintf(os.Stderr, "[%s] steer session/prompt failed: %v\n", PluginID, err)
-		}
-	}()
-
-	earlyWait := time.NewTimer(120 * time.Millisecond)
-	defer earlyWait.Stop()
-	select {
-	case err := <-errCh:
-		if err != nil {
-			return pluginapi.EngineTurnSteerResponse{Accepted: false, Message: err.Error()}, nil
-		}
-		return pluginapi.EngineTurnSteerResponse{Accepted: true}, nil
-	case <-earlyWait.C:
-		return pluginapi.EngineTurnSteerResponse{Accepted: true}, nil
-	case <-ctx.Done():
-		return pluginapi.EngineTurnSteerResponse{Accepted: false, Message: ctx.Err().Error()}, nil
-	}
-}
-
-func (p *Plugin) cancelTurn(_ context.Context, body pluginapi.EngineTurnCancelBody, _ *pluginsdk.Host) error {
-	p.mu.Lock()
-	rec := p.activeTurns[body.TurnID]
-	pool := p.pool
-	p.mu.Unlock()
-	if rec == nil {
-		return nil
-	}
-	p.triggerTurnCancel(rec, pool)
-	return nil
-}
-
-func (p *Plugin) triggerTurnCancel(rec *activeTurnRecord, pool *acp.SharedServerPool) {
-	rec.cancelOnce.Do(func() {
-		rec.mu.Lock()
-		rec.cancelRequested = true
-		nativeID := rec.nativeSessionID
-		conn := rec.conn
-		profileKey := rec.profileKey
-		promptDone := rec.promptDone
-		cancelFn := rec.cancel
-		interactCancel := rec.interactCancel
-		rec.mu.Unlock()
-
-		// 立即取消挂起的审批/表单征询/#3501 验证卡与引导调用，避免 15s 宽限空等或误退休共享进程。
-		if interactCancel != nil {
-			interactCancel()
-		}
-
-		if conn == nil || nativeID == "" {
-			if cancelFn != nil {
-				cancelFn()
-			}
-			return
-		}
-		go func() {
-			conn.CancelWithGrace(context.Background(), nativeID, promptDone, func() {
-				if cancelFn != nil {
-					cancelFn()
-				}
-				if pool != nil {
-					pool.Retire(profileKey, "cancel_grace_timeout")
-				}
-			}, acp.CancelGraceDuration)
-		}()
-	})
 }
 
 func (s *turnStreamState) handleCompactionUpdate(upd acp.RawSessionUpdate) {

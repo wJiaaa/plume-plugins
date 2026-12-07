@@ -88,17 +88,6 @@ func TestDialectNormalizationSlashAndElicitation(t *testing.T) {
 		t.Fatalf("unexpected no-replacement normalization: %#v", noRep)
 	}
 
-	// KeepsTurnOpen 排除 IsDaemon 与 CronExpression。
-	if KeepsTurnOpen("run_command", map[string]any{"IsDaemon": true, "background": true}, "") {
-		t.Fatal("IsDaemon must not keep turn open")
-	}
-	if KeepsTurnOpen("schedule", map[string]any{"CronExpression": "*/5 * * * *"}, "") {
-		t.Fatal("CronExpression must not keep turn open")
-	}
-	if !KeepsTurnOpen("schedule", map[string]any{"DurationSeconds": 10}, "") {
-		t.Fatal("one-shot timer schedule should keep turn open")
-	}
-
 	// Elicitation q1 + q1_other 自定义填写省略 q1。
 	qs := ParseElicitationQuestions(acp.ElicitationRequest{
 		RequestedSchema: map[string]any{
@@ -412,5 +401,163 @@ func TestDiscoverModelsLiveAndFingerprintCache(t *testing.T) {
 	res2, err := DiscoverModels(context.Background(), DiscoverModelsOptions{Bridge: br, Store: store})
 	if err != nil || !res2.FromCache || br.spawns != spawnsBefore {
 		t.Fatalf("expected fingerprint cache hit without spawning, err=%v fromCache=%v spawns=%d/%d", err, res2.FromCache, br.spawns, spawnsBefore)
+	}
+}
+
+type mockTitleBridge struct {
+	mu       sync.Mutex
+	listener func(pluginapi.ProcessStdioEvent)
+	onPrompt func(emit func(any), rid any)
+	killed   bool
+}
+
+func (b *mockTitleBridge) Resolve(_ context.Context, _ pluginsdk.ProcessResolveRequest) (acp.ResolveResult, error) {
+	return acp.ResolveResult{Found: true, Path: "/usr/bin/agy", Fingerprint: "fp"}, nil
+}
+
+func (b *mockTitleBridge) Spawn(_ context.Context, _ pluginsdk.ProcessSpawnRequest) (pluginsdk.ProcessSpawnResult, error) {
+	return pluginsdk.ProcessSpawnResult{ProcID: "title-p1", PID: 99, ResolvedCWD: "/tmp/empty"}, nil
+}
+
+func (b *mockTitleBridge) SpawnWithSeeds(_ context.Context, _ pluginsdk.ProcessSpawnRequest, _ []acp.TempDirSeedFile) (pluginsdk.ProcessSpawnResult, error) {
+	return pluginsdk.ProcessSpawnResult{ProcID: "title-p1", PID: 99, ResolvedCWD: "/tmp/empty"}, nil
+}
+
+func (b *mockTitleBridge) Write(_ context.Context, procID string, data []byte) (pluginsdk.ProcessWriteResult, error) {
+	b.mu.Lock()
+	fn := b.listener
+	b.mu.Unlock()
+	if fn == nil {
+		return pluginsdk.ProcessWriteResult{BytesWritten: len(data)}, nil
+	}
+	emit := func(obj any) {
+		raw, _ := json.Marshal(obj)
+		raw = append(raw, '\n')
+		fn(pluginapi.ProcessStdioEvent{
+			ProcID:     procID,
+			Kind:       "stdout",
+			DataBase64: base64.StdEncoding.EncodeToString(raw),
+		})
+	}
+	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+		if line == "" {
+			continue
+		}
+		var req map[string]any
+		if json.Unmarshal([]byte(line), &req) != nil {
+			continue
+		}
+		method, _ := req["method"].(string)
+		id := req["id"]
+		switch method {
+		case "initialize":
+			go emit(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"protocolVersion": 1}})
+		case "session/new":
+			go emit(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"sessionId": "title-s1"}})
+		case "session/prompt":
+			if b.onPrompt != nil {
+				go b.onPrompt(emit, id)
+			}
+		}
+	}
+	return pluginsdk.ProcessWriteResult{BytesWritten: len(data)}, nil
+}
+
+func (b *mockTitleBridge) CloseStdin(_ context.Context, _ string) error { return nil }
+func (b *mockTitleBridge) Kill(_ context.Context, _ string, _ bool) (pluginsdk.ProcessKillResult, error) {
+	b.mu.Lock()
+	b.killed = true
+	b.mu.Unlock()
+	return pluginsdk.ProcessKillResult{OK: true, Exited: true}, nil
+}
+
+func (b *mockTitleBridge) OnEvent(_ string, fn func(pluginapi.ProcessStdioEvent)) func() {
+	b.mu.Lock()
+	b.listener = fn
+	b.mu.Unlock()
+	return func() {
+		b.mu.Lock()
+		b.listener = nil
+		b.mu.Unlock()
+	}
+}
+
+func TestGenerateSessionTitleAbortsOnToolCall(t *testing.T) {
+	for _, updateKind := range []string{"tool_call", "tool_call_update"} {
+		t.Run(updateKind, func(t *testing.T) {
+			br := &mockTitleBridge{
+				onPrompt: func(emit func(any), rid any) {
+					emit(map[string]any{
+						"jsonrpc": "2.0",
+						"method":  "session/update",
+						"params": map[string]any{
+							"sessionId": "title-s1",
+							"update": map[string]any{
+								"sessionUpdate": "agent_message_chunk",
+								"content":       map[string]any{"type": "text", "text": "看似正常的标题"},
+							},
+						},
+					})
+					emit(map[string]any{
+						"jsonrpc": "2.0",
+						"method":  "session/update",
+						"params": map[string]any{
+							"sessionId": "title-s1",
+							"update": map[string]any{
+								"sessionUpdate": updateKind,
+								"toolCallId":    "tc-1",
+								"title":         "run_command",
+							},
+						},
+					})
+					// 模拟随后服务端即使延迟返回结果，也必须已被立即取消并丢弃。
+					emit(map[string]any{"jsonrpc": "2.0", "id": rid, "result": map[string]any{"stopReason": "end_turn"}})
+				},
+			}
+			got := GenerateSessionTitle(context.Background(), TitleGenOptions{
+				Bridge:      br,
+				UserMessage: "请帮我排查线上连接池泄漏问题",
+				Timeout:     2 * time.Second,
+			})
+			if got != "" {
+				t.Fatalf("expected empty title when %s observed, got %q", updateKind, got)
+			}
+			br.mu.Lock()
+			killed := br.killed
+			br.mu.Unlock()
+			if !killed {
+				t.Fatalf("expected ephemeral title process killed after %s abort", updateKind)
+			}
+		})
+	}
+}
+
+func TestGenerateSessionTitleCapsRawOutput(t *testing.T) {
+	br := &mockTitleBridge{
+		onPrompt: func(emit func(any), rid any) {
+			emit(map[string]any{
+				"jsonrpc": "2.0",
+				"method":  "session/update",
+				"params": map[string]any{
+					"sessionId": "title-s1",
+					"update": map[string]any{
+						"sessionUpdate": "agent_message_chunk",
+						"content":       map[string]any{"type": "text", "text": "连接池泄漏排查\n" + strings.Repeat("冗长解释内容", 1200)},
+					},
+				},
+			})
+			emit(map[string]any{"jsonrpc": "2.0", "id": rid, "result": map[string]any{"stopReason": "end_turn"}})
+		},
+	}
+	got := GenerateSessionTitle(context.Background(), TitleGenOptions{
+		Bridge:      br,
+		UserMessage: "排查线上连接池泄漏问题",
+		Timeout:     2 * time.Second,
+	})
+	if got != "连接池泄漏排查" {
+		t.Fatalf("expected clean first-line title under raw byte cap, got %q", got)
+	}
+	if !strings.Contains(BuildTitlePrompt("排查连接池", ""), "严禁调用任何工具") {
+		t.Fatal("BuildTitlePrompt must explicitly forbid tool calls")
 	}
 }

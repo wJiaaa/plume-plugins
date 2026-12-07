@@ -378,7 +378,7 @@ func TestSessionOptionsDriftAndEstablishSessionFailFastAndMCPFingerprint(t *test
 
 	_, _, err := establishSession(context.Background(), conn, &acp.PersistedSessionState{
 		NativeSessionID: "unauth-sess", CanonicalCWD: "/repo", MCPFingerprint: "fp1",
-	}, "/repo", "/repo", nil, "fp1", SystemPromptDelivery{}, false)
+	}, "/repo", "/repo", nil, nil, "fp1", SystemPromptDelivery{}, false)
 	if err == nil || !antigravity.IsUnauthorizedError(err) {
 		t.Fatalf("expected fail-fast 401 error, got %v", err)
 	}
@@ -390,7 +390,7 @@ func TestSessionOptionsDriftAndEstablishSessionFailFastAndMCPFingerprint(t *test
 	methods = nil
 	resNew, isFirst, err := establishSession(context.Background(), conn, &acp.PersistedSessionState{
 		NativeSessionID: "old-sess", CanonicalCWD: "/repo", MCPFingerprint: "fp1",
-	}, "/repo", "/repo", nil, "fp2", SystemPromptDelivery{}, false)
+	}, "/repo", "/repo", nil, nil, "fp2", SystemPromptDelivery{}, false)
 	if err != nil || !isFirst || resNew.SessionID != "new-sess" || len(methods) != 1 || methods[0] != "session/new" {
 		t.Fatalf("MCPFingerprint drift must re-establish via session/new, res=%+v isFirst=%v methods=%v err=%v", resNew, isFirst, methods, err)
 	}
@@ -440,6 +440,8 @@ func TestSteerModeDriftRejectionAndCancelAndUsageReentrancy(t *testing.T) {
 		promptDone:      make(chan struct{}),
 		interactCtx:     interactCtx,
 		interactCancel:  interactCancel,
+		promptCtx:       interactCtx,
+		flight:          newTurnFlight(),
 	}
 	p.registerActiveTurn(rec)
 
@@ -468,8 +470,9 @@ func TestSteerModeDriftRejectionAndCancelAndUsageReentrancy(t *testing.T) {
 	p.triggerTurnCancel(rec, nil)
 	doneCh := make(chan struct{})
 	go func() {
-		waitSteerDone(rec, 2*time.Second)
-		promptCanceled.Store(true)
+		if rec.flight.waitSteersDone(2 * time.Second) {
+			promptCanceled.Store(true)
+		}
 		close(doneCh)
 	}()
 	select {
