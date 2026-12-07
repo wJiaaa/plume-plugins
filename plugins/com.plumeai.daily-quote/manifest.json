@@ -1,0 +1,56 @@
+{
+  "manifestVersion": 2,
+  "id": "com.plumeai.daily-quote",
+  "version": "0.1.0",
+  "displayName": "每日一句",
+  "description": "在新对话欢迎页问候下方展示温和的每日灵感语录，支持双语精选、自定义语录与一键换一句。",
+  "api": {
+    "major": 2,
+    "minMinor": 1,
+    "maxMinor": 1
+  },
+  "runtime": "native-bin",
+  "artifacts": {
+    "darwin-arm64": {
+      "path": "bin/darwin-arm64/plugin",
+      "sha256": "a453af15a0a4c4fcec2f3cd6ca863c3d91f8556f6bad7283f7f6871e5f29404e",
+      "size": 3297650
+    }
+  },
+  "capabilities": [
+    {
+      "name": "settings.read",
+      "reason": "读取每日一句的欢迎页显示开关、语录来源与自定义语录列表"
+    },
+    {
+      "name": "settings.write",
+      "reason": "保存每日一句插件设置项"
+    },
+    {
+      "name": "ui.publish",
+      "reason": "向新对话欢迎页（welcome_line）与插件原生设置页（native_settings）发布声明式界面文档"
+    },
+    {
+      "name": "ui.host_action",
+      "reason": "保存设置或切换语录时向宿主发送轻量通知提示"
+    }
+  ],
+  "uiSlots": [
+    {
+      "kind": "welcome_line",
+      "id": "daily-quote",
+      "title": "每日一句",
+      "icon": "sparkles",
+      "order": 60
+    },
+    {
+      "kind": "native_settings",
+      "id": "daily-quote-settings",
+      "title": "每日一句",
+      "icon": "sparkles"
+    }
+  ],
+  "activation": {
+    "mode": "onDemand"
+  }
+}

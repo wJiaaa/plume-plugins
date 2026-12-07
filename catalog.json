@@ -39,6 +39,23 @@
       "license": "MIT"
     },
     {
+      "id": "com.plumeai.daily-quote",
+      "kind": "plugin",
+      "source": "./plugins/com.plumeai.daily-quote",
+      "author": "Plume",
+      "category": "外观",
+      "keywords": [
+        "daily-quote",
+        "quote",
+        "welcome",
+        "inspiration",
+        "每日一句",
+        "语录"
+      ],
+      "homepage": "https://github.com/wJiaaa/plume-plugins/tree/main/plugins/com.plumeai.daily-quote",
+      "license": "MIT"
+    },
+    {
       "id": "arxiv",
       "kind": "connector",
       "source": "./connectors/arxiv"
