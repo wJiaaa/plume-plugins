@@ -1,4 +1,4 @@
-// version.go 实现本机 agy 二进制探测与只读隔离 `agy --version` 版本门禁检查（>= 1.5.5，10s 超时）。
+// version.go 实现本机 agy 二进制探测与只读隔离 `agy --version` 版本门禁检查（>= 1.5.22，10s 超时）。
 package antigravity
 
 import (
@@ -18,7 +18,6 @@ import (
 const (
 	defaultVersionTimeout = 10 * time.Second
 	maxVersionOutputBytes = 64 * 1024
-	RecommendedMinVersion = "1.5.15"
 )
 
 // VersionCheckOptions 配置 agy 版本探测参数。
@@ -39,7 +38,6 @@ type VersionCheckResult struct {
 	ProtectedDirs []string `json:"protectedDirs,omitempty"`
 	Version       string   `json:"version,omitempty"`
 	Supported     bool     `json:"supported"`
-	Outdated      bool     `json:"outdated,omitempty"`
 	Error         string   `json:"error,omitempty"`
 }
 
@@ -164,13 +162,10 @@ func CheckVersion(ctx context.Context, opts VersionCheckOptions) (VersionCheckRe
 	base.Version = ver
 	cmp, cmpErr := CompareSemver(ver, minVer)
 	if cmpErr != nil || cmp < 0 {
-		base.Error = fmt.Sprintf("当前 agy CLI 版本为 %s，低于最低要求 %s，请升级后重试。", ver, minVer)
+		base.Error = fmt.Sprintf("当前 agy CLI 版本为 %s，低于最低要求 %s，请执行 `agy update` 升级后重试。", ver, minVer)
 		return base, nil
 	}
 	base.Supported = true
-	if recCmp, recErr := CompareSemver(ver, RecommendedMinVersion); recErr == nil && recCmp < 0 {
-		base.Outdated = true
-	}
 	return base, nil
 }
 

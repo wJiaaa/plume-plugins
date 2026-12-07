@@ -145,11 +145,8 @@ func (f *fakeAgyHarness) handleProcessStdio(_ context.Context, action string, ra
 				_ = f.h.EmitProcessStdioEvent(pluginapi.ProcessStdioEvent{ProcID: pid, Kind: "stdout", DataBase64: base64.StdEncoding.EncodeToString([]byte("agy 1.6.1\n"))})
 				_ = f.h.EmitProcessStdioEvent(pluginapi.ProcessStdioEvent{ProcID: pid, Kind: "exit", ExitCode: 0})
 			}()
-		} else if (len(req.Args) >= 2 && req.Args[0] == "usage" && req.Args[1] == "--json") ||
-			(len(req.Args) >= 2 && req.Args[0] == "-p" && req.Args[1] == "/usage") {
-			if req.Args[0] == "usage" {
-				f.usageSubcmdCount.Add(1)
-			}
+		} else if len(req.Args) >= 2 && req.Args[0] == "usage" && req.Args[1] == "--json" {
+			f.usageSubcmdCount.Add(1)
 			go func() {
 				usageJSON := `{"num_turns":0,"command":{"data":{"groups":[{"label":"Gemini","buckets":[{"label":"5 小时配额","remainingFraction":0.82,"windowHours":5},{"label":"每周配额","remainingFraction":0.64,"windowHours":168}]}]}}}`
 				_ = f.h.EmitProcessStdioEvent(pluginapi.ProcessStdioEvent{ProcID: pid, Kind: "stdout", DataBase64: base64.StdEncoding.EncodeToString([]byte(usageJSON))})

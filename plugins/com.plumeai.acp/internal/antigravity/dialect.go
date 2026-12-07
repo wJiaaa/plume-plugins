@@ -12,16 +12,15 @@ import (
 )
 
 const (
-	BinaryName                = "agy"
-	EngineID                  = "antigravity"
-	DisplayName               = "Antigravity"
-	MinVersion                = "1.5.5"
-	UsageSubcommandMinVersion = "1.5.22"
-	PromptBudgetBytes         = 176 * 1024
-	DiffMaxBytes              = 256 * 1024
-	DiffMaxJSONBytes          = 240 * 1024
-	AgyAppDataAllowWriteDir   = "~/.gemini/antigravity-cli"
-	HostTempDirPlaceholder    = "${PLUME_TEMP_DIR}"
+	BinaryName              = "agy"
+	EngineID                = "antigravity"
+	DisplayName             = "Antigravity"
+	MinVersion              = "1.5.22"
+	PromptBudgetBytes       = 176 * 1024
+	DiffMaxBytes            = 256 * 1024
+	DiffMaxJSONBytes        = 240 * 1024
+	AgyAppDataAllowWriteDir = "~/.gemini/antigravity-cli"
+	HostTempDirPlaceholder  = "${PLUME_TEMP_DIR}"
 )
 
 var (
@@ -250,16 +249,6 @@ func cmpInt(a, b int) int {
 		return -1
 	}
 	return 1
-}
-
-// SupportsUsageSubcommand 判断当前 agy 版本是否支持专用无头子命令 `agy usage --json`（>= 1.5.22）。
-func SupportsUsageSubcommand(version string) bool {
-	ver := strings.TrimSpace(version)
-	if ver == "" {
-		return false
-	}
-	cmp, err := CompareSemver(ver, UsageSubcommandMinVersion)
-	return err == nil && cmp >= 0
 }
 
 // DetectProtocolVersion 按 initialize 响应结构形状判定协议版本（v1 / v2），不盲信数字。

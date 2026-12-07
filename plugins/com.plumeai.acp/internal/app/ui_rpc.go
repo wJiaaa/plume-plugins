@@ -36,6 +36,7 @@ func (p *Plugin) handleUIRPC(ctx context.Context, req pluginapi.UIRPCRequest, ho
 		p.mu.Lock()
 		p.usageCircuitOpen = false
 		p.usageCircuitMsg = ""
+		p.resetUsageAutoSyncGateLocked()
 		p.mu.Unlock()
 		if host != nil {
 			quota.ResetUsageCircuitState(ctx, newHostStoreAdapter(host))
@@ -189,6 +190,9 @@ func (p *Plugin) applySaveSettings(ctx context.Context, host *pluginsdk.Host, in
 	if prev.OverridePath != next.OverridePath || prev.SandboxMode != next.SandboxMode {
 		retired = p.retireAllPools()
 		p.invalidateVersionCache()
+		p.mu.Lock()
+		p.resetUsageAutoSyncGateLocked()
+		p.mu.Unlock()
 		_ = host.NotifyProviderChanged(ctx, "settings_changed")
 	}
 	return next, retired, nil

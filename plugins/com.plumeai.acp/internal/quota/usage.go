@@ -1,6 +1,6 @@
-// Package quota 实现零自动轮询的 Antigravity 手动 `/usage` 配额查询、结构化解析与异常熔断保护。
+// Package quota 实现 Antigravity `agy usage --json` 配额查询、结构化解析、失败分类与异常熔断保护。
 //
-// usage.go 负责隔离只读拉起 `agy usage --json`（>= 1.5.22）或回退 `agy -p /usage --output-format json`、64 KiB stdout 封顶、零 stderr 透传与熔断持久化。
+// usage.go 负责隔离只读拉起 `agy usage --json`、64 KiB stdout 封顶、零 stderr 透传与熔断持久化。
 package quota
 
 import (
@@ -44,7 +44,7 @@ type UsageSnapshot struct {
 	FetchedAtMs int64         `json:"fetchedAtMs"`
 }
 
-// UsageResult 描述手动 `/usage` 查询的完整返回结果。
+// UsageResult 描述 `/usage` 查询的完整返回结果（供手动查询与低频自动同步共用）。
 type UsageResult struct {
 	OK            bool           `json:"ok"`
 	Snapshot      *UsageSnapshot `json:"snapshot,omitempty"`
@@ -52,6 +52,9 @@ type UsageResult struct {
 	FetchedAtMs   int64          `json:"fetchedAtMs,omitempty"`
 	CircuitBroken bool           `json:"circuitBroken,omitempty"`
 	CircuitReason string         `json:"circuitReason,omitempty"`
+	FailureKind   string         `json:"failureKind,omitempty"`
+	SignInHold    bool           `json:"signInHold,omitempty"`
+	RetryAfterSec int            `json:"retryAfterSec,omitempty"`
 	Error         string         `json:"error,omitempty"`
 }
 
@@ -118,15 +121,7 @@ func LoadUsageCircuitStateFor(ctx context.Context, store antigravity.StoreBridge
 	return false, ""
 }
 
-func usageQueryArgs(cliVersion string) ([]string, bool) {
-	if antigravity.SupportsUsageSubcommand(cliVersion) {
-		return []string{"usage", "--json"}, true
-	}
-	// 严禁附加 --disable-slash-commands，否则 /usage 会作为普通对话提交给 LLM。
-	return []string{"-p", "/usage", "--output-format", "json"}, false
-}
-
-// QueryUsageManual 仅由用户显式动作触发，按 CLI 版本分流执行 `agy usage --json`（>= 1.5.22）或回退 `agy -p /usage --output-format json`。
+// QueryUsageManual 执行 `agy usage --json`（要求 agy >= 1.5.22）获取结构化配额快照。
 func QueryUsageManual(ctx context.Context, opts QueryUsageOptions) UsageResult {
 	if opts.Bridge == nil {
 		return UsageResult{Error: "受控进程能力未就绪，无法查询配额。"}
@@ -141,23 +136,12 @@ func QueryUsageManual(ctx context.Context, opts QueryUsageOptions) UsageResult {
 	if timeout <= 0 {
 		timeout = DefaultUsageTimeout
 	}
-	deadline := time.Now().Add(timeout)
-
-	args, usedSubcmd := usageQueryArgs(opts.CLIVersion)
-	res, fallbackLegacy := runUsageQueryOnce(ctx, opts, args, time.Until(deadline))
-	if fallbackLegacy && usedSubcmd && ctx.Err() == nil {
-		rem := time.Until(deadline)
-		if rem <= 0 {
-			return UsageResult{Error: "配额查询超时（20 秒），请稍后重试。"}
-		}
-		res, _ = runUsageQueryOnce(ctx, opts, []string{"-p", "/usage", "--output-format", "json"}, rem)
-	}
-	return res
+	return runUsageQueryOnce(ctx, opts, []string{"usage", "--json"}, timeout)
 }
 
-func runUsageQueryOnce(ctx context.Context, opts QueryUsageOptions, args []string, timeout time.Duration) (UsageResult, bool) {
+func runUsageQueryOnce(ctx context.Context, opts QueryUsageOptions, args []string, timeout time.Duration) UsageResult {
 	if timeout <= 0 {
-		return UsageResult{Error: "配额查询超时（20 秒），请稍后重试。"}, false
+		return UsageResult{FailureKind: FailureKindTimeout, Error: "配额查询超时（20 秒），请稍后重试。"}
 	}
 	spawned, err := opts.Bridge.Spawn(ctx, pluginsdk.ProcessSpawnRequest{
 		Binary:       antigravity.BinaryName,
@@ -169,7 +153,7 @@ func runUsageQueryOnce(ctx context.Context, opts QueryUsageOptions, args []strin
 		StripEnv:     append([]string(nil), antigravity.StripEnvPatterns...),
 	})
 	if err != nil {
-		return UsageResult{Error: "启动 agy 配额查询进程失败，请确认 CLI 已安装且登录状态正常。"}, false
+		return UsageResult{Error: "启动 agy 配额查询进程失败，请确认 CLI 已安装且登录状态正常。"}
 	}
 
 	var (
@@ -255,17 +239,20 @@ func runUsageQueryOnce(ctx context.Context, opts QueryUsageOptions, args []strin
 	mu.Unlock()
 
 	if aborted {
-		return UsageResult{Error: "配额查询已取消。"}, false
+		return UsageResult{Error: "配额查询已取消。"}
 	}
 	if timedOut {
-		return UsageResult{Error: "配额查询超时（20 秒），请稍后重试。"}, false
+		if stderrShowsInteractiveSignIn(stderrLower) {
+			return UsageResult{
+				FailureKind: FailureKindMissingCredentials,
+				SignInHold:  true,
+				Error:       "配额查询未认证，请先在终端执行 agy acp --login 登录后重试。",
+			}
+		}
+		return UsageResult{FailureKind: FailureKindTimeout, Error: "配额查询超时（20 秒），请稍后重试。"}
 	}
 	if isOverflow {
-		return UsageResult{Error: "配额查询输出超过 64 KiB 上限，已安全终止。"}, false
-	}
-
-	if code != 0 && isUnsupportedUsageSubcommandStderr(stderrLower) {
-		return UsageResult{Error: "当前 agy CLI 版本暂不支持 usage 子命令。"}, true
+		return UsageResult{Error: "配额查询输出超过 64 KiB 上限，已安全终止。"}
 	}
 
 	parsed := ParseUsageOutput(rawOut, time.Now().UnixMilli())
@@ -279,32 +266,22 @@ func runUsageQueryOnce(ctx context.Context, opts QueryUsageOptions, args []strin
 				AtMs:        time.Now().UnixMilli(),
 			})
 		}
-		return parsed, false
+		return parsed
 	}
-	if !parsed.OK && code != 0 {
-		if strings.Contains(stderrLower, "please sign in") {
-			parsed.Error = "配额查询未认证，请先执行 agy acp --login 登录后重试。"
-		} else if parsed.Error == "" {
+	if !parsed.OK {
+		if classified := classifyUsageFailure(rawOut, stderrLower); classified != nil {
+			parsed.FailureKind = classified.kind
+			parsed.SignInHold = classified.signInHold
+			parsed.RetryAfterSec = classified.retryAfterSec
+			parsed.Error = classified.message
+		} else if code != 0 && parsed.Error == "" {
+			parsed.FailureKind = FailureKindParse
 			parsed.Error = fmt.Sprintf("配额查询退出异常（code=%d），请确认已完成 agy 登录。", code)
+		} else if parsed.FailureKind == "" {
+			parsed.FailureKind = FailureKindParse
 		}
 	}
-	return parsed, false
-}
-
-func isUnsupportedUsageSubcommandStderr(stderrLower string) bool {
-	for _, pat := range []string{
-		"unexpected argument",
-		"unknown command",
-		"unknown subcommand",
-		"unrecognized subcommand",
-		"no such subcommand",
-		"invalid subcommand",
-	} {
-		if strings.Contains(stderrLower, pat) {
-			return true
-		}
-	}
-	return false
+	return parsed
 }
 
 func decodeEventBytes(ev pluginapi.ProcessStdioEvent) []byte {

@@ -28,13 +28,20 @@ const (
 
 // Options 允许测试覆写连接池空闲超时或探测等待时长。
 type Options struct {
-	IdleTimeout           time.Duration
-	CommandsWait          time.Duration
-	UsageWait             time.Duration
-	UsageTimeout          time.Duration
-	TitleTimeout          time.Duration
-	MCPReadyWait          time.Duration
-	ChildObserverInterval time.Duration
+	IdleTimeout             time.Duration
+	CommandsWait            time.Duration
+	UsageWait               time.Duration
+	UsageTimeout            time.Duration
+	TitleTimeout            time.Duration
+	MCPReadyWait            time.Duration
+	ChildObserverInterval   time.Duration
+	DisableUsageAutoSync    bool
+	UsagePollInterval       time.Duration
+	UsageMinRefetchInterval time.Duration
+	UsageStartupDelay       time.Duration
+	UsageFailureBackoffMin  time.Duration
+	UsageFailureBackoffMax  time.Duration
+	NowFunc                 func() time.Time
 }
 
 type activeTurnRecord struct {
@@ -67,30 +74,38 @@ type uiSurfaceBinding struct {
 type Plugin struct {
 	opts Options
 
-	mu               sync.Mutex
-	pool             *acp.SharedServerPool
-	poolHost         *pluginsdk.Host
-	activeTurns      map[string]*activeTurnRecord
-	cachedCLI        *antigravity.VersionCheckResult
-	cachedCLIOver    string
-	cachedCLIAt      time.Time
-	cachedSettings   *NormalizedSettings
-	lastDiscovery    *antigravity.DiscoverModelsResult
-	modelsError      string
-	modelsLoading    bool
-	lastUsage        *quota.UsageSnapshot
-	usageError       string
-	usageLoading     bool
-	recheckRunning   bool
-	usageCircuitOpen bool
-	usageCircuitMsg  string
-	authWarning      string
-	hadActiveMeter   bool
-	formDraft        *ui.SettingsFormValues
-	formError        string
-	formSuccess      string
-	settingsUI       uiSurfaceBinding
-	railMeterUI      uiSurfaceBinding
+	mu                 sync.Mutex
+	pool               *acp.SharedServerPool
+	poolHost           *pluginsdk.Host
+	activeTurns        map[string]*activeTurnRecord
+	cachedCLI          *antigravity.VersionCheckResult
+	cachedCLIOver      string
+	cachedCLIAt        time.Time
+	cachedSettings     *NormalizedSettings
+	lastDiscovery      *antigravity.DiscoverModelsResult
+	modelsError        string
+	modelsLoading      bool
+	lastUsage          *quota.UsageSnapshot
+	usageError         string
+	usageLoading       bool
+	recheckRunning     bool
+	usageCircuitOpen   bool
+	usageCircuitMsg    string
+	usageSignInHold    bool
+	usageFailureStreak int
+	usageNextAutoAt    time.Time
+	usageHost          *pluginsdk.Host
+	usagePollCancel    context.CancelFunc
+	usagePollDone      chan struct{}
+	usagePollKick      chan struct{}
+	usageDisposed      bool
+	authWarning        string
+	hadActiveMeter     bool
+	formDraft          *ui.SettingsFormValues
+	formError          string
+	formSuccess        string
+	settingsUI         uiSurfaceBinding
+	railMeterUI        uiSurfaceBinding
 
 	settingsRev  atomic.Uint64
 	railMeterRev atomic.Uint64
@@ -152,6 +167,7 @@ func NewServer(opts Options) (*pluginsdk.Server, *Plugin, error) {
 // DisposeAll 关闭全部共享常驻子进程并清理活跃状态。
 func (p *Plugin) DisposeAll() {
 	p.mu.Lock()
+	p.usageDisposed = true
 	pool := p.pool
 	p.pool = nil
 	p.poolHost = nil
@@ -162,6 +178,7 @@ func (p *Plugin) DisposeAll() {
 	clear(p.activeTurns)
 	p.mu.Unlock()
 
+	p.stopUsageAutoSync()
 	for _, t := range turns {
 		if t.interactCancel != nil {
 			t.interactCancel()

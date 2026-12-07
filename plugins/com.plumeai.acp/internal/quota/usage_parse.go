@@ -15,7 +15,7 @@ import (
 
 var textUsagePctRe = regexp.MustCompile(`(?i)(5\s*h(?:our)?|weekly|7\s*d(?:ay)?|daily|session|quota)[^\n%]{0,40}?(\d{1,3}(?:\.\d+)?)\s*%`)
 
-// ParseUsageOutput 解析 `agy usage --json` 或 `agy -p /usage --output-format json` stdout，并执行非零回合/会话创建熔断检查。
+// ParseUsageOutput 解析 `agy usage --json` stdout，并执行非零回合/会话创建熔断检查。
 func ParseUsageOutput(rawStdout string, nowMs int64) UsageResult {
 	trimmed := strings.TrimSpace(rawStdout)
 	if trimmed == "" {

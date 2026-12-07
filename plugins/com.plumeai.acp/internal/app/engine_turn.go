@@ -289,6 +289,9 @@ func (p *Plugin) executeTurnAttempt(
 	} else if used := stream.latestUsedTokens(); used > 0 {
 		out.InputTokens = used
 	}
+	if out.StopReason == "done" {
+		p.onTurnCompletedUsageSync(run.Host)
+	}
 	return sanitizeTurnResult(out), false
 }
 

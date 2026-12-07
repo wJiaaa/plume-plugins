@@ -165,118 +165,105 @@ func TestQueryUsageManualStdoutCapForceKill(t *testing.T) {
 	}
 }
 
-func TestQueryUsageManualVersionRouting(t *testing.T) {
-	realPayload := "checking quota...\n" + `{"conversation_id":"","status":"SUCCESS","num_turns":0,"command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":0.65,"reset_time":"2026-12-13T03:50:13Z"},{"id":"gemini-5h","name":"Five Hour Limit Remaining","window":"5h","remaining_fraction":0.98,"reset_time":"2026-12-07T11:09:49Z"}]},{"name":"Claude and GPT models","buckets":[{"id":"3p-weekly","name":"Quota","window":"weekly","remaining_fraction":1,"reset_time":"1970-01-01T00:00:00Z"}]}]}}}`
+func TestQueryUsageManualUsesUsageSubcommand(t *testing.T) {
+	realPayload := "checking quota...\n" + `{"conversation_id":"","status":"SUCCESS","num_turns":0,"command":{"data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":0.65,"reset_time":"2026-12-13T03:50:13Z"},{"id":"gemini-5h","name":"Five Hour Limit Remaining","window":"5h","remaining_fraction":0.98,"reset_time":"2026-12-07T11:09:49Z"}]},{"name":"Claude and GPT models","buckets":[{"id":"3p-weekly","name":"Quota","window":"weekly","remaining_fraction":1,"reset_time":"1970-01-01T00:00:00Z"}]}]}}}`
 
-	cases := []struct {
-		name       string
-		cliVersion string
-		wantArgs   []string
-	}{
-		{
-			name:       "1.5.22 uses usage subcommand",
-			cliVersion: "1.5.22",
-			wantArgs:   []string{"usage", "--json"},
-		},
-		{
-			name:       "1.5.25 uses usage subcommand",
-			cliVersion: "1.5.25",
-			wantArgs:   []string{"usage", "--json"},
-		},
-		{
-			name:       "1.5.21 falls back to print slash usage",
-			cliVersion: "1.5.21",
-			wantArgs:   []string{"-p", "/usage", "--output-format", "json"},
-		},
-		{
-			name:       "empty version falls back to print slash usage",
-			cliVersion: "",
-			wantArgs:   []string{"-p", "/usage", "--output-format", "json"},
-		},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			br := &fakeUsageBridge{
-				onSub: func(procID string, fn func(pluginapi.ProcessStdioEvent)) {
-					fn(pluginapi.ProcessStdioEvent{
-						ProcID:     procID,
-						Kind:       "stdout",
-						DataBase64: base64.StdEncoding.EncodeToString([]byte(realPayload)),
-					})
-					fn(pluginapi.ProcessStdioEvent{ProcID: procID, Kind: "exit", ExitCode: 0})
-				},
-			}
-			res := QueryUsageManual(context.Background(), QueryUsageOptions{
-				Bridge:     br,
-				CLIVersion: tc.cliVersion,
-				Timeout:    2 * time.Second,
-			})
-			if !res.OK || len(res.Windows) != 3 {
-				t.Fatalf("expected OK with 3 windows, got %+v", res)
-			}
-			if strings.Join(br.lastArgs, " ") != strings.Join(tc.wantArgs, " ") {
-				t.Fatalf("got args %v, want %v", br.lastArgs, tc.wantArgs)
-			}
-			if res.Windows[0].WindowHours != 168 || res.Windows[1].WindowHours != 5 {
-				t.Fatalf("unexpected window hours: %+v", res.Windows)
-			}
-			if res.Windows[2].WindowHours != 168 || res.Windows[2].ResetAt != "" {
-				t.Fatalf("expected window field inference and epoch-0 cleared, got %+v", res.Windows[2])
-			}
-		})
-	}
-}
-
-func TestParseUsageOutputRejectsNonSuccessStatusAndFallbackUnexpectedUsageArg(t *testing.T) {
-	// 1. status != SUCCESS 必须判失败，不能错误采用窗口数据。
-	bad := ParseUsageOutput(`{"status":"ERROR","message":"quota service unavailable","command":{"data":{"groups":[{"name":"G","buckets":[{"remaining_fraction":0.5}]}]}}}`, 1700000000000)
-	if bad.OK || !strings.Contains(bad.Error, "quota service unavailable") {
-		t.Fatalf("expected non-SUCCESS status rejected, got %+v", bad)
-	}
-
-	// 2. agy usage --json 遇到 unexpected argument "usage" 时自动回退 -p /usage --output-format json，且不泄漏 stderr。
-	var calls [][]string
 	br := &fakeUsageBridge{
 		onSub: func(procID string, fn func(pluginapi.ProcessStdioEvent)) {
-			if len(calls) == 1 {
-				fn(pluginapi.ProcessStdioEvent{
-					ProcID:     procID,
-					Kind:       "stderr",
-					DataBase64: base64.StdEncoding.EncodeToString([]byte(`error: unexpected argument "usage" SECRET_TOKEN_123`)),
-				})
-				fn(pluginapi.ProcessStdioEvent{ProcID: procID, Kind: "exit", ExitCode: 2})
-				return
-			}
 			fn(pluginapi.ProcessStdioEvent{
 				ProcID:     procID,
 				Kind:       "stdout",
-				DataBase64: base64.StdEncoding.EncodeToString([]byte(`{"status":"SUCCESS","num_turns":0,"command":{"data":{"groups":[{"name":"Gemini","buckets":[{"id":"b1","window":"5h","remaining_fraction":0.8}]}]}}}`)),
+				DataBase64: base64.StdEncoding.EncodeToString([]byte(realPayload)),
 			})
 			fn(pluginapi.ProcessStdioEvent{ProcID: procID, Kind: "exit", ExitCode: 0})
 		},
 	}
-	// 包装 bridge 记录每次 spawn 的 args。
-	wrapped := &recordingUsageBridge{fakeUsageBridge: br, calls: &calls}
 	res := QueryUsageManual(context.Background(), QueryUsageOptions{
-		Bridge:     wrapped,
+		Bridge:     br,
+		CLIVersion: "1.5.22",
+		Timeout:    2 * time.Second,
+	})
+	if !res.OK || len(res.Windows) != 3 {
+		t.Fatalf("expected OK with 3 windows, got %+v", res)
+	}
+	if strings.Join(br.lastArgs, " ") != "usage --json" {
+		t.Fatalf("got args %v, want [usage --json]", br.lastArgs)
+	}
+	if res.Windows[0].WindowHours != 168 || res.Windows[1].WindowHours != 5 {
+		t.Fatalf("unexpected window hours: %+v", res.Windows)
+	}
+	if res.Windows[2].WindowHours != 168 || res.Windows[2].ResetAt != "" {
+		t.Fatalf("expected window field inference and epoch-0 cleared, got %+v", res.Windows[2])
+	}
+}
+
+func TestParseUsageOutputRejectsNonSuccessStatus(t *testing.T) {
+	bad := ParseUsageOutput(`{"status":"ERROR","message":"quota service unavailable","command":{"data":{"groups":[{"name":"G","buckets":[{"remaining_fraction":0.5}]}]}}}`, 1700000000000)
+	if bad.OK || !strings.Contains(bad.Error, "quota service unavailable") {
+		t.Fatalf("expected non-SUCCESS status rejected, got %+v", bad)
+	}
+}
+
+func TestQueryUsageClassifiesSignInHoldRateLimitAndInteractiveTimeout(t *testing.T) {
+	// 1. 交互登录导致超时时必须触发 SignInHold 且不泄露 URL/stderr。
+	brTimeout := &fakeUsageBridge{
+		onSub: func(procID string, fn func(pluginapi.ProcessStdioEvent)) {
+			fn(pluginapi.ProcessStdioEvent{
+				ProcID:     procID,
+				Kind:       "stderr",
+				DataBase64: base64.StdEncoding.EncodeToString([]byte("Authentication required. Please visit the URL https://accounts.google.com/secret_state_xyz")),
+			})
+		},
+	}
+	resTimeout := QueryUsageManual(context.Background(), QueryUsageOptions{
+		Bridge:     brTimeout,
+		CLIVersion: "1.5.25",
+		Timeout:    80 * time.Millisecond,
+	})
+	if resTimeout.OK || !resTimeout.SignInHold || resTimeout.FailureKind != FailureKindMissingCredentials {
+		t.Fatalf("expected SignInHold on interactive sign-in timeout, got %+v", resTimeout)
+	}
+	if strings.Contains(resTimeout.Error, "secret_state_xyz") {
+		t.Fatalf("stderr leaked into error: %q", resTimeout.Error)
+	}
+
+	// 2. AGY_ERROR 429 限流识别并提取 Retry-After 秒数。
+	brRate := &fakeUsageBridge{
+		onSub: func(procID string, fn func(pluginapi.ProcessStdioEvent)) {
+			fn(pluginapi.ProcessStdioEvent{
+				ProcID:     procID,
+				Kind:       "stderr",
+				DataBase64: base64.StdEncoding.EncodeToString([]byte("AGY_ERROR: {\"status\":\"RESOURCE_EXHAUSTED\",\"error_code\":429}\nRetry-After: 120")),
+			})
+			fn(pluginapi.ProcessStdioEvent{ProcID: procID, Kind: "exit", ExitCode: 1})
+		},
+	}
+	resRate := QueryUsageManual(context.Background(), QueryUsageOptions{
+		Bridge:     brRate,
 		CLIVersion: "1.5.25",
 		Timeout:    2 * time.Second,
 	})
-	if !res.OK || len(res.Windows) != 1 || len(calls) != 2 {
-		t.Fatalf("expected fallback to succeed in 2 calls, got res=%+v calls=%v", res, calls)
+	if resRate.OK || resRate.SignInHold || resRate.FailureKind != FailureKindRateLimited || resRate.RetryAfterSec != 120 {
+		t.Fatalf("expected rate-limited failure with RetryAfterSec=120, got %+v", resRate)
 	}
-	if strings.Join(calls[0], " ") != "usage --json" || strings.Join(calls[1], " ") != "-p /usage --output-format json" {
-		t.Fatalf("unexpected fallback call args: %v", calls)
+
+	// 3. AGY_ERROR 403 无订阅权限同样置 SignInHold 避免后台反复轮询。
+	brNoSub := &fakeUsageBridge{
+		onSub: func(procID string, fn func(pluginapi.ProcessStdioEvent)) {
+			fn(pluginapi.ProcessStdioEvent{
+				ProcID:     procID,
+				Kind:       "stderr",
+				DataBase64: base64.StdEncoding.EncodeToString([]byte(`AGY_ERROR: {"status":"PERMISSION_DENIED","error_code":403}`)),
+			})
+			fn(pluginapi.ProcessStdioEvent{ProcID: procID, Kind: "exit", ExitCode: 1})
+		},
 	}
-}
-
-type recordingUsageBridge struct {
-	*fakeUsageBridge
-	calls *[][]string
-}
-
-func (r *recordingUsageBridge) Spawn(ctx context.Context, req pluginsdk.ProcessSpawnRequest) (pluginsdk.ProcessSpawnResult, error) {
-	*r.calls = append(*r.calls, append([]string(nil), req.Args...))
-	return r.fakeUsageBridge.Spawn(ctx, req)
+	resNoSub := QueryUsageManual(context.Background(), QueryUsageOptions{
+		Bridge:     brNoSub,
+		CLIVersion: "1.5.25",
+		Timeout:    2 * time.Second,
+	})
+	if resNoSub.OK || !resNoSub.SignInHold || resNoSub.FailureKind != FailureKindNoSubscription {
+		t.Fatalf("expected no-subscription SignInHold, got %+v", resNoSub)
+	}
 }

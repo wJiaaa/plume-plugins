@@ -38,6 +38,7 @@ func (p *Plugin) handleUIMount(ctx context.Context, req pluginapi.UIMountRequest
 		if err := p.publishNativeSettings(ctx, host); err != nil {
 			return err
 		}
+		p.ensureUsageAutoSync(host)
 		p.probeCLIAsync(host, settings.OverridePath)
 		return nil
 	}
@@ -59,6 +60,7 @@ func (p *Plugin) handleUIMount(ctx context.Context, req pluginapi.UIMountRequest
 		if err := p.publishRailMeter(host); err != nil {
 			return err
 		}
+		p.ensureUsageAutoSync(host)
 		p.probeCLIAsync(host, settings.OverridePath)
 		return nil
 	}
@@ -72,8 +74,11 @@ func (p *Plugin) probeCLIAsync(host *pluginsdk.Host, overridePath string) {
 	go func() {
 		probeCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
-		_, _ = p.checkCLIVersion(probeCtx, host, overridePath, false)
+		cli, err := p.checkCLIVersion(probeCtx, host, overridePath, false)
 		p.publishAllMountedUI(probeCtx, host)
+		if err == nil && cli.Found && cli.Supported {
+			p.kickUsageAutoSync(host)
+		}
 	}()
 }
 
@@ -85,7 +90,11 @@ func (p *Plugin) handleUIUnmount(_ context.Context, body pluginapi.UIUnmountBody
 	if body.SurfaceID == p.railMeterUI.surfaceID || body.SurfaceID == ui.RailMeterSlotID {
 		p.railMeterUI.mounted = false
 	}
+	noneMounted := !p.settingsUI.mounted && !p.railMeterUI.mounted
 	p.mu.Unlock()
+	if noneMounted {
+		p.stopUsageAutoSync()
+	}
 	return nil
 }
 
@@ -107,6 +116,7 @@ func (p *Plugin) handleUIAction(ctx context.Context, req pluginapi.UIActionReque
 		p.recheckRunning = true
 		p.usageCircuitOpen = false
 		p.usageCircuitMsg = ""
+		p.resetUsageAutoSyncGateLocked()
 		p.formError = ""
 		p.formSuccess = ""
 		p.mu.Unlock()
@@ -121,8 +131,11 @@ func (p *Plugin) handleUIAction(ctx context.Context, req pluginapi.UIActionReque
 			if host != nil {
 				quota.ResetUsageCircuitState(bgCtx, newHostStoreAdapter(host))
 			}
-			_, _ = p.checkCLIVersion(bgCtx, host, settings.OverridePath, true)
+			cli, err := p.checkCLIVersion(bgCtx, host, settings.OverridePath, true)
 			p.publishAllMountedUI(bgCtx, host)
+			if err == nil && cli.Found && cli.Supported {
+				p.kickUsageAutoSync(host)
+			}
 		}()
 		return nil
 
@@ -218,13 +231,14 @@ func (p *Plugin) triggerManualUsageQueryAsync(ctx context.Context, host *plugins
 	}
 	p.usageLoading = true
 	p.usageError = ""
+	p.resetUsageAutoSyncGateLocked()
 	p.mu.Unlock()
 	p.publishAllMountedUI(ctx, host)
 
 	go func() {
 		bgCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		p.runManualUsageQueryBody(bgCtx, host)
+		p.runUsageQueryBody(bgCtx, host, true)
 	}()
 }
 
@@ -237,15 +251,23 @@ func (p *Plugin) executeManualUsageQuery(ctx context.Context, host *pluginsdk.Ho
 	}
 	p.usageLoading = true
 	p.usageError = ""
+	p.resetUsageAutoSyncGateLocked()
 	p.mu.Unlock()
 	p.publishAllMountedUI(ctx, host)
-	return p.runManualUsageQueryBody(ctx, host)
+	return p.runUsageQueryBody(ctx, host, true)
 }
 
-func (p *Plugin) runManualUsageQueryBody(ctx context.Context, host *pluginsdk.Host) quota.UsageResult {
+func (p *Plugin) runUsageQueryBody(ctx context.Context, host *pluginsdk.Host, explicit bool) quota.UsageResult {
 	settings := p.getSettings(ctx, host)
+	cli, cliErr := p.checkCLIVersion(ctx, host, settings.OverridePath, false)
+	if !explicit && (cliErr != nil || !cli.Found || !cli.Supported || ctx.Err() != nil) {
+		p.mu.Lock()
+		p.usageLoading = false
+		p.mu.Unlock()
+		return quota.UsageResult{}
+	}
 	var cliVersion, cliFingerprint string
-	if cli, err := p.checkCLIVersion(ctx, host, settings.OverridePath, false); err == nil && cli.Found {
+	if cliErr == nil && cli.Found {
 		cliVersion = cli.Version
 		cliFingerprint = cli.Fingerprint
 	}
@@ -257,23 +279,15 @@ func (p *Plugin) runManualUsageQueryBody(ctx context.Context, host *pluginsdk.Ho
 		Fingerprint:  cliFingerprint,
 		Timeout:      p.opts.UsageTimeout,
 	})
+	if !explicit && ctx.Err() != nil {
+		p.mu.Lock()
+		p.usageLoading = false
+		p.mu.Unlock()
+		return quota.UsageResult{}
+	}
 
 	p.mu.Lock()
-	p.usageLoading = false
-	if res.CircuitBroken {
-		p.usageCircuitOpen = true
-		p.usageCircuitMsg = res.CircuitReason
-		p.usageError = res.Error
-	} else if res.OK && res.Snapshot != nil {
-		cp := *res.Snapshot
-		p.lastUsage = &cp
-		p.usageCircuitOpen = false
-		p.usageCircuitMsg = ""
-		p.usageError = ""
-		p.hadActiveMeter = true
-	} else {
-		p.usageError = res.Error
-	}
+	p.applyUsageResultLocked(res, p.now())
 	p.mu.Unlock()
 
 	if res.OK && res.Snapshot != nil {

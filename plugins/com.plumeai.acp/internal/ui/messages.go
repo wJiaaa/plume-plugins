@@ -46,8 +46,6 @@ type uiMessages struct {
 	settingsSubtitle       string
 	cliMissingErr          string
 	cliStatusErrTitle      string
-	cliOutdatedTitle       string
-	cliOutdatedTextFmt     string
 	cliCheckHint           string
 	sshWarnTitle           string
 	sshWarnFallback        string
@@ -157,8 +155,8 @@ var zhHansMessages = uiMessages{
 	circuitFallback:        "已熔断",
 	queryFailedTitle:       "查询失败",
 	retryLater:             "请稍后重试",
-	manualQueryTitle:       "手动配额查询",
-	manualQueryText:        "Antigravity 仅支持手动触发 /usage，点击下方按钮立即获取最新配额。",
+	manualQueryTitle:       "配额同步",
+	manualQueryText:        "Antigravity 会在挂载期间每 15 分钟自动低频同步配额，也可点击下方按钮立即查询。",
 	btnQueryQuota:          "查询配额",
 	btnQuerying:            "查询中...",
 	btnRefreshQuota:        "刷新配额",
@@ -172,8 +170,6 @@ var zhHansMessages = uiMessages{
 	settingsSubtitle:       "通过受控 agy CLI 接入 Google Antigravity 编程引擎",
 	cliMissingErr:          "未在本机找到 agy CLI，请先安装并确认已加入 PATH，或在「偏好与安全」中配置可执行文件路径。",
 	cliStatusErrTitle:      "CLI 状态异常",
-	cliOutdatedTitle:       "agy 版本偏旧",
-	cliOutdatedTextFmt:     "当前 agy 版本为 %s，建议升级到 >= %s 以避免子代理与后台命令提前结轮。",
 	cliCheckHint:           "请检查 agy 安装状态。",
 	sshWarnTitle:           "SSH 远程会话提示",
 	sshWarnFallback:        "SSH 远程环境登录态与本机隔离。",
@@ -191,7 +187,7 @@ var zhHansMessages = uiMessages{
 	kpiCLITipFmt:           "配置档 %d · 回合 %d",
 	kpiQuotaLabel:          "当前配额余量",
 	kpiQuotaUnqueried:      "未查询",
-	kpiQuotaNoPoll:         "零自动轮询",
+	kpiQuotaNoPoll:         "前台自动同步（15 分钟）",
 	kpiQuotaBroken:         "已熔断",
 	kpiModelsLabel:         "可用模型",
 	kpiModelsUnprobed:      "尚未探测",
@@ -229,8 +225,8 @@ var zhHansMessages = uiMessages{
 	formOKTitle:            "设置已保存",
 	formOKFallback:         "新配置已生效。",
 	btnSaveSettings:        "保存设置",
-	quotaNoPollManual:      "零自动轮询 · 手动按需查询",
-	quotaNoPollUpdatedFmt:  "零自动轮询 · 更新于 %s",
+	quotaNoPollManual:      "每 15 分钟自动同步 · 支持手动刷新",
+	quotaNoPollUpdatedFmt:  "自动同步（15 分钟）· 更新于 %s",
 	quotaBrokenShort:       "已熔断保护",
 	quotaLastErrTitle:      "最近一次查询失败",
 	quotaUnqueriedText:     "尚未查询账号配额，点击「查询配额」执行一次只读 /usage。",
@@ -277,8 +273,8 @@ var enMessages = uiMessages{
 	circuitFallback:        "Circuit open",
 	queryFailedTitle:       "Query failed",
 	retryLater:             "Please try again later",
-	manualQueryTitle:       "Manual quota check",
-	manualQueryText:        "Antigravity only supports on-demand /usage queries. Click below to fetch your latest quota.",
+	manualQueryTitle:       "Quota sync",
+	manualQueryText:        "Antigravity syncs quota every 15 minutes while visible, or click below to check immediately.",
 	btnQueryQuota:          "Check quota",
 	btnQuerying:            "Checking...",
 	btnRefreshQuota:        "Refresh quota",
@@ -292,8 +288,6 @@ var enMessages = uiMessages{
 	settingsSubtitle:       "Google Antigravity coding engine via managed agy CLI",
 	cliMissingErr:          "agy CLI was not found on this machine. Install it on PATH or configure an override path under Preferences & Security.",
 	cliStatusErrTitle:      "CLI issue",
-	cliOutdatedTitle:       "agy update recommended",
-	cliOutdatedTextFmt:     "Installed agy version is %s. Upgrade to >= %s for reliable subagent and background task handling.",
 	cliCheckHint:           "Please check your agy installation.",
 	sshWarnTitle:           "SSH session notice",
 	sshWarnFallback:        "Remote SSH login credentials are isolated from the local desktop.",
@@ -311,7 +305,7 @@ var enMessages = uiMessages{
 	kpiCLITipFmt:           "Profiles %d · Turns %d",
 	kpiQuotaLabel:          "Quota remaining",
 	kpiQuotaUnqueried:      "Not checked",
-	kpiQuotaNoPoll:         "No background polling",
+	kpiQuotaNoPoll:         "Auto sync (15m)",
 	kpiQuotaBroken:         "Paused",
 	kpiModelsLabel:         "Models",
 	kpiModelsUnprobed:      "Not probed",
@@ -349,8 +343,8 @@ var enMessages = uiMessages{
 	formOKTitle:            "Settings saved",
 	formOKFallback:         "Updated settings applied.",
 	btnSaveSettings:        "Save settings",
-	quotaNoPollManual:      "No polling · Manual on-demand",
-	quotaNoPollUpdatedFmt:  "No polling · Updated %s",
+	quotaNoPollManual:      "Auto sync (15m) · Manual refresh",
+	quotaNoPollUpdatedFmt:  "Auto sync (15m) · Updated %s",
 	quotaBrokenShort:       "Circuit breaker active",
 	quotaLastErrTitle:      "Last query failed",
 	quotaUnqueriedText:     "Quota has not been checked yet. Click Check quota to run a read-only /usage check.",

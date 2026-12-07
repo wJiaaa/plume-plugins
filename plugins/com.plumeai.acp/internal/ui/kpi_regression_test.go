@@ -9,14 +9,13 @@ import (
 	"github.com/wJiaaa/plume/pkg/uischema"
 )
 
-func TestNativeSettingsKPISelectsMostConstrainedWindowAndShowsOutdatedNotice(t *testing.T) {
+func TestNativeSettingsKPISelectsMostConstrainedWindow(t *testing.T) {
 	doc := BuildNativeSettingsDocument(NativeSettingsState{
 		Locale: "zh-CN",
 		CLI: antigravity.VersionCheckResult{
 			Found:     true,
-			Version:   "1.5.8",
+			Version:   "1.5.25",
 			Supported: true,
-			Outdated:  true,
 		},
 		UsageSnapshot: &quota.UsageSnapshot{
 			Windows: []quota.UsageWindow{
@@ -29,20 +28,14 @@ func TestNativeSettingsKPISelectsMostConstrainedWindowAndShowsOutdatedNotice(t *
 		t.Fatalf("doc.Validate failed: %v", err)
 	}
 
-	var sawConstrainedKPI, sawOutdatedCallout bool
+	var sawConstrainedKPI bool
 	for _, n := range doc.Nodes {
 		valStr, _ := n.Value.(string)
 		if n.Kind == uischema.NodeKV && strings.Contains(valStr, "18%") && strings.Contains(valStr, "Claude") {
 			sawConstrainedKPI = true
 		}
-		if n.Kind == uischema.NodeCallout && n.Tone == uischema.ToneWarning && strings.Contains(n.Text, "1.5.15") {
-			sawOutdatedCallout = true
-		}
 	}
 	if !sawConstrainedKPI {
 		t.Fatalf("expected KPI to display most constrained window (Claude 18%%), nodes=%+v", doc.Nodes[:5])
-	}
-	if !sawOutdatedCallout {
-		t.Fatalf("expected outdated version callout recommending >= 1.5.15")
 	}
 }

@@ -110,13 +110,6 @@ func buildPreambleSection(m uiMessages, st NativeSettingsState) []uischema.Node 
 			Title: m.cliStatusErrTitle,
 			Text:  sanitizeText(cliErr, m.cliCheckHint),
 		})
-	} else if st.CLI.Found && st.CLI.Supported && st.CLI.Outdated {
-		nodes = append(nodes, uischema.Node{
-			Kind:  uischema.NodeCallout,
-			Tone:  uischema.ToneWarning,
-			Title: m.cliOutdatedTitle,
-			Text:  sanitizeText(fmt.Sprintf(m.cliOutdatedTextFmt, st.CLI.Version, antigravity.RecommendedMinVersion), m.cliCheckHint),
-		})
 	}
 	if warn := strings.TrimSpace(st.SSHWarning); warn != "" {
 		if !strings.Contains(warn, "`") {
@@ -183,7 +176,7 @@ func buildCLIKPINode(m uiMessages, st NativeSettingsState) uischema.Node {
 			val = m.kpiCLIOld
 		}
 		switch {
-		case !st.CLI.Supported || st.CLI.Outdated || strings.TrimSpace(st.AuthWarning) != "":
+		case !st.CLI.Supported || strings.TrimSpace(st.AuthWarning) != "":
 			tone = uischema.ToneWarning
 		default:
 			tone = uischema.ToneSuccess
