@@ -1,0 +1,337 @@
+{
+  "registryVersion": 2,
+  "name": "plume-plugins",
+  "description": "Plume v2 官方市场：原生插件、技能合集与 MCP 连接器。",
+  "owner": {
+    "name": "Plume",
+    "url": "https://github.com/wJiaaa/plume-plugins"
+  },
+  "entries": [
+    {
+      "id": "com.plumeai.acp",
+      "kind": "plugin",
+      "source": "./plugins/com.plumeai.acp",
+      "author": "Plume",
+      "category": "引擎",
+      "keywords": [
+        "acp",
+        "antigravity",
+        "agy",
+        "gemini",
+        "engine"
+      ],
+      "homepage": "https://github.com/wJiaaa/plume-plugins/tree/main/plugins/com.plumeai.acp",
+      "license": "MIT"
+    },
+    {
+      "id": "com.plumeai.codex",
+      "kind": "plugin",
+      "source": "./plugins/com.plumeai.codex",
+      "author": "Plume",
+      "category": "引擎",
+      "keywords": [
+        "codex",
+        "openai",
+        "gpt",
+        "engine"
+      ],
+      "homepage": "https://github.com/wJiaaa/plume-plugins/tree/main/plugins/com.plumeai.codex",
+      "license": "MIT"
+    },
+    {
+      "id": "arxiv",
+      "kind": "connector",
+      "source": "./connectors/arxiv"
+    },
+    {
+      "id": "atlassian",
+      "kind": "connector",
+      "source": "./connectors/atlassian"
+    },
+    {
+      "id": "aws-documentation",
+      "kind": "connector",
+      "source": "./connectors/aws-documentation"
+    },
+    {
+      "id": "brave-search",
+      "kind": "connector",
+      "source": "./connectors/brave-search"
+    },
+    {
+      "id": "chrome-devtools",
+      "kind": "connector",
+      "source": "./connectors/chrome-devtools"
+    },
+    {
+      "id": "cloudflare-docs",
+      "kind": "connector",
+      "source": "./connectors/cloudflare-docs"
+    },
+    {
+      "id": "context7",
+      "kind": "connector",
+      "source": "./connectors/context7"
+    },
+    {
+      "id": "dbhub",
+      "kind": "connector",
+      "source": "./connectors/dbhub"
+    },
+    {
+      "id": "deepwiki",
+      "kind": "connector",
+      "source": "./connectors/deepwiki"
+    },
+    {
+      "id": "desktop-commander",
+      "kind": "connector",
+      "source": "./connectors/desktop-commander"
+    },
+    {
+      "id": "drawio",
+      "kind": "connector",
+      "source": "./connectors/drawio"
+    },
+    {
+      "id": "duckduckgo",
+      "kind": "connector",
+      "source": "./connectors/duckduckgo"
+    },
+    {
+      "id": "exa",
+      "kind": "connector",
+      "source": "./connectors/exa"
+    },
+    {
+      "id": "excel",
+      "kind": "connector",
+      "source": "./connectors/excel"
+    },
+    {
+      "id": "fetch",
+      "kind": "connector",
+      "source": "./connectors/fetch"
+    },
+    {
+      "id": "figma",
+      "kind": "connector",
+      "source": "./connectors/figma"
+    },
+    {
+      "id": "filesystem",
+      "kind": "connector",
+      "source": "./connectors/filesystem"
+    },
+    {
+      "id": "firecrawl",
+      "kind": "connector",
+      "source": "./connectors/firecrawl"
+    },
+    {
+      "id": "git-server",
+      "kind": "connector",
+      "source": "./connectors/git-server"
+    },
+    {
+      "id": "github",
+      "kind": "connector",
+      "source": "./connectors/github"
+    },
+    {
+      "id": "gitmcp",
+      "kind": "connector",
+      "source": "./connectors/gitmcp"
+    },
+    {
+      "id": "grafana",
+      "kind": "connector",
+      "source": "./connectors/grafana"
+    },
+    {
+      "id": "hugging-face",
+      "kind": "connector",
+      "source": "./connectors/hugging-face"
+    },
+    {
+      "id": "kubernetes",
+      "kind": "connector",
+      "source": "./connectors/kubernetes"
+    },
+    {
+      "id": "markitdown",
+      "kind": "connector",
+      "source": "./connectors/markitdown"
+    },
+    {
+      "id": "memory-graph",
+      "kind": "connector",
+      "source": "./connectors/memory-graph"
+    },
+    {
+      "id": "microsoft-learn",
+      "kind": "connector",
+      "source": "./connectors/microsoft-learn"
+    },
+    {
+      "id": "mongodb",
+      "kind": "connector",
+      "source": "./connectors/mongodb"
+    },
+    {
+      "id": "notion",
+      "kind": "connector",
+      "source": "./connectors/notion"
+    },
+    {
+      "id": "obsidian",
+      "kind": "connector",
+      "source": "./connectors/obsidian"
+    },
+    {
+      "id": "playwright",
+      "kind": "connector",
+      "source": "./connectors/playwright"
+    },
+    {
+      "id": "redis",
+      "kind": "connector",
+      "source": "./connectors/redis"
+    },
+    {
+      "id": "repomix",
+      "kind": "connector",
+      "source": "./connectors/repomix"
+    },
+    {
+      "id": "sentry",
+      "kind": "connector",
+      "source": "./connectors/sentry"
+    },
+    {
+      "id": "sequential-thinking",
+      "kind": "connector",
+      "source": "./connectors/sequential-thinking"
+    },
+    {
+      "id": "shadcn",
+      "kind": "connector",
+      "source": "./connectors/shadcn"
+    },
+    {
+      "id": "slack",
+      "kind": "connector",
+      "source": "./connectors/slack"
+    },
+    {
+      "id": "stripe",
+      "kind": "connector",
+      "source": "./connectors/stripe"
+    },
+    {
+      "id": "supabase",
+      "kind": "connector",
+      "source": "./connectors/supabase"
+    },
+    {
+      "id": "tavily",
+      "kind": "connector",
+      "source": "./connectors/tavily"
+    },
+    {
+      "id": "time",
+      "kind": "connector",
+      "source": "./connectors/time"
+    },
+    {
+      "id": "zotero",
+      "kind": "connector",
+      "source": "./connectors/zotero"
+    },
+    {
+      "id": "baoyu-skills",
+      "kind": "skill",
+      "source": "./skills/baoyu-skills"
+    },
+    {
+      "id": "compound-engineering",
+      "kind": "skill",
+      "source": "./skills/compound-engineering"
+    },
+    {
+      "id": "context-engineering",
+      "kind": "skill",
+      "source": "./skills/context-engineering"
+    },
+    {
+      "id": "emil-kowalski",
+      "kind": "skill",
+      "source": "./skills/emil-kowalski"
+    },
+    {
+      "id": "google-cloud-skills",
+      "kind": "skill",
+      "source": "./skills/google-cloud-skills"
+    },
+    {
+      "id": "huggingface-skills",
+      "kind": "skill",
+      "source": "./skills/huggingface-skills"
+    },
+    {
+      "id": "i-have-adhd",
+      "kind": "skill",
+      "source": "./skills/i-have-adhd"
+    },
+    {
+      "id": "khazix-skills",
+      "kind": "skill",
+      "source": "./skills/khazix-skills"
+    },
+    {
+      "id": "mattpocock-skills",
+      "kind": "skill",
+      "source": "./skills/mattpocock-skills"
+    },
+    {
+      "id": "obsidian-skills",
+      "kind": "skill",
+      "source": "./skills/obsidian-skills"
+    },
+    {
+      "id": "planning-with-files",
+      "kind": "skill",
+      "source": "./skills/planning-with-files"
+    },
+    {
+      "id": "ponytail",
+      "kind": "skill",
+      "source": "./skills/ponytail"
+    },
+    {
+      "id": "pstack",
+      "kind": "skill",
+      "source": "./skills/pstack"
+    },
+    {
+      "id": "supabase-skills",
+      "kind": "skill",
+      "source": "./skills/supabase-skills"
+    },
+    {
+      "id": "taste-skill",
+      "kind": "skill",
+      "source": "./skills/taste-skill"
+    },
+    {
+      "id": "ui-ux-pro-max",
+      "kind": "skill",
+      "source": "./skills/ui-ux-pro-max"
+    },
+    {
+      "id": "waza",
+      "kind": "skill",
+      "source": "./skills/waza"
+    }
+  ]
+}

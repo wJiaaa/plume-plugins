@@ -1,0 +1,179 @@
+{
+  "manifestVersion": 2,
+  "id": "com.plumeai.acp",
+  "version": "0.1.0",
+  "displayName": "Antigravity (ACP)",
+  "description": "独立外部 ACP 协议执行引擎插件，安全接入本机 Antigravity (agy) CLI。",
+  "api": {
+    "major": 2,
+    "minMinor": 1,
+    "maxMinor": 1
+  },
+  "runtime": "native-bin",
+  "artifacts": {
+    "darwin-arm64": {
+      "path": "bin/darwin-arm64/plugin",
+      "sha256": "ef84d9776538ab07cd864c662af06d7a4890ac71515f286ebefe94b459431966",
+      "size": 4443186
+    }
+  },
+  "engines": [
+    {
+      "id": "antigravity",
+      "displayName": "Antigravity (ACP)",
+      "description": "通过 ACP 协议调用本机 agy 执行多步编码对话"
+    }
+  ],
+  "capabilities": [
+    {
+      "name": "process.stdio",
+      "binaries": [
+        "agy"
+      ],
+      "reason": "由宿主代管运行本机 agy ACP 子进程与版本/配额探测"
+    },
+    {
+      "name": "approval.request",
+      "reason": "将敏感操作与工作区外读写交给 Plume 原生审批卡人工确认"
+    },
+    {
+      "name": "human.request",
+      "reason": "将代理的交互式提问转为 Plume 原生提问卡"
+    },
+    {
+      "name": "media.rw",
+      "reason": "只读读取本轮随消息发送的图片附件并转为多模态内容块"
+    },
+    {
+      "name": "session_store.read",
+      "reason": "读取 Plume 会话与 ACP 原生会话的持久化绑定状态"
+    },
+    {
+      "name": "session_store.write",
+      "reason": "保存 Plume 会话与 ACP 原生会话的持久化绑定状态"
+    },
+    {
+      "name": "store.read",
+      "reason": "读取模型目录缓存与手动配额查询快照"
+    },
+    {
+      "name": "store.write",
+      "reason": "持久化模型目录缓存与手动配额查询快照"
+    },
+    {
+      "name": "settings.read",
+      "reason": "读取 agy 路径覆盖、沙箱档位与权限策略设置"
+    },
+    {
+      "name": "settings.write",
+      "reason": "保存 Antigravity (ACP) 插件设置项"
+    },
+    {
+      "name": "ui.publish",
+      "reason": "发布 Antigravity (ACP) 原生设置页与左侧活动栏配额环形指示器"
+    },
+    {
+      "name": "ui.host_action",
+      "reason": "支持原生设置页触发宿主通知等受控交互动作"
+    }
+  ],
+  "uiSlots": [
+    {
+      "kind": "native_settings",
+      "id": "acp-settings",
+      "title": "Antigravity (ACP)"
+    },
+    {
+      "kind": "rail_meter",
+      "id": "acp-quota",
+      "title": "Antigravity 配额",
+      "icon": "gemini",
+      "order": 20
+    },
+    {
+      "kind": "tool_line",
+      "id": "acp-tool-subagent",
+      "title": "Subagent",
+      "tools": [
+        "subagent"
+      ],
+      "toolLine": {
+        "tool": "subagent",
+        "verb": "Subagent",
+        "verbByLang": {
+          "zh": "子代理"
+        },
+        "targetExpr": "args.label"
+      }
+    },
+    {
+      "kind": "tool_line",
+      "id": "acp-tool-invoke-subagent",
+      "title": "Invoke subagent",
+      "tools": [
+        "invoke_subagent"
+      ],
+      "toolLine": {
+        "tool": "invoke_subagent",
+        "verb": "Invoke subagent",
+        "verbByLang": {
+          "zh": "调用子代理"
+        },
+        "targetExpr": "args.Role"
+      }
+    },
+    {
+      "kind": "tool_line",
+      "id": "acp-tool-schedule",
+      "title": "Schedule",
+      "tools": [
+        "schedule"
+      ],
+      "toolLine": {
+        "tool": "schedule",
+        "verb": "Schedule",
+        "verbByLang": {
+          "zh": "定时任务"
+        },
+        "targetExpr": "args.Prompt"
+      }
+    },
+    {
+      "kind": "tool_line",
+      "id": "acp-tool-ask-question",
+      "title": "Ask user",
+      "tools": [
+        "ask_question"
+      ],
+      "toolLine": {
+        "tool": "ask_question",
+        "verb": "Ask user",
+        "verbByLang": {
+          "zh": "向用户提问"
+        }
+      }
+    },
+    {
+      "kind": "tool_line",
+      "id": "acp-tool-manage-task",
+      "title": "Manage task",
+      "tools": [
+        "manage_task"
+      ],
+      "toolLine": {
+        "tool": "manage_task",
+        "verb": "Manage task",
+        "verbByLang": {
+          "zh": "管理任务"
+        },
+        "targetExpr": "args.Action"
+      }
+    }
+  ],
+  "limits": {
+    "maxToolConcurrency": 4
+  },
+  "activation": {
+    "mode": "onDemand"
+  }
+}

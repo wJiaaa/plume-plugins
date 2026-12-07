@@ -1,79 +1,56 @@
-# 市场怎么发出去
+# Plume v2 插件市场分发与发布规范
 
-Plume 的插件市场是一个静态目录：这个仓库的 CI（`.github/workflows/publish.yml`）把插件构建好、按平台打包，发到 GitHub Pages。应用从 `https://wjiaaa.github.io/plume-plugins/marketplace.json` 读市场，装插件时下载这台机器的那份包，核对后解进 `~/.plume/plugins/<名字>/`。
+Plume 原生桌面端从本仓库的 GitHub Pages 拉取 v2 市场索引：
 
-## 源头：根目录的 marketplace.json
-
-收录清单，每条一个插件：
-
-```json
-{ "name": "ssh", "source": "./plugins/ssh" }
+```text
+https://wjiaaa.github.io/plume-plugins/registry-v2.json
 ```
 
-- `name` 是插件目录名（也是安装目录名、`plume-plugin://` 的主机名），只用小写字母、数字和连字符；三个分组里不能重名。
-- `source` 是 `./<分组>/<name>`，分组目录下的每个目录都要登记，登记的都要在。三个分组各放一类，`package.json` 的 `plume.kind` 要和分组对得上，应用的「扩展」页按它摆进对应的一类：
+推送 `v*` 标签后，`.github/workflows/publish.yml` 会自动执行全量校验、6 平台交叉构建、Ed25519 签名、确定性打包并部署到 GitHub Pages；PR 和推送到 `main` 仅在 `.github/workflows/ci.yml` 中跑全量测试与打包预检，不发布线上站点。
 
-| 分组 | `plume.kind` | 放什么 |
+## 1. 源头目录与 `catalog.json`
+
+根目录 `catalog.json` 是市场唯一收录清单（`registryVersion: 2`），三类分组与 `kind` 一一对应：
+
+| 分组目录 | `kind` | 内容与要求 |
 | --- | --- | --- |
-| `plugins/` | `plugin`（可不写） | 写代码的插件，pnpm workspace 的包，构建出 `dist/` |
-| `skills/` | `skill` | 技能合集：只有 `skills/<技能>/SKILL.md` 和它们带的文件，加上游的 `LICENSE`；`plume.upstream` 记着从哪个仓库的哪个 commit、哪个子目录搬来，`node scripts/sync-skills.mjs [<名字>...]` 按它重新搬一遍 |
-| `connectors/` | `connector` | 连接器：只有一份 `.mcp.json`（Claude 格式的 `mcpServers`），要人填的值写成 `${NAME}` 空位，可选的写成 `${NAME:-}`（落空时那个环境变量或请求头整条不发），装上后在应用的连接器卡片上填；README 的「需要填写」列出每一个 |
+| `plugins/<id>/` | `plugin` | v2 插件，必须包含严格合规的 `manifest.json`（`manifestVersion: 2`、`id` 与目录名一致）、`README.md`；Go 原生插件（`runtime: "native-bin"`）自带独立 `go.mod` 且禁止本地 `replace`；`icon.png` 为可选正方形 PNG（≤ 256 KiB） |
+| `skills/<id>/` | `skill` | 技能合集，必须包含 `skills/<skill>/SKILL.md`、元数据（`market.json` 或 `package.json`）、`README.md` 与正方形 `icon.png`；声明 `plume.upstream` 时必须带上游 `LICENSE` |
+| `connectors/<id>/` | `connector` | MCP 连接器，必须包含非空 `mcpServers` 的 `.mcp.json`、元数据（`market.json` 或 `package.json`）、`README.md` 与正方形 `icon.png` |
 
-后两组只有内容、不是 workspace 的包，不用构建；打包时替它们写一个什么都不做的逻辑入口，装上后照常当插件加载，技能插件读它的 `skills/`，MCP 插件读它的 `.mcp.json`。搬来的第三方技能不过 lint、格式和 knip。
+插件的货架展示元数据（`author`、`category`、`keywords`、`homepage`、`license`、`prompts`）统一写在 `catalog.json` 对应条目上，不混入严格校验的 `manifest.json`。
 
-市场里显示的说明不写在这里，读自插件自己的 `package.json`：`version`、`description`、`plume.displayName`、`plume.kind`、`plume.category`、`plume.defaultPrompt`（「试试这样问」）、`keywords`、`author`、`homepage`、`license`；图标是插件目录里的 `icon.png`（正方形 PNG，不超过 256 KiB），介绍是 `README.md`，介绍里引用的图放在 `images/` 下。怎么读、怎么校验写在插件 SDK 的 `@plumeai/plugin-sdk/manifest` 里，校验、打包和应用读的是同一份；改格式要改本体仓库里的 SDK、发新版再升这里的版本。
+## 2. 发布产物结构（`dist/`）
 
-`pnpm validate` 查这些（`pnpm check` 包含它）。
+执行 `make dist`（底层调用 `tools/market dist`）生成静态站点目录 `dist/`：
 
-## 发出去的目录
-
-`pnpm build:dist`（`scripts/build-dist.mjs`）打到 `dist/`：
-
-```
-marketplace.json                            收录的插件、说明和每个平台的包
-assets/<name>/icon.png                      图标
-assets/<name>/README.md、images/            介绍和它引用的图
-plugins/<name>/<version>/<平台>-<架构>.tgz   装下的文件
-.nojekyll                                   让 Pages 不按 Jekyll 处理
+```text
+dist/
+├── registry-v2.json                            # v2 市场索引（registryVersion: 2）
+├── .nojekyll                                   # 关闭 GitHub Pages 的 Jekyll 处理
+├── assets/<id>/icon.png                        # 市场卡片/详情页图标（若有）
+├── assets/<id>/README.md                       # 市场详情页说明与相对图片（images/）
+└── packages/<id>/<version>/<target>.tgz        # 各平台或跨平台（any）确定性 tar.gz 包
 ```
 
-平台是 Plume 发安装包的那几个：`darwin-arm64`、`darwin-x64`、`win32-arm64`、`win32-x64`。插件构建时带上了各平台的原生模块（node-pty、koffi 等），打包时每个平台只留自己那份。包里是插件目录下的 `package.json`、`README.md`、`images/`、`icon.png`、`dist/`、`skills/`、`.mcp.json`、`LICENSE`；源码和 `node_modules` 不发，符号链接不发。macOS、Linux 的原生二进制（如 node-pty 的 `spawn-helper`）的执行位由插件 SDK 的构建补上（复制进 `dist/` 时按文件头认出 Mach-O、ELF），不取决于装依赖时跑没跑安装脚本。
+- **原生 Go 插件（`runtime: "native-bin"`）**：交叉构建 6 大 Go 标准目标平台（`darwin-arm64`、`darwin-amd64`、`linux-amd64`、`linux-arm64`、`windows-amd64`、`windows-arm64`）。生成的发版 `manifest.json` 记录全部 6 平台产物哈希并用 Ed25519 私钥统一签发 `manifest.sig`；每个 `<target>.tgz` 仅打包该平台对应的 `bin/<target>/plugin[.exe]`、共享的 `manifest.json`、`manifest.sig`、`dist/build.json` 与静态文档资源，保持单包体积精简。
+- **Node 插件（`runtime: "node"`）、技能合集（`skill`）、连接器（`connector`）**：统一输出 `any.tgz`（`builds["any"]`），技能和连接器包内不含旧版 `package.json` 或空 JS 入口。
+- **确定性打包**：所有 `.tgz` 均由纯 Go 写入，固定时间戳为 Unix Epoch `0`、按路径排序、剔除 `.DS_Store` 与符号链接并保留可执行位。
 
-`marketplace.json` 里一条：
+## 3. Ed25519 签名与密钥配置
 
-```json
-{
-  "name": "ssh",
-  "displayName": "SSH",
-  "description": "…",
-  "version": "0.1.0",
-  "kind": "plugin",
-  "category": "工具",
-  "icon": "assets/ssh/icon.png",
-  "readme": "assets/ssh/README.md",
-  "builds": {
-    "darwin-arm64": { "path": "plugins/ssh/0.1.0/darwin-arm64.tgz", "sha256": "…", "size": 2712345, "fingerprint": "…" }
-  }
-}
-```
+Plume 正式发行版对市场来源插件（`OriginMarket`）强制执行 Ed25519 签名校验（签名域 `plume.plugin.manifest.v2\x00` + `manifest.json` 原始字节）：
 
-路径都相对 `marketplace.json`。应用下载包后核对 `size` 和 `sha256`，对不上不装；`fingerprint` 是包里文件的路径和内容算出的指纹，只给发布时比对用。
+1. 离线生成密钥对：
+   ```bash
+   (cd tools/market && GOWORK=off go run . keygen --out /secure/path/plume-official-v2)
+   ```
+2. 将公钥配置到 **Plume 本体仓库** 的 `PLUME_RELEASE_PLUGIN_KEYS_JSON` Secret 中（供发版构建注入内置 Keyring）。
+3. 将私钥（`.priv` 的 base64 内容）配置到 **本仓库** 的 GitHub Secret `PLUME_SIGN_KEY`，可选配置 `PLUME_SIGN_KEY_ID`（默认 `plume-official-v2`）。
+4. 在本仓库 `main` 分支打 `vX.Y.Z` 标签并推送，触发 `.github/workflows/publish.yml` 自动签发并部署 Pages。
 
-## 版本和更新
+## 4. 版本不可变规则与本地联调
 
-- 应用按版本号判断有没有更新：目录里的版本比装着的新，就是有更新（自动更新开着时直接换上）。
-- **发出去的版本不可变。** 改了插件的内容（包括升了插件 SDK、构建出来的东西跟着变）要升 `package.json` 的 `version`。CI 打包时拿线上的 `marketplace.json` 比：版本号没变而指纹变了就失败，不发布。否则装过这个版本的人永远拿不到改动。
-- **要发版时才发。** 推到 main 不发布，只校验、打包；在 main 上打一个 tag 推上去才发。tag 和 Plume 本体一样写成 `vX.Y.Z`，版本号是市场自己的、不跟本体走，每次发布在上一个 tag 上往上加（如上一次是 `v0.1.8`，这次 `git tag v0.1.9 && git push origin v0.1.9`）。tag 只标这次发布，插件各自的版本仍看各自的 `version`。
-- 每次发布都是整站替换，`dist/` 里是所有插件的当前版本；旧版本的包不留。打包是全量的（几秒），但应用只下载升了版本的插件。
-
-## 本机试
-
-应用只读线上的市场。在本机试一个插件还没发布的改动，和任何插件作者一样用 `pnpm plugin dev plugins/<目录名>`（就是 `plume-plugin dev`），用法见 skill `plume-plugin`。
-
-## 新增一个插件
-
-1. `pnpm plugin init plugins/<目录名>`，写好、`pnpm install`、`pnpm build:plugins`。
-2. 在 `marketplace.json` 里登记，写好 `version`、`description`、`plume.displayName`，放上 `icon.png` 和 `README.md`。
-3. `pnpm check`，提交，合进 main；要发版时推 `v*` tag，CI 发布。
-
-技能合集和连接器不用第 1 步：建好 `skills/<目录名>/` 或 `connectors/<目录名>/`，写 `package.json`（`private: true`，`plume.kind`、`plume.displayName` 等）、`README.md`、`icon.png`，放进技能（或写好 `plume.upstream` 后跑 `node scripts/sync-skills.mjs <目录名>`）或 `.mcp.json`，再登记。更新搬来的技能：改 `plume.upstream.commit`、跑同步、升 `version`。
+- **已发版本不可变**：`registry-v2.json` 中每个 build 记录不含 `manifest.sig` 的确定性内容指纹（`fingerprint`）。PR 预检与发布流水线都会拉取线上 `registry-v2.json` 比对；若版本号未升而内容指纹变化，CI 会直接失败，避免已安装用户无法收到更新。
+- **本地联调**：执行 `make install` 即可在临时目录编译当前平台二进制并原子安装到 `~/.plume-mygo/local-plugins/<id>`，Plume 桌面端会自动监听热加载并弹出本地权限审阅（不会修改仓库工作区文件）。
+- **升级本体 SDK**：当 Plume 本体发布了新的 `pkg/v*` 标签或更新了 `pkg/` 接口时，在 `tools/market` 与 `plugins/*` 下执行 `GOWORK=off go get github.com/wJiaaa/plume/pkg@<version> && GOWORK=off go mod tidy`，跑通 `make check` 即可。

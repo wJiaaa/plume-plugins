@@ -1,0 +1,192 @@
+{
+  "manifestVersion": 2,
+  "id": "com.plumeai.codex",
+  "version": "0.1.0",
+  "displayName": "Codex CLI",
+  "description": "使用本机 OpenAI Codex CLI 原生 app-server 执行多步编程任务的外部引擎插件",
+  "api": {
+    "major": 2,
+    "minMinor": 1,
+    "maxMinor": 1
+  },
+  "runtime": "native-bin",
+  "artifacts": {
+    "darwin-arm64": {
+      "path": "bin/darwin-arm64/plugin",
+      "sha256": "22282de19332f5b192082ba0163d02da2c37259f381b498330141a1c3f804287",
+      "size": 4525490
+    }
+  },
+  "engines": [
+    {
+      "id": "codex",
+      "displayName": "Codex CLI",
+      "description": "使用本机 OpenAI Codex CLI 原生 app-server 执行多步编程任务"
+    }
+  ],
+  "capabilities": [
+    {
+      "name": "process.stdio",
+      "binaries": [
+        "codex"
+      ],
+      "reason": "启动并管理本机 codex app-server 子进程及探测 CLI 版本"
+    },
+    {
+      "name": "approval.request",
+      "reason": "将 Codex 命令执行、文件修改与扩展权限审批转发给用户确认"
+    },
+    {
+      "name": "human.request",
+      "reason": "处理 Codex 反向提问与 MCP 交互表单请求"
+    },
+    {
+      "name": "media.rw",
+      "reason": "在沙箱环境下只读读取本轮随消息发送的图片附件并转为多模态输入"
+    },
+    {
+      "name": "session_store.read",
+      "reason": "读取 Plume 会话与 Codex 线程的持久绑定状态"
+    },
+    {
+      "name": "session_store.write",
+      "reason": "保存 Plume 会话与 Codex 线程的持久绑定状态"
+    },
+    {
+      "name": "store.read",
+      "reason": "读取模型目录缓存与账号配额快照"
+    },
+    {
+      "name": "store.write",
+      "reason": "持久化模型目录缓存与账号配额快照"
+    },
+    {
+      "name": "settings.read",
+      "reason": "读取 Codex CLI 路径覆盖、默认推理强度、Fast 模式与附加参数设置"
+    },
+    {
+      "name": "settings.write",
+      "reason": "保存 Codex 插件设置项"
+    },
+    {
+      "name": "ui.publish",
+      "reason": "发布原生设置面板与左侧活动栏账号配额环形指示器"
+    },
+    {
+      "name": "ui.host_action",
+      "reason": "支持原生设置面板触发宿主通知等受控交互动作"
+    }
+  ],
+  "uiSlots": [
+    {
+      "kind": "native_settings",
+      "id": "codex-settings",
+      "title": "Codex CLI"
+    },
+    {
+      "kind": "rail_meter",
+      "id": "codex-quota",
+      "title": "Codex 配额",
+      "icon": "openai",
+      "order": 10
+    },
+    {
+      "kind": "tool_line",
+      "id": "codex-tool-update-plan",
+      "title": "Update plan",
+      "tools": [
+        "update_plan"
+      ],
+      "toolLine": {
+        "tool": "update_plan",
+        "verb": "Update plan",
+        "verbByLang": {
+          "zh": "更新计划"
+        },
+        "targetExpr": "args.explanation"
+      }
+    },
+    {
+      "kind": "tool_line",
+      "id": "codex-tool-context-compaction",
+      "title": "Compact context",
+      "tools": [
+        "context_compaction"
+      ],
+      "toolLine": {
+        "tool": "context_compaction",
+        "verb": "Compact context",
+        "verbByLang": {
+          "zh": "压缩上下文"
+        }
+      }
+    },
+    {
+      "kind": "tool_line",
+      "id": "codex-tool-collab-agent",
+      "title": "Collab agent",
+      "tools": [
+        "collab_agent"
+      ],
+      "toolLine": {
+        "tool": "collab_agent",
+        "verb": "Collab agent",
+        "verbByLang": {
+          "zh": "协作代理"
+        },
+        "targetExpr": "args.tool"
+      }
+    },
+    {
+      "kind": "tool_line",
+      "id": "codex-tool-image-view",
+      "title": "View image",
+      "tools": [
+        "image_view"
+      ],
+      "toolLine": {
+        "tool": "image_view",
+        "verb": "View image",
+        "verbByLang": {
+          "zh": "查看图片"
+        },
+        "pathExpr": "args.path"
+      }
+    },
+    {
+      "kind": "tool_line",
+      "id": "codex-tool-image-generation",
+      "title": "Generate image",
+      "tools": [
+        "image_generation"
+      ],
+      "toolLine": {
+        "tool": "image_generation",
+        "verb": "Generate image",
+        "verbByLang": {
+          "zh": "生成图片"
+        },
+        "targetExpr": "args.prompt"
+      }
+    },
+    {
+      "kind": "tool_line",
+      "id": "codex-tool-guardian-review",
+      "title": "Guardian review",
+      "tools": [
+        "guardian_review"
+      ],
+      "toolLine": {
+        "tool": "guardian_review",
+        "verb": "Guardian review",
+        "verbByLang": {
+          "zh": "Guardian 审查"
+        },
+        "targetExpr": "args.summary"
+      }
+    }
+  ],
+  "activation": {
+    "mode": "onDemand"
+  }
+}

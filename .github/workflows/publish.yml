@@ -1,23 +1,26 @@
 name: 发布插件市场
 
-# 把 plugins/ 下的插件构建、按平台打包，发到这个仓库的 GitHub Pages（格式见 docs/distribution.md），Plume 从
-# https://wjiaaa.github.io/plume-plugins/marketplace.json 读市场、下载插件。
-# 和 Plume 本体一样，推 `v*` tag 才发布；推到 main、PR 和手动运行只校验、打包，查出「内容变了版本号没升」就失败，不发布。
-# Pages 要在仓库设置里打开，来源选 GitHub Actions；github-pages 环境的部署规则要放行 `v*` tag。
+# 推送 v* 标签时构建全部 6 平台原生插件、使用 Ed25519 私钥签发 manifest.sig、
+# 打包技能合集与连接器、生成 registry-v2.json 并部署至 GitHub Pages：
+#   https://wjiaaa.github.io/plume-plugins/registry-v2.json
+#
+# 仓库 Secrets 配置要求：
+#   - PLUME_SIGN_KEY      base64 编码的 64 字节 Ed25519 私钥（与 Plume 本体发版内置公钥配对）
+#   - PLUME_SIGN_KEY_ID   可选，默认 plume-official-v2
 on:
   push:
-    branches: [main]
     tags: ["v*"]
-  pull_request:
   workflow_dispatch:
 
 permissions:
   contents: read
 
-# 同一时间只发一次；正在发的不取消，发到一半的站点不完整。
 concurrency:
-  group: pages-${{ github.ref_type == 'tag' && 'publish' || github.ref }}
+  group: pages-publish
   cancel-in-progress: false
+
+env:
+  GOWORK: off
 
 jobs:
   build:
@@ -27,40 +30,38 @@ jobs:
       - name: 检出代码
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
-      # package.json 没写 packageManager，版本在这里给
-      - name: 安装 pnpm
-        uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v5
+      - name: 安装 Go
+        uses: actions/setup-go@v5
         with:
-          version: 10
+          go-version: "1.24"
+          cache-dependency-path: |
+            tools/market/go.sum
+            plugins/*/go.sum
 
-      - name: 安装 Node.js
-        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
-        with:
-          node-version: "24"
-          cache: pnpm
+      - name: 格式、市场校验与全模块 -race 单元测试
+        run: make check
 
-      # 插件 SDK 从 npm 装（版本见 pnpm-workspace.yaml 的 catalog）。pnpm-workspace.yaml 的 supportedArchitectures 让 macOS、Windows 两种架构的原生模块也装上
-      - name: 安装依赖
-        run: pnpm install --frozen-lockfile
+      - name: 6 平台交叉构建、Ed25519 签名打包与版本不可变校验
+        env:
+          PLUME_SIGN_KEY: ${{ secrets.PLUME_SIGN_KEY }}
+          PLUME_SIGN_KEY_ID: ${{ secrets.PLUME_SIGN_KEY_ID }}
+        run: |
+          SIGN_ARGS=()
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            SIGN_ARGS+=(--require-sign)
+          fi
+          (cd tools/market && go run . dist \
+            --root "$GITHUB_WORKSPACE" \
+            --out "$GITHUB_WORKSPACE/dist" \
+            --published https://wjiaaa.github.io/plume-plugins/registry-v2.json \
+            "${SIGN_ARGS[@]}")
 
-      - name: 校验市场
-        run: pnpm validate
-
-      - name: 构建插件
-        run: pnpm build:plugins
-
-      # 和线上那份比：版本号没变、内容变了就失败（发出去的版本不可变）
-      - name: 按平台打包
-        run: pnpm build:dist --published https://wjiaaa.github.io/plume-plugins/marketplace.json
-
-      - name: 上传站点
-        if: github.ref_type == 'tag'
+      - name: 上传 Pages 站点产物
         uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5
         with:
           path: dist
 
   deploy:
-    if: github.ref_type == 'tag'
     needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -72,7 +73,7 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - name: 配置 Pages
-        uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6
+        uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b254a0d # v6
 
       - name: 发布到 Pages
         id: deployment

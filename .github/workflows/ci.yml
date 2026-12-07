@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  GOWORK: off
+
+jobs:
+  verify:
+    name: Validate, Race Tests & 6-Platform Dist Dry-Run
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      - name: 安装 Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache-dependency-path: |
+            tools/market/go.sum
+            plugins/*/go.sum
+
+      - name: 格式、市场校验与全模块 -race 单元测试
+        run: make check
+
+      - name: 6 平台交叉构建、打包与已发版本不可变性预检
+        run: make dist-check

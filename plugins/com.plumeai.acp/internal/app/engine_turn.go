@@ -1,0 +1,360 @@
+// engine_turn.go 实现 Antigravity 引擎主回合调度：
+// 禁用命令拦截、进程池复用、会话恢复/建连、Plan 模式与配置项下发、#3501 验证续跑与会话状态持久化。
+package app
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/acp"
+	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/antigravity"
+	"github.com/wJiaaa/plume/pkg/pluginapi"
+	"github.com/wJiaaa/plume/pkg/pluginsdk"
+)
+
+func (p *Plugin) runTurn(ctx context.Context, run pluginsdk.EngineTurnRun) (pluginapi.EngineTurnResult, error) {
+	req := run.Request
+	switch req.Action {
+	case "compact":
+		return p.runCompactTurn(ctx, run)
+	case "title":
+		return p.runTitleTurn(ctx, run)
+	}
+
+	if cmdName := leadingSlashCommandName(req.Text); cmdName != "" && antigravity.IsWithheldCommand(cmdName) {
+		return pluginapi.EngineTurnResult{
+			StopReason:   "error",
+			ErrorMessage: fmt.Sprintf("命令 /%s 在 Plume 内不可用，请在终端执行 `%s` 管理登录态。", cmdName, antigravity.AgyLoginCommand),
+		}, nil
+	}
+
+	settings := p.getSettings(ctx, run.Host)
+	cli, err := p.checkCLIVersion(ctx, run.Host, settings.OverridePath, false)
+	if err != nil {
+		return pluginapi.EngineTurnResult{StopReason: "error", ErrorMessage: err.Error()}, nil
+	}
+	if !cli.Found || !cli.Supported {
+		return pluginapi.EngineTurnResult{StopReason: "error", ErrorMessage: cli.Error}, nil
+	}
+
+	res, retryDefaultModel := p.executeTurnAttempt(ctx, run, settings, cli, req.ModelID)
+	if retryDefaultModel && req.ModelID != "" && ctx.Err() == nil {
+		res, _ = p.executeTurnAttempt(ctx, run, settings, cli, "")
+	}
+	return res, nil
+}
+
+func (p *Plugin) executeTurnAttempt(
+	ctx context.Context,
+	run pluginsdk.EngineTurnRun,
+	settings NormalizedSettings,
+	cli antigravity.VersionCheckResult,
+	modelID string,
+) (pluginapi.EngineTurnResult, bool) {
+	req := run.Request
+	pool, err := p.ensurePool(run.Host)
+	if err != nil {
+		return pluginapi.EngineTurnResult{StopReason: "error", ErrorMessage: err.Error()}, false
+	}
+
+	canonicalCWD := CanonicalizeWorkspaceCWD(req.CWD)
+	blockedRoots := MergeBlockedRoots(settings.ExtraBlockedRoots, cli.ProtectedDirs)
+	sandboxMode := settings.SandboxMode
+	var allowWrite []string
+	if sandboxMode == "workspace-write" {
+		allowWrite = ComputeSafeAllowWriteDirs(canonicalCWD, blockedRoots)
+	}
+	profileKey := BuildProfileKey(settings, canonicalCWD, false)
+
+	entry, err := pool.Acquire(ctx, acp.AcquireOptions{
+		ProfileKey: profileKey,
+		Dialect:    antigravity.DefaultDialect,
+		LaunchSpec: antigravity.BuildLaunchSpec(antigravity.LaunchOptions{
+			OverridePath:   settings.OverridePath,
+			CWDMode:        "isolated-empty",
+			SandboxMode:    sandboxMode,
+			AllowWriteDirs: allowWrite,
+		}),
+		ClientName:    PluginID,
+		ClientVersion: PluginVersion,
+	})
+	if err != nil {
+		return p.classifyTurnError(err, cli.SSHEnvVar), false
+	}
+
+	promptCtx, promptCancel := context.WithCancel(context.Background())
+	defer promptCancel()
+	interactCtx, interactCancel := context.WithCancel(promptCtx)
+	defer interactCancel()
+	effectivePermMode := EffectivePermissionMode(settings.PermissionPolicy, req.PermissionMode)
+	promptDone := make(chan struct{})
+	rec := &activeTurnRecord{
+		turnID:         req.TurnID,
+		sessionID:      req.SessionID,
+		profileKey:     profileKey,
+		permissionMode: effectivePermMode,
+		readOnly:       req.ReadOnly,
+		conn:           entry.Connection,
+		promptDone:     promptDone,
+		cancel:         promptCancel,
+		interactCtx:    interactCtx,
+		interactCancel: interactCancel,
+	}
+	p.registerActiveTurn(rec)
+	defer p.unregisterActiveTurn(req.TurnID)
+
+	// 监听上层 turn ctx 取消并桥接到 ACP session/cancel 优雅退场。
+	stopWatch := make(chan struct{})
+	defer close(stopWatch)
+	go func() {
+		select {
+		case <-ctx.Done():
+			p.triggerTurnCancel(rec, pool)
+		case <-stopWatch:
+		}
+	}()
+
+	persisted := loadPersistedSession(ctx, run.SessionStore())
+	mcpServers := ToACPHTTPMCPServers(req.MCPServers)
+	mcpFP := ComputeMCPServersFingerprint(req.MCPServers)
+	sysDelivery := ResolveSystemPromptDelivery(&entry.InitResult, entry.Connection.ProtocolVersion(), req.SystemPromptAppend)
+
+	sessCWD := canonicalCWD
+	if sessCWD == "" {
+		sessCWD = entry.ResolvedCWD
+	}
+	sessRes, isFirstTurn, err := establishSession(ctx, entry.Connection, persisted, sessCWD, canonicalCWD, mcpServers, mcpFP, sysDelivery, req.ResetSession)
+	if err != nil {
+		close(promptDone)
+		return p.classifyTurnError(err, cli.SSHEnvVar), false
+	}
+	rec.mu.Lock()
+	rec.nativeSessionID = sessRes.SessionID
+	rec.mu.Unlock()
+
+	effectiveModelID := modelID
+	if err := applySessionOptions(ctx, entry.Connection, &sessRes, req.ReadOnly, effectiveModelID, req.ThinkingEffort); err != nil {
+		if antigravity.IsUnknownModelError(err.Error()) && effectiveModelID != "" {
+			// 模型被拒绝时保留已建立的原生会话，原地回退默认模型再下发其余配置，避免丢失会话。
+			effectiveModelID = ""
+			if fbErr := applySessionOptions(ctx, entry.Connection, &sessRes, req.ReadOnly, "", req.ThinkingEffort); fbErr != nil {
+				close(promptDone)
+				return p.classifyTurnError(fbErr, cli.SSHEnvVar), false
+			}
+		} else {
+			close(promptDone)
+			return p.classifyTurnError(err, cli.SSHEnvVar), false
+		}
+	}
+
+	stream := newTurnStreamState(promptCtx, run, antigravity.DefaultDialect, acp.PermissionEvalContext{
+		Dialect:           antigravity.DefaultDialect,
+		WorkspaceCWD:      canonicalCWD,
+		PermissionMode:    effectivePermMode,
+		ReadOnly:          req.ReadOnly,
+		ExtraBlockedRoots: blockedRoots,
+		TrustedMCPServers: collectMCPServerNames(req.MCPServers),
+	})
+	stream.interactCtx = interactCtx
+	stream.cancelCheck = rec.wasCancelled
+	stream.onCommandsUpdate = p.updateCachedSlashCommands
+	stream.seedPeakTokens(persistedPeak(persisted, isFirstTurn))
+	defer stream.dispose()
+
+	unreg, err := pool.RegisterSession(profileKey, sessRes.SessionID, acp.SessionHandlers{
+		OnSessionUpdate: stream.handleSessionUpdate,
+		OnPermission:    stream.handlePermission,
+		OnElicitation:   stream.handleElicitation,
+		OnNotification:  stream.handleNotification,
+	})
+	if err != nil {
+		close(promptDone)
+		return pluginapi.EngineTurnResult{StopReason: "error", ErrorMessage: err.Error()}, false
+	}
+	defer unreg()
+
+	knownCmds := p.resolveKnownSlashCommands(ctx, run.Host)
+	needBriefing := isFirstTurn || (persisted != nil && !persisted.BriefingDelivered)
+	pendingReinject := persisted != nil && persisted.PendingCompactionReinject && !isFirstTurn
+	prefixText, deliveredBriefing, consumedReinject := BuildContextPrefixText(
+		req.Text, req.Briefing, sysDelivery.FallbackText, needBriefing, pendingReinject, knownCmds,
+	)
+
+	promptCaps := ResolvePromptCapabilities(&entry.InitResult)
+	blocks, err := BuildPromptBlocksWithCaps(ctx, run.Host, req.Text, prefixText, req.Attachments, promptCaps, true)
+	if err != nil {
+		close(promptDone)
+		return pluginapi.EngineTurnResult{StopReason: "error", ErrorMessage: err.Error()}, false
+	}
+
+	promptRes, promptErr := entry.Connection.SessionPrompt(promptCtx, sessRes.SessionID, blocks, 0)
+
+	// 处理 Google #3501 验证挑战（单回合最多恢复一次）。
+	if !rec.wasCancelled() {
+		if verURL, needsVer := stream.verificationChallenge(promptErr); needsVer {
+			stream.clearFatalError()
+			promptRes, promptErr = p.handleVerificationRecovery(interactCtx, promptCtx, run, entry.Connection, sessRes.SessionID, verURL, promptRes, promptErr)
+		}
+	}
+	close(promptDone)
+	rec.mu.Lock()
+	rec.closed = true
+	rec.mu.Unlock()
+	waitSteerDone(rec, 2*time.Second)
+
+	unreg()
+	stream.finishAll()
+
+	if promptErr != nil && !rec.wasCancelled() && !errors.Is(promptErr, context.Canceled) && antigravity.IsUnknownModelError(promptErr.Error()) && modelID != "" {
+		return sanitizeTurnResult(pluginapi.EngineTurnResult{StopReason: "error", ErrorMessage: promptErr.Error()}), true
+	}
+
+	peakTokens := maxInt(stream.peakTokens(), persistedPeak(persisted, isFirstTurn))
+	if stream.wasCompacted() {
+		peakTokens = stream.peakTokens()
+	}
+	nextState := acp.PersistedSessionState{
+		NativeSessionID:           sessRes.SessionID,
+		CanonicalCWD:              canonicalCWD,
+		Poisoned:                  stream.isPoisoned(promptErr),
+		ModelID:                   effectiveModelID,
+		SupportsPlanMode:          acp.ResolveDesiredACPMode(&sessRes, true) == "plan",
+		BriefingDelivered:         deliveredBriefing || (persisted != nil && persisted.BriefingDelivered && !isFirstTurn),
+		PeakContextTokens:         peakTokens,
+		PendingCompactionReinject: stream.pendingReinject(pendingReinject, consumedReinject),
+		MCPFingerprint:            mcpFP,
+		UpdatedAt:                 time.Now().UnixMilli(),
+	}
+	savePersistedSession(run.SessionStore(), nextState)
+
+	if rec.wasCancelled() || errors.Is(promptErr, context.Canceled) {
+		return sanitizeTurnResult(pluginapi.EngineTurnResult{
+			StopReason: "aborted",
+			Text:       stream.text(),
+			Thinking:   stream.thinking(),
+		}), false
+	}
+	if promptErr != nil {
+		res := p.classifyTurnError(promptErr, cli.SSHEnvVar)
+		res.Text = stream.text()
+		res.Thinking = stream.thinking()
+		return sanitizeTurnResult(res), false
+	}
+
+	out := pluginapi.EngineTurnResult{
+		StopReason: mapStopReason(promptRes.StopReason),
+		Text:       stream.text(),
+		Thinking:   stream.thinking(),
+	}
+	if fatalErr := stream.fatalError(); fatalErr != "" {
+		out.StopReason = "error"
+		out.ErrorMessage = fatalErr
+	} else if out.StopReason == "error" && strings.TrimSpace(out.ErrorMessage) == "" {
+		if strings.EqualFold(strings.TrimSpace(promptRes.StopReason), "refusal") {
+			out.ErrorMessage = "Antigravity 配额已耗尽或模型拒绝了本次请求，请稍后重试或切换模型。"
+		} else {
+			out.ErrorMessage = "Antigravity 执行失败并中止了本轮回复。"
+		}
+	}
+	if promptRes.Usage != nil {
+		out.InputTokens = promptRes.Usage.InputTokens
+		out.OutputTokens = promptRes.Usage.OutputTokens
+		out.CacheReadTokens = promptRes.Usage.CachedReadTokens
+		out.CacheWriteTokens = promptRes.Usage.CachedWriteToken
+	}
+	return sanitizeTurnResult(out), false
+}
+
+func waitSteerDone(rec *activeTurnRecord, timeout time.Duration) {
+	done := make(chan struct{})
+	go func() {
+		rec.steerWG.Wait()
+		close(done)
+	}()
+	t := time.NewTimer(timeout)
+	defer t.Stop()
+	select {
+	case <-done:
+	case <-t.C:
+	}
+}
+
+func (p *Plugin) handleVerificationRecovery(
+	interactCtx context.Context,
+	promptCtx context.Context,
+	run pluginsdk.EngineTurnRun,
+	conn *acp.Connection,
+	nativeSessionID string,
+	verifiedURL string,
+	origRes acp.PromptResult,
+	origErr error,
+) (acp.PromptResult, error) {
+	actionURL := verifiedURL
+	if actionURL == "" {
+		actionURL = antigravity.GoogleVerificationHelpURL
+	}
+	ans, askErr := run.AskHuman(interactCtx, pluginsdk.AskHumanRequest{
+		Question:    "Antigravity 触发了 Google 账号安全验证（#3501）。请点击下方按钮在浏览器完成验证，完成后点击「我已完成浏览器验证，继续任务」自动续跑当前会话。",
+		Options:     []string{"我已完成浏览器验证，继续任务", "取消"},
+		ActionURL:   actionURL,
+		ActionLabel: "打开 Google 验证页面",
+	})
+	if askErr != nil || !ans.Answered || ans.Declined || ans.Skipped || strings.Contains(ans.Answer, "取消") {
+		return origRes, context.Canceled
+	}
+	return conn.SessionPrompt(promptCtx, nativeSessionID, []acp.ContentBlock{
+		{Type: "text", Text: antigravity.VerificationResumePrompt},
+	}, 0)
+}
+
+func (p *Plugin) classifyTurnError(err error, sshEnvVar string) pluginapi.EngineTurnResult {
+	if err == nil {
+		return pluginapi.EngineTurnResult{StopReason: "done"}
+	}
+	if errors.Is(err, context.Canceled) {
+		return pluginapi.EngineTurnResult{StopReason: "aborted"}
+	}
+	msg := antigravity.RedactVerificationTokens(err.Error())
+	if antigravity.IsUnauthorizedError(err) {
+		guidance := antigravity.BuildAuthGuidance(sshEnvVar)
+		p.mu.Lock()
+		p.authWarning = guidance
+		p.mu.Unlock()
+		return pluginapi.EngineTurnResult{StopReason: "error", ErrorMessage: guidance}
+	}
+	return pluginapi.EngineTurnResult{StopReason: "error", ErrorMessage: msg}
+}
+
+func (p *Plugin) registerActiveTurn(rec *activeTurnRecord) {
+	p.mu.Lock()
+	p.activeTurns[rec.turnID] = rec
+	p.mu.Unlock()
+}
+
+func (p *Plugin) unregisterActiveTurn(turnID string) {
+	p.mu.Lock()
+	delete(p.activeTurns, turnID)
+	p.mu.Unlock()
+}
+
+func (r *activeTurnRecord) wasCancelled() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.cancelRequested
+}
+
+func mapStopReason(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "cancelled", "canceled", "aborted":
+		return "aborted"
+	case "max_tokens", "max_turns":
+		return "max_turns"
+	case "error", "refusal":
+		return "error"
+	default:
+		return "done"
+	}
+}

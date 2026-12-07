@@ -1,11 +1,23 @@
-# Plume 插件市场
+# Plume v2 插件市场
 
-Plume 官方维护的插件。在 Plume 的「插件」页里浏览、安装和更新。
+Plume（MyGo 原生版）官方插件市场仓库，统一维护三类市场产物并通过 GitHub Pages 发布 `registry-v2.json`：
 
-- 收录哪些插件：[marketplace.json](marketplace.json)
-- 插件源码：[plugins/](plugins)
-- 怎么打包、发布，版本怎么管：[docs/distribution.md](docs/distribution.md)
+- 收录清单：[catalog.json](catalog.json)
+- 原生/Node v2 插件：[plugins/](plugins)（`manifestVersion: 2`）
+- 技能合集：[skills/](skills)（`skills/*/SKILL.md`）
+- MCP 连接器：[connectors/](connectors)（`.mcp.json`）
+- 市场构建与发布规范：[docs/distribution.md](docs/distribution.md)
+- 工程协作约定：[AGENTS.md](AGENTS.md)
 
-市场发布在 GitHub Pages：<https://wjiaaa.github.io/plume-plugins/marketplace.json>。
+线上市场索引地址：<https://wjiaaa.github.io/plume-plugins/registry-v2.json>
 
-开发只要 Node 24 和 pnpm：`pnpm install` 后插件 SDK 从 npm 装上，命令见 [AGENTS.md](AGENTS.md)。
+## 常用命令
+
+本地只需安装 Go `>= 1.22`（同步上游技能额外需要 Node `>= 22`）：
+
+```bash
+make check       # 格式 + 市场校验 + 全模块 -race 单元测试
+make validate    # 仅跑 catalog.json 与全部条目静态校验
+make install     # 临时构建当前平台产物并安装到 ~/.plume-mygo/local-plugins
+make dist        # 6 平台交叉构建并生成 dist/registry-v2.json
+```

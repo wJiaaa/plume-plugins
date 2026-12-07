@@ -1,4 +1,9 @@
-node_modules/
 dist/
-*.tsbuildinfo
+plugins/*/bin/
+plugins/*/dist/
+plugins/*/manifest.sig
+plugins/*/release/
+*.exe
+*.test
+*.out
 .DS_Store
