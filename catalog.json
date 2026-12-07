@@ -56,6 +56,26 @@
       "license": "MIT"
     },
     {
+      "id": "com.plumeai.screenshot",
+      "kind": "plugin",
+      "source": "./plugins/com.plumeai.screenshot",
+      "author": "Plume",
+      "category": "工具",
+      "keywords": [
+        "screenshot",
+        "capture",
+        "annotate",
+        "pin",
+        "color-picker",
+        "截屏",
+        "截图",
+        "标注",
+        "钉图"
+      ],
+      "homepage": "https://github.com/wJiaaa/plume-plugins/tree/main/plugins/com.plumeai.screenshot",
+      "license": "MIT"
+    },
+    {
       "id": "arxiv",
       "kind": "connector",
       "source": "./connectors/arxiv"

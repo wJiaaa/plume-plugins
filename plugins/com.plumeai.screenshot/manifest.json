@@ -1,0 +1,79 @@
+{
+  "manifestVersion": 2,
+  "id": "com.plumeai.screenshot",
+  "version": "0.1.0",
+  "displayName": "截屏",
+  "description": "全局快捷键定格截屏、取色放大镜、原地标注与桌面钉图",
+  "api": {
+    "major": 2,
+    "minMinor": 2,
+    "maxMinor": 2
+  },
+  "runtime": "native-bin",
+  "artifacts": {
+    "darwin-arm64": {
+      "path": "bin/darwin-arm64/plugin",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "size": 1
+    }
+  },
+  "capabilities": [
+    {
+      "name": "global.shortcut",
+      "reason": "注册用户自定义的全局截屏热键并在触发时启动截屏流程"
+    },
+    {
+      "name": "screen.capture",
+      "reason": "检查系统录屏权限并调起宿主原生全屏定格选区、取色与标注覆盖层"
+    },
+    {
+      "name": "screen.pin",
+      "reason": "将截取的图片作为无边框置顶贴图窗口固定在桌面上"
+    },
+    {
+      "name": "clipboard.write",
+      "reason": "将截屏结果图像或取色 HEX 色值写入系统剪贴板"
+    },
+    {
+      "name": "files.export",
+      "reason": "将截屏 PNG 导出至桌面或用户授权的保存/下载目录"
+    },
+    {
+      "name": "settings.read",
+      "reason": "读取快捷键、保存目录与截后动作偏好设置"
+    },
+    {
+      "name": "settings.write",
+      "reason": "持久化用户修改的截屏快捷键、目录与行为偏好"
+    },
+    {
+      "name": "ui.publish",
+      "reason": "发布原生设置页与对话输入框圆形截屏快捷按钮"
+    },
+    {
+      "name": "ui.host_action",
+      "reason": "选择保存目录、将截屏插入当前对话输入框并展示状态通知"
+    }
+  ],
+  "uiSlots": [
+    {
+      "kind": "native_settings",
+      "id": "settings",
+      "title": "截屏",
+      "icon": "camera",
+      "settingsNavGroup": "agent",
+      "order": 70
+    },
+    {
+      "kind": "composer_item",
+      "id": "capture",
+      "title": "截屏",
+      "icon": "camera",
+      "order": 10
+    }
+  ],
+  "activation": {
+    "mode": "onStartup",
+    "reason": "启动后注册全局截屏快捷键并在输入框展示截屏入口"
+  }
+}

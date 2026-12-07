@@ -2,4 +2,4 @@ module github.com/wJiaaa/plume-plugins/tools/market
 
 go 1.22.0
 
-require github.com/wJiaaa/plume/pkg v0.0.0-20261207122422-2fd6384f5edf
+require github.com/wJiaaa/plume/pkg v0.0.0-20261207143920-21e11fc6d01f
