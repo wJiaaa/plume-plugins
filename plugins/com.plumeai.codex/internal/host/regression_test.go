@@ -32,8 +32,8 @@ func newSDKLikeStdio() *sdkLikeEarlyDrainStdio {
 	}
 }
 
-func (s *sdkLikeEarlyDrainStdio) Resolve(context.Context, pluginsdk.ProcessResolveRequest) (pluginsdk.ProcessResolveResult, error) {
-	return pluginsdk.ProcessResolveResult{Found: true, Path: "/usr/bin/codex"}, nil
+func (s *sdkLikeEarlyDrainStdio) Resolve(context.Context, pluginsdk.ProcessResolveRequest) (protocol.ResolveResult, error) {
+	return protocol.ResolveResult{Found: true, Path: "/usr/bin/codex"}, nil
 }
 
 func (s *sdkLikeEarlyDrainStdio) Spawn(_ context.Context, _ pluginsdk.ProcessSpawnRequest) (pluginsdk.ProcessSpawnResult, error) {

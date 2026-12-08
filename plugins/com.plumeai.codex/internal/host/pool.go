@@ -1,4 +1,4 @@
-// pool.go 定义单进程共享 codex app-server 宿主池核心状态与对外控制接口。
+// pool.go 基于 enginekit.ProcessPool 定义单进程共享 codex app-server 宿主池核心状态与对外控制接口。
 package host
 
 import (
@@ -9,11 +9,13 @@ import (
 	"sync"
 	"time"
 
+	"github.com/wJiaaa/plume-plugins/pkg/enginekit"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.codex/internal/protocol"
 )
 
 const (
-	defaultClientVersion       = "0.3.0"
+	sharedServerPoolKey        = "codex-app-server"
+	defaultClientVersion       = "0.4.0"
 	defaultIdleTimeout         = 10 * time.Minute
 	defaultMaxStartAttempts    = 3
 	defaultRequestTimeout      = 30 * time.Second
@@ -85,6 +87,7 @@ type startFlight struct {
 // AppServerHost 管理单个共享 codex app-server 子进程及其多线程事件路由。
 type AppServerHost struct {
 	stdio              protocol.ProcessStdio
+	pool               *enginekit.ProcessPool
 	getSettings        func(ctx context.Context) (protocol.PluginSettings, error)
 	clientVersion      string
 	idleTimeout        time.Duration
@@ -103,7 +106,6 @@ type AppServerHost struct {
 	startingSession     *activeSession
 	inflightStart       *startFlight
 	generation          uint64
-	idleTimer           *time.Timer
 	shutdownCancel      context.CancelFunc
 	shutdownCtx         context.Context
 	subscriptions       map[string]*threadSubscription
@@ -120,7 +122,7 @@ type AppServerHost struct {
 	threadStatuses      map[string]string
 }
 
-// New 创建单进程共享 codex app-server 宿主池。
+// New 创建基于 enginekit.ProcessPool 的单进程共享 codex app-server 宿主池。
 func New(opts Options) *AppServerHost {
 	clientVer := opts.ClientVersion
 	if clientVer == "" {
@@ -154,7 +156,7 @@ func New(opts Options) *AppServerHost {
 		lineageWait = defaultLineageWaitTimeout
 	}
 	sctx, scancel := context.WithCancel(context.Background())
-	return &AppServerHost{
+	h := &AppServerHost{
 		stdio:               opts.ProcessStdio,
 		getSettings:         opts.GetSettings,
 		clientVersion:       clientVer,
@@ -179,6 +181,20 @@ func New(opts Options) *AppServerHost {
 		mcpStartupStatuses:  make(map[string]protocol.MCPStartupStatus),
 		threadStatuses:      make(map[string]string),
 	}
+	if opts.ProcessStdio != nil {
+		pool, err := enginekit.NewProcessPool(enginekit.ProcessPoolOptions{
+			Bridge:              opts.ProcessStdio,
+			MaxConcurrentStarts: 1,
+			IdleTimeout:         idle,
+			DisableIdleTimeout:  opts.DisableIdleTimeout,
+			GracefulStopWait:    graceful,
+			OnRetire:            h.onPoolRetire,
+		})
+		if err == nil {
+			h.pool = pool
+		}
+	}
+	return h
 }
 
 // EnsureStarted 单飞确保共享 codex app-server 已完成启动与 initialize 握手。
@@ -224,10 +240,15 @@ func (h *AppServerHost) EnsureStarted(ctx context.Context, codexVersion string) 
 	}
 }
 
-// Request 在共享 app-server 上发起一次 JSON-RPC 请求。
+// Request 在共享 app-server 上发起一次 JSON-RPC 请求（持有进程池租约避免中途空闲回收）。
 func (h *AppServerHost) Request(ctx context.Context, method string, params any, timeout time.Duration, codexVersion string) (json.RawMessage, error) {
 	if _, err := h.EnsureStarted(ctx, codexVersion); err != nil {
 		return nil, err
+	}
+	if h.pool != nil {
+		if release, err := h.pool.AcquireLease(sharedServerPoolKey); err == nil {
+			defer release()
+		}
 	}
 	h.mu.Lock()
 	sess := h.session
@@ -235,7 +256,6 @@ func (h *AppServerHost) Request(ctx context.Context, method string, params any, 
 	if sess == nil || sess.client.IsClosed() {
 		return nil, fmt.Errorf("Codex app-server is not running (method=%s)", method)
 	}
-	h.touchActivity()
 	if timeout <= 0 {
 		timeout = h.requestTimeout
 	}
@@ -252,10 +272,15 @@ func (h *AppServerHost) Request(ctx context.Context, method string, params any, 
 	return raw, nil
 }
 
-// Notify 在共享 app-server 上发送一条 JSON-RPC 通知。
+// Notify 在共享 app-server 上发送一条 JSON-RPC 通知（持有进程池租约刷新空闲超时）。
 func (h *AppServerHost) Notify(ctx context.Context, method string, params any, codexVersion string) error {
 	if _, err := h.EnsureStarted(ctx, codexVersion); err != nil {
 		return err
+	}
+	if h.pool != nil {
+		if release, err := h.pool.AcquireLease(sharedServerPoolKey); err == nil {
+			defer release()
+		}
 	}
 	h.mu.Lock()
 	sess := h.session
@@ -263,7 +288,6 @@ func (h *AppServerHost) Notify(ctx context.Context, method string, params any, c
 	if sess == nil || sess.client.IsClosed() {
 		return fmt.Errorf("Codex app-server is not running (notify=%s)", method)
 	}
-	h.touchActivity()
 	return sess.client.Notify(method, params)
 }
 
@@ -314,7 +338,7 @@ func (h *AppServerHost) Restart(ctx context.Context, reason, codexVersion string
 	return h.EnsureStarted(ctx, codexVersion)
 }
 
-// Shutdown 优雅卸载已加载线程、唤醒在途订阅者并回收共享进程与定时器。
+// Shutdown 优雅卸载已加载线程、唤醒在途订阅者并经 enginekit.ProcessPool 退休共享进程。
 func (h *AppServerHost) Shutdown(reason string) {
 	if reason == "" {
 		reason = "shutdown"
@@ -323,24 +347,16 @@ func (h *AppServerHost) Shutdown(reason string) {
 	h.generation++
 	oldCancel := h.shutdownCancel
 	h.shutdownCtx, h.shutdownCancel = context.WithCancel(context.Background())
-	h.cancelIdleTimerLocked()
-
-	active := h.session
 	starting := h.startingSession
 	inflight := h.inflightStart
-	h.session = nil
-
-	subsToNotify := make([]*threadSubscription, 0, len(h.subscriptions))
-	if active != nil || starting != nil || inflight != nil {
+	hasActiveOrStarting := h.session != nil || starting != nil || inflight != nil
+	var subsToNotify []*threadSubscription
+	if hasActiveOrStarting && h.session == nil {
 		for _, sub := range h.subscriptions {
 			subsToNotify = append(subsToNotify, sub)
 		}
+		h.clearSessionScopedStateLocked()
 	}
-	threadsToUnload := make([]string, 0, len(h.loadedThreads))
-	for tid := range h.loadedThreads {
-		threadsToUnload = append(threadsToUnload, tid)
-	}
-	h.clearSessionScopedStateLocked()
 	h.mu.Unlock()
 
 	if oldCancel != nil {
@@ -360,7 +376,11 @@ func (h *AppServerHost) Shutdown(reason string) {
 	if inflight != nil {
 		<-inflight.done
 	}
-	if active != nil {
-		h.stopSessionGracefully(active, reason, threadsToUnload)
+	if h.pool != nil {
+		h.pool.Retire(sharedServerPoolKey, reason)
 	}
+	h.mu.Lock()
+	h.session = nil
+	h.clearSessionScopedStateLocked()
+	h.mu.Unlock()
 }

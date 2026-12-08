@@ -130,14 +130,20 @@ func (t *TurnTranslator) handleFileChangePatchUpdated(rec map[string]any) error 
 		toolInput["path"] = p
 	}
 	if !alreadyStarted {
-		return t.ensureToolStarted(itemID, toolName, toolInput)
+		if err := t.ensureToolStarted(itemID, toolName, toolInput); err != nil {
+			return err
+		}
+		return t.emitFileWillWriteForChanges(itemID, changes)
 	}
-	return t.emit(pluginapi.EngineTurnEvent{
+	if err := t.emit(pluginapi.EngineTurnEvent{
 		Kind:       "tool_start",
 		ToolCallID: itemID,
 		ToolName:   toolName,
 		ToolInput:  sanitizeToolInput(toolInput),
-	})
+	}); err != nil {
+		return err
+	}
+	return t.emitFileWillWriteForChanges(itemID, changes)
 }
 
 func (t *TurnTranslator) handleModelRerouted(rec map[string]any) error {

@@ -38,7 +38,7 @@ func (r *ServerRequestRouter) handleMcpToolCallApproval(
 		}
 	}
 
-	sens := IsSensitiveTarget(message, collectStringLeaves(meta, 6), rc.CWD)
+	sens := IsSensitiveTargetWithProtected(message, collectStringLeaves(meta, 6), rc.CWD, rc.ProtectedDirs)
 	var lines []string
 	if sens.Sensitive {
 		lines = append(lines, fmt.Sprintf("⚠️ 高风险警示：该 MCP 工具调用涉及敏感目标（%s），请确认不会泄露或破坏凭据后再批准。", strings.Join(sens.Reasons, "、")))

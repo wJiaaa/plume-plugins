@@ -3,13 +3,12 @@ package engine
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"strings"
 	"time"
 
+	"github.com/wJiaaa/plume-plugins/pkg/enginekit"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.codex/internal/protocol"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.codex/internal/translator"
 	"github.com/wJiaaa/plume/pkg/pluginapi"
@@ -37,32 +36,20 @@ func stripParamKey(params map[string]any, drop string) map[string]any {
 }
 
 func hashShortString(s string) string {
-	trimmed := strings.TrimSpace(s)
-	if trimmed == "" {
-		return ""
-	}
-	sum := sha256.Sum256([]byte(trimmed))
-	return hex.EncodeToString(sum[:8])
+	return enginekit.ShortHash(s)
 }
 
-// PrependBriefingToUserText 在新建线程（如 fork 或中途切入 Codex）首轮时，将交接摘要前置到用户输入。
+// PrependBriefingToUserText 复用 enginekit.AssembleTurnPrompt 在新建线程首轮将交接摘要前置到用户输入。
 // 当用户以 `/` 显式发起斜杠命令时不加前缀，避免破坏斜杠命令解析。
 func PrependBriefingToUserText(userText, briefing string, shouldDeliver bool) (string, bool) {
-	if !shouldDeliver {
-		return userText, false
-	}
-	b := strings.TrimSpace(briefing)
-	if b == "" {
-		return userText, false
-	}
-	if strings.HasPrefix(strings.TrimSpace(userText), "/") {
-		return userText, false
-	}
-	block := "<plume_context_briefing>\n" + translator.SanitizeUTF8(b) + "\n</plume_context_briefing>"
-	if strings.TrimSpace(userText) == "" {
-		return block, true
-	}
-	return block + "\n\n" + userText, true
+	res := enginekit.AssembleTurnPrompt(enginekit.PromptAssemblyInput{
+		UserText:                      userText,
+		Briefing:                      briefing,
+		IsNewSession:                  shouldDeliver,
+		BriefingAlreadyDelivered:      !shouldDeliver,
+		SystemPromptSupportedNatively: true,
+	})
+	return res.CombinedText, res.DeliveredBriefing
 }
 
 func readMediaChunkedViaHost(ctx context.Context, h *pluginsdk.Host, uri string) ([]byte, string, bool, error) {
@@ -288,23 +275,21 @@ func parseThreadResponse(raw json.RawMessage, fallbackID string) ensuredThreadRe
 	return ensuredThreadResult{threadID: tid, model: model, serviceTier: tier, hasTier: hasTier}
 }
 
-func (c *SessionCoordinator) persistThreadState(ctx context.Context, store KVStore, threadID, cwd, model, effort, mcpFP string, mcpNames []string, devInstrHash string, briefingDelivered bool) {
+func (c *SessionCoordinator) persistThreadState(ctx context.Context, sessionID string, store KVStore, threadID, cwd, model, effort, mcpFP string, mcpNames []string, devInstrHash string, briefingDelivered bool) {
 	if store == nil {
 		return
 	}
 	var existingTurnIDs []string
-	if raw, found, gerr := store.Get(ctx, SessionThreadStateKey); gerr == nil && found && len(raw) > 0 {
-		var prev StoredThreadState
-		if json.Unmarshal(raw, &prev) == nil && strings.TrimSpace(prev.ThreadID) == strings.TrimSpace(threadID) {
-			existingTurnIDs = prev.TurnIDs
-		}
+	if prev, found, gerr := c.loadSessionBinding(ctx, sessionID, store); gerr == nil && found && strings.TrimSpace(prev.ThreadID) == strings.TrimSpace(threadID) {
+		existingTurnIDs = prev.TurnIDs
 	}
-	if err := store.Set(ctx, SessionThreadStateKey, StoredThreadState{
+	st := StoredThreadState{
 		ThreadID: threadID, CWD: cwd, Model: model, Effort: effort,
 		MCPFingerprint: mcpFP, MCPServerNames: append([]string(nil), mcpNames...),
 		DevInstrHash: devInstrHash, BriefingDelivered: briefingDelivered,
 		TurnIDs: append([]string(nil), existingTurnIDs...), UpdatedAtMs: time.Now().UnixMilli(),
-	}); err != nil && c.logger != nil {
+	}
+	if err := c.saveSessionBinding(ctx, sessionID, store, st); err != nil && c.logger != nil {
 		c.logger.Warn("Failed to persist codex session thread state", "threadId", threadID, "error", err.Error())
 	}
 }

@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/wJiaaa/plume-plugins/pkg/enginekit"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.codex/internal/protocol"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.codex/internal/translator"
 	"github.com/wJiaaa/plume/pkg/pluginapi"
@@ -39,7 +40,6 @@ var (
 	reTitleThinkBlock   = regexp.MustCompile(`(?is)<think>.*?</think>`)
 	reTitlePrefix       = regexp.MustCompile(`(?i)^(?:对话标题|会话标题|标题|title|session\s+title|chat\s+title)\s*[:：\-—]\s*`)
 	reTitleMarkdownLead = regexp.MustCompile(`^[#>*\-\s]+`)
-	reTitleWS           = regexp.MustCompile(`\s+`)
 )
 
 // BuildCodexUserInput 清洗文本并按栅格图片白名单转换附件，不支持的格式（如 .svg、plume-media://）追加为文本说明。
@@ -253,16 +253,7 @@ func splitCodexTitlePayload(text, displayText string) (string, string) {
 }
 
 func buildCodexTitlePrompt(userMsg, assistantMsg string) string {
-	u := truncateTitleRunes(strings.TrimSpace(userMsg), maxTitleInputRunes)
-	a := truncateTitleRunes(strings.TrimSpace(assistantMsg), maxTitleInputRunes)
-	var b strings.Builder
-	b.WriteString("请根据以下对话内容生成一个简短的纯文本对话标题（不超过 18 个字，与用户语言一致）。只输出标题文本，不要加引号、序号、Markdown 或任何解释。\n\n用户：")
-	b.WriteString(u)
-	if a != "" {
-		b.WriteString("\n\n助手：")
-		b.WriteString(a)
-	}
-	return b.String()
+	return enginekit.BuildTitlePrompt(userMsg, assistantMsg)
 }
 
 func cleanCodexSessionTitle(raw string) string {
@@ -287,26 +278,13 @@ func cleanCodexSessionTitle(raw string) string {
 	}
 	s = reTitleMarkdownLead.ReplaceAllString(s, "")
 	s = reTitlePrefix.ReplaceAllString(s, "")
-	s = strings.TrimSpace(s)
-	s = strings.Trim(s, `"'“”‘’《》「」『』*_`+"`")
-	s = reTitleWS.ReplaceAllString(strings.TrimSpace(s), " ")
-	s = strings.TrimRight(s, "。.!！?？;；:：,，")
-	runes := []rune(strings.TrimSpace(s))
-	if len(runes) < minTitleOutputRunes {
+	// i18n-exempt: 标题清洗需剥离模型输出中残留的直角引号与星号。
+	s = strings.Trim(strings.TrimSpace(s), "「」『』*_")
+	clean := enginekit.CleanSessionTitle(s, maxTitleOutputRunes)
+	if len([]rune(clean)) < minTitleOutputRunes {
 		return ""
 	}
-	if len(runes) > maxTitleOutputRunes {
-		return strings.TrimSpace(string(runes[:maxTitleOutputRunes]))
-	}
-	return string(runes)
-}
-
-func truncateTitleRunes(s string, max int) string {
-	r := []rune(s)
-	if len(r) <= max {
-		return s
-	}
-	return string(r[:max])
+	return clean
 }
 
 type turnCompletedInfo struct {

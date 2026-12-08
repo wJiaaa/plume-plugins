@@ -8,6 +8,8 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/wJiaaa/plume-plugins/pkg/enginekit"
 )
 
 var (
@@ -21,10 +23,7 @@ var (
 
 // SanitizeUTF8 将非法 UTF-8 字节序列替换为 U+FFFD，保留所有合法多字节字符与 emoji。
 func SanitizeUTF8(text string) string {
-	if text == "" || utf8.ValidString(text) {
-		return text
-	}
-	return strings.ToValidUTF8(text, "\uFFFD")
+	return enginekit.SanitizeUTF8(text)
 }
 
 // StripAnsi 剥离终端输出中的常见 ANSI CSI / OSC 控制序列。
@@ -78,31 +77,7 @@ func TruncateUTF8Bytes(text string, maxBytes int, suffix string) string {
 
 // SplitUTF8Chunks 按最大 UTF-8 字节数与完整码点边界拆分长字符串。
 func SplitUTF8Chunks(text string, maxBytes int) []string {
-	if text == "" {
-		return nil
-	}
-	if maxBytes <= 0 || len(text) <= maxBytes {
-		return []string{text}
-	}
-	var chunks []string
-	start := 0
-	chunkBytes := 0
-	for i, r := range text {
-		size := utf8.RuneLen(r)
-		if size < 0 {
-			size = 1
-		}
-		if chunkBytes+size > maxBytes && i > start {
-			chunks = append(chunks, text[start:i])
-			start = i
-			chunkBytes = 0
-		}
-		chunkBytes += size
-	}
-	if start < len(text) {
-		chunks = append(chunks, text[start:])
-	}
-	return chunks
+	return enginekit.SplitUTF8ByMaxBytes(text, maxBytes)
 }
 
 // UnwrapShellCommand 剥离 Codex 常见的 `/bin/zsh -lc "..."`、`bash -c '...'` 等 shell 包装外壳。

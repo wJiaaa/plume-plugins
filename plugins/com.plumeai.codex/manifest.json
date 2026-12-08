@@ -1,13 +1,13 @@
 {
   "manifestVersion": 2,
   "id": "com.plumeai.codex",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "displayName": "Codex CLI",
   "description": "使用本机 OpenAI Codex CLI 原生 app-server 执行多步编程任务的外部引擎插件",
   "api": {
     "major": 2,
-    "minMinor": 1,
-    "maxMinor": 1
+    "minMinor": 0,
+    "maxMinor": 2
   },
   "runtime": "native-bin",
   "artifacts": {
@@ -21,7 +21,33 @@
     {
       "id": "codex",
       "displayName": "Codex CLI",
-      "description": "使用本机 OpenAI Codex CLI 原生 app-server 执行多步编程任务"
+      "description": "使用本机 OpenAI Codex CLI 原生 app-server 执行多步编程任务",
+      "icon": "openai",
+      "modelMode": "own_models",
+      "capabilities": {
+        "compact": true,
+        "autoTitle": true,
+        "oneshotText": true,
+        "revert": true,
+        "fork": true,
+        "steer": true,
+        "cwdCommands": true,
+        "mcpBridge": true,
+        "nativeSubagents": true,
+        "contextEstimate": true,
+        "idleCompaction": true,
+        "sessionLock": true,
+        "approvalGranularity": "turn_only"
+      },
+      "nativeTools": [
+        "fs",
+        "shell",
+        "search",
+        "monitor",
+        "subagents",
+        "web",
+        "interaction"
+      ]
     }
   ],
   "capabilities": [
@@ -29,6 +55,79 @@
       "name": "process.stdio",
       "binaries": [
         "codex"
+      ],
+      "searchHints": [
+        {
+          "root": "PATH"
+        },
+        {
+          "root": "OPT",
+          "subpath": "homebrew/bin",
+          "os": "darwin"
+        },
+        {
+          "root": "USR_LOCAL",
+          "subpath": "bin",
+          "os": "darwin"
+        },
+        {
+          "root": "USR_LOCAL",
+          "subpath": "bin",
+          "os": "linux"
+        },
+        {
+          "root": "HOME",
+          "subpath": ".local/bin"
+        },
+        {
+          "root": "HOME",
+          "subpath": ".npm-global/bin"
+        },
+        {
+          "root": "HOME",
+          "subpath": ".volta/bin"
+        },
+        {
+          "root": "HOME",
+          "subpath": ".bun/bin"
+        },
+        {
+          "root": "HOME",
+          "subpath": ".cargo/bin"
+        },
+        {
+          "root": "HOME",
+          "subpath": ".local/share/mise/shims"
+        },
+        {
+          "root": "HOME",
+          "subpath": ".local/share/pnpm"
+        },
+        {
+          "root": "HOME",
+          "subpath": ".nvm/versions/node",
+          "glob": "*/bin"
+        },
+        {
+          "root": "HOME",
+          "subpath": ".local/share/fnm/node-versions",
+          "glob": "*/installation/bin"
+        },
+        {
+          "root": "HOME",
+          "subpath": "AppData/Roaming/npm",
+          "os": "windows"
+        },
+        {
+          "root": "LOCALAPPDATA",
+          "subpath": "Volta/bin",
+          "os": "windows"
+        },
+        {
+          "root": "LOCALAPPDATA",
+          "subpath": "pnpm",
+          "os": "windows"
+        }
       ],
       "reason": "启动并管理本机 codex app-server 子进程及探测 CLI 版本"
     },

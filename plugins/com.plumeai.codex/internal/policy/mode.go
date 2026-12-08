@@ -6,7 +6,8 @@ package policy
 import (
 	"fmt"
 	"strings"
-	"unicode/utf8"
+
+	"github.com/wJiaaa/plume-plugins/pkg/enginekit"
 )
 
 // MaxAdditionalContextChunkBytes 是单条 turn/start additionalContext 文本分片的 UTF-8 字节上限。
@@ -140,11 +141,11 @@ func ResolveTurnPolicy(in TurnPolicyInput) TurnPolicy {
 
 // BuildAdditionalContext 将宿主追加指令按 UTF-8 边界切分为 <= MaxAdditionalContextChunkBytes 的有序应用级分片。
 func BuildAdditionalContext(text string) []AdditionalContextEntry {
-	trimmed := strings.ToValidUTF8(strings.TrimSpace(text), "\uFFFD")
+	trimmed := enginekit.SanitizeUTF8(strings.TrimSpace(text))
 	if trimmed == "" {
 		return nil
 	}
-	chunks := splitUTF8ByMaxBytes(trimmed, MaxAdditionalContextChunkBytes)
+	chunks := enginekit.SplitUTF8ByMaxBytes(trimmed, MaxAdditionalContextChunkBytes)
 	out := make([]AdditionalContextEntry, 0, len(chunks))
 	for i, chunk := range chunks {
 		out = append(out, AdditionalContextEntry{
@@ -169,34 +170,6 @@ func AdditionalContextAsMap(entries []AdditionalContextEntry) map[string]any {
 		}
 	}
 	return out
-}
-
-func splitUTF8ByMaxBytes(s string, maxBytes int) []string {
-	if maxBytes <= 0 || len(s) <= maxBytes {
-		return []string{s}
-	}
-	var chunks []string
-	start := 0
-	for start < len(s) {
-		end := start + maxBytes
-		if end >= len(s) {
-			chunks = append(chunks, s[start:])
-			break
-		}
-		for end > start && !utf8.RuneStart(s[end]) {
-			end--
-		}
-		if end == start {
-			_, size := utf8.DecodeRuneInString(s[start:])
-			if size <= 0 {
-				size = 1
-			}
-			end = start + size
-		}
-		chunks = append(chunks, s[start:end])
-		start = end
-	}
-	return chunks
 }
 
 func dedupeNonEmptyStrings(items []string) []string {

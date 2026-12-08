@@ -14,16 +14,9 @@ import (
 )
 
 func (c *SessionCoordinator) executeTurnOnThread(
-	ctx context.Context,
-	run TurnRun,
-	ensured ensuredThreadResult,
-	cwd, effectiveModel, effort, codexVersion string,
-	turnPolicy policy.TurnPolicy,
-	tierVal string,
-	hasTier, tierNull bool,
-	mcpFP string,
-	mcpNames []string,
-	devInstrHash string,
+	ctx context.Context, run TurnRun, ensured ensuredThreadResult,
+	cwd, effectiveModel, effort, codexVersion string, turnPolicy policy.TurnPolicy,
+	tierVal string, hasTier, tierNull bool, mcpFP string, mcpNames []string, devInstrHash string, protectedDirs []string,
 ) pluginapi.EngineTurnResult {
 	threadID := ensured.threadID
 	req := run.Request()
@@ -243,6 +236,7 @@ func (c *SessionCoordinator) executeTurnOnThread(
 				PermissionMode:    req.PermissionMode,
 				ReadOnly:          req.ReadOnly,
 				CWD:               cwd,
+				ProtectedDirs:     protectedDirs,
 				LookupFileChanges: fileChanges.LookupWithThread,
 			})
 		},
@@ -323,7 +317,7 @@ func (c *SessionCoordinator) executeTurnOnThread(
 		if overloadAttempt == 0 {
 			c.recordAppliedServiceTier(threadID, tierVal, hasTier, tierNull)
 			if deliveredBriefing || (!ensured.briefingDelivered && !strings.HasPrefix(strings.TrimSpace(req.Text), "/")) {
-				c.persistThreadState(ctx, run.SessionStore(), threadID, cwd, effectiveModel, effort, mcpFP, mcpNames, devInstrHash, true)
+				c.persistThreadState(ctx, req.SessionID, run.SessionStore(), threadID, cwd, effectiveModel, effort, mcpFP, mcpNames, devInstrHash, true)
 			}
 		}
 
@@ -391,7 +385,7 @@ func (c *SessionCoordinator) executeTurnOnThread(
 	activeBG := queryActiveBackgroundItemIDs(ctx, c.host, &transMu, trans, terminal, aborted, threadID, codexVersion)
 	res := finalizeTurnResult(&transMu, trans, terminal, aborted, activeBG)
 	if res.StopReason == "done" && finalTurnID != "" {
-		c.appendPersistedTurnID(ctx, run.SessionStore(), threadID, finalTurnID)
+		c.appendPersistedTurnID(ctx, req.SessionID, run.SessionStore(), threadID, finalTurnID)
 	}
 	if res.StopReason == "error" && isTurnPoisoned(trans, &transMu, terminal.errorMsg, res.ErrorMessage) {
 		c.markThreadPoisoned(ctx, run.SessionStore(), threadID, cwd, effectiveModel, mcpFP, devInstrHash)

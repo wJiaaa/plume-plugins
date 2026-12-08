@@ -81,14 +81,10 @@ type ensureThreadParams struct {
 
 func (c *SessionCoordinator) ensureThread(ctx context.Context, p ensureThreadParams) (ensuredThreadResult, error) {
 	store := p.run.SessionStore()
+	sid := p.run.Request().SessionID
 	var stored *StoredThreadState
-	if store != nil {
-		if raw, found, err := store.Get(ctx, SessionThreadStateKey); err == nil && found && len(raw) > 0 {
-			var st StoredThreadState
-			if json.Unmarshal(raw, &st) == nil {
-				stored = &st
-			}
-		}
+	if st, found, err := c.loadSessionBinding(ctx, sid, store); err == nil && found {
+		stored = &st
 	}
 
 	c.prewarmEffectiveConfigAsync(p.codexVersion)
@@ -114,7 +110,7 @@ func (c *SessionCoordinator) ensureThread(ctx context.Context, p ensureThreadPar
 				}
 				if err := ext.UpdateThreadSettings(ctx, storedTID, map[string]any{"effort": effortVal}, p.codexVersion); err == nil {
 					effortUnchanged = true
-					c.persistThreadState(ctx, store, storedTID, p.cwd, storedModel, p.effort, p.mcpFingerprint, p.mcpServerNames, p.devInstrHash, stored.BriefingDelivered)
+					c.persistThreadState(ctx, sid, store, storedTID, p.cwd, storedModel, p.effort, p.mcpFingerprint, p.mcpServerNames, p.devInstrHash, stored.BriefingDelivered)
 				}
 			}
 		}
@@ -127,7 +123,7 @@ func (c *SessionCoordinator) ensureThread(ctx context.Context, p ensureThreadPar
 			}
 			c.recordThreadModel(storedTID, nextModel)
 			if p.model != "" && p.model != storedModel {
-				c.persistThreadState(ctx, store, storedTID, p.cwd, nextModel, p.effort, p.mcpFingerprint, p.mcpServerNames, p.devInstrHash, stored.BriefingDelivered)
+				c.persistThreadState(ctx, sid, store, storedTID, p.cwd, nextModel, p.effort, p.mcpFingerprint, p.mcpServerNames, p.devInstrHash, stored.BriefingDelivered)
 			}
 			return ensuredThreadResult{threadID: storedTID, model: nextModel, briefingDelivered: stored.BriefingDelivered}, nil
 		}
@@ -180,7 +176,7 @@ func (c *SessionCoordinator) ensureThread(ctx context.Context, p ensureThreadPar
 				nextModel = storedModel
 			}
 			c.recordThreadModel(resumed.threadID, nextModel)
-			c.persistThreadState(ctx, store, resumed.threadID, p.cwd, nextModel, p.effort, p.mcpFingerprint, p.mcpServerNames, p.devInstrHash, stored.BriefingDelivered)
+			c.persistThreadState(ctx, sid, store, resumed.threadID, p.cwd, nextModel, p.effort, p.mcpFingerprint, p.mcpServerNames, p.devInstrHash, stored.BriefingDelivered)
 			resumed.model = nextModel
 			resumed.briefingDelivered = stored.BriefingDelivered
 			return resumed, nil
@@ -227,7 +223,7 @@ func (c *SessionCoordinator) ensureThread(ctx context.Context, p ensureThreadPar
 		nextModel = res.model
 	}
 	c.recordThreadModel(res.threadID, nextModel)
-	c.persistThreadState(ctx, store, res.threadID, p.cwd, nextModel, p.effort, p.mcpFingerprint, p.mcpServerNames, p.devInstrHash, false)
+	c.persistThreadState(ctx, sid, store, res.threadID, p.cwd, nextModel, p.effort, p.mcpFingerprint, p.mcpServerNames, p.devInstrHash, false)
 	res.model = nextModel
 	res.isNewThread = true
 	return res, nil

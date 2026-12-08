@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/wJiaaa/plume-plugins/pkg/enginekit"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.codex/internal/host"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.codex/internal/policy"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.codex/internal/protocol"
@@ -135,9 +136,11 @@ type SessionCoordinator struct {
 	logger                  protocol.Logger
 	steerReadyWait          time.Duration
 	overloadRetryBaseDelay  time.Duration
+	bindings                *enginekit.SessionBindingStore[StoredThreadState]
 
 	mu                       sync.Mutex
 	activeTurns              map[string]*activeTurnEntry
+	sessionThreadByID        map[string]string
 	completedTurnsByThr      map[string][]string
 	lastServiceTierByThr     map[string]string
 	threadModelByThr         map[string]string
@@ -155,7 +158,7 @@ func NewSessionCoordinator(opts SessionOptions) *SessionCoordinator {
 	if overloadBase <= 0 {
 		overloadBase = time.Second
 	}
-	return &SessionCoordinator{
+	coord := &SessionCoordinator{
 		host:                     opts.Host,
 		discovery:                opts.Discovery,
 		getSettings:              opts.GetSettings,
@@ -164,10 +167,13 @@ func NewSessionCoordinator(opts SessionOptions) *SessionCoordinator {
 		steerReadyWait:           wait,
 		overloadRetryBaseDelay:   overloadBase,
 		activeTurns:              make(map[string]*activeTurnEntry),
+		sessionThreadByID:        make(map[string]string),
 		completedTurnsByThr:      make(map[string][]string),
 		lastServiceTierByThr:     make(map[string]string),
 		additionalCtxUnsupported: make(map[string]bool),
 	}
+	coord.bindings = enginekit.NewSessionBindingStore[StoredThreadState](SessionThreadStateKey, coord.onSessionBindingInvalidated)
+	return coord
 }
 
 // GetActiveTurnCount 返回当前运行中的回合总数。
@@ -196,23 +202,21 @@ func (c *SessionCoordinator) RunTurn(ctx context.Context, run TurnRun) pluginapi
 		return pluginapi.EngineTurnResult{StopReason: "error", ErrorMessage: msg}
 	}
 	switch strings.TrimSpace(req.Action) {
-	case "compact":
+	case enginekit.ActionOneshot:
+		return c.runOneshotTurn(ctx, run, cli)
+	case enginekit.ActionCompact:
 		return c.runCompactTurn(ctx, run, cli)
-	case "title":
+	case enginekit.ActionTitle:
 		return c.runTitleTurn(ctx, run, cli)
-	case "revert":
+	case enginekit.ActionRevert:
 		return c.runRevertTurn(ctx, run)
-	case "fork":
+	case enginekit.ActionFork:
 		return c.runForkTurn(ctx, run)
 	}
 	ver := derefStr(cli.Version)
 	if _, err := c.host.EnsureStarted(ctx, ver); err != nil {
-		if isAbortErr(ctx, err) {
-			return pluginapi.EngineTurnResult{StopReason: "aborted"}
-		}
-		return pluginapi.EngineTurnResult{StopReason: "error", ErrorMessage: translator.FormatErrorMessage(err)}
+		return abortOrErrorTurnResult(ctx, err)
 	}
-
 	var settings protocol.PluginSettings
 	if c.getSettings != nil {
 		if st, serr := c.getSettings(ctx); serr == nil {
@@ -226,58 +230,37 @@ func (c *SessionCoordinator) RunTurn(ctx context.Context, run TurnRun) pluginapi
 	reqModel := strings.TrimSpace(req.ModelID)
 	supportsGranular := ver == "" || host.IsCodexVersionAtLeast(ver, 0, 143, 0)
 	supportsExcludeTurns := ver == "" || host.IsCodexVersionAtLeast(ver, 0, 125, 0)
-
 	var reqMeta *CachedModelMeta
 	if reqModel != "" {
 		if m, ok := c.discovery.LoadCachedModelMeta(ctx, reqModel); ok {
 			reqMeta = &m
 		}
 	}
-
 	devInstr := strings.TrimSpace(req.SystemPromptAppend)
 	devInstrHash := hashShortString(devInstr)
 	mcpCfg, mcpFP, mcpNames := BuildCodexMCPConfigWithNames(req.MCPServers)
-
 	basePolicy := policy.ResolveTurnPolicy(policy.TurnPolicyInput{
-		PermissionMode:           req.PermissionMode,
-		ReadOnly:                 req.ReadOnly,
-		Model:                    reqModel,
-		DeveloperInstructions:    devInstr,
-		ExtraWritableRoots:       req.ExtraRoots,
-		SupportsGranularApproval: &supportsGranular,
+		PermissionMode: req.PermissionMode, ReadOnly: req.ReadOnly, Model: reqModel,
+		DeveloperInstructions: devInstr, ExtraWritableRoots: req.ExtraRoots, SupportsGranularApproval: &supportsGranular,
 	})
-
 	var reqSupportsFast *bool
 	if reqMeta != nil {
 		reqSupportsFast = reqMeta.SupportsFast
 	}
 	reqEffort := resolveValidatedEffort(req.ThinkingEffort, settings.DefaultEffort, reqMeta)
 	ensured, err := c.ensureThread(ctx, ensureThreadParams{
-		run:                   run,
-		cwd:                   cwd,
-		model:                 reqModel,
-		effort:                reqEffort,
-		settings:              settings,
-		requestedSupportsFast: reqSupportsFast,
-		turnPolicy:            basePolicy,
-		supportsExcludeTurns:  supportsExcludeTurns,
-		codexVersion:          ver,
-		resetSession:          req.ResetSession,
-		developerInstructions: devInstr,
-		devInstrHash:          devInstrHash,
-		mcpConfig:             mcpCfg,
-		mcpFingerprint:        mcpFP,
-		mcpServerNames:        mcpNames,
+		run: run, cwd: cwd, model: reqModel, effort: reqEffort, settings: settings,
+		requestedSupportsFast: reqSupportsFast, turnPolicy: basePolicy, supportsExcludeTurns: supportsExcludeTurns,
+		codexVersion: ver, resetSession: req.ResetSession, developerInstructions: devInstr, devInstrHash: devInstrHash,
+		mcpConfig: mcpCfg, mcpFingerprint: mcpFP, mcpServerNames: mcpNames,
 	})
 	if err != nil {
 		return abortOrErrorTurnResult(ctx, err)
 	}
-
 	threadID := ensured.threadID
 	if ensured.hasTier && ensured.serviceTier == "fast" {
 		c.setLastServiceTierIfUnset(threadID, "fast")
 	}
-
 	effectiveModel := reqModel
 	if effectiveModel == "" {
 		effectiveModel = ensured.model
@@ -292,21 +275,15 @@ func (c *SessionCoordinator) RunTurn(ctx context.Context, run TurnRun) pluginapi
 	}
 	effort := resolveValidatedEffort(req.ThinkingEffort, settings.DefaultEffort, modelMeta)
 	turnPolicy := policy.ResolveTurnPolicy(policy.TurnPolicyInput{
-		PermissionMode:           req.PermissionMode,
-		ReadOnly:                 req.ReadOnly,
-		Model:                    effectiveModel,
-		Effort:                   effort,
-		DeveloperInstructions:    devInstr,
-		ExtraWritableRoots:       req.ExtraRoots,
-		SupportsGranularApproval: &supportsGranular,
+		PermissionMode: req.PermissionMode, ReadOnly: req.ReadOnly, Model: effectiveModel, Effort: effort,
+		DeveloperInstructions: devInstr, ExtraWritableRoots: req.ExtraRoots, SupportsGranularApproval: &supportsGranular,
 	})
-
 	var effSupportsFast *bool
 	if modelMeta != nil {
 		effSupportsFast = modelMeta.SupportsFast
 	}
 	tierVal, hasTier, tierNull := c.resolveTurnServiceTier(threadID, settings, effSupportsFast)
-	return c.executeTurnOnThread(ctx, run, ensured, cwd, effectiveModel, effort, ver, turnPolicy, tierVal, hasTier, tierNull, mcpFP, mcpNames, devInstrHash)
+	return c.executeTurnOnThread(ctx, run, ensured, cwd, effectiveModel, effort, ver, turnPolicy, tierVal, hasTier, tierNull, mcpFP, mcpNames, devInstrHash, c.resolveProtectedDirs(cli))
 }
 
 // SteerTurn 向运行中的 Codex 回合发送 turn/steer 追问。

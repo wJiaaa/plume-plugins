@@ -3,9 +3,9 @@ package protocol
 
 import (
 	"bytes"
-	"encoding/base64"
 	"errors"
 
+	"github.com/wJiaaa/plume-plugins/pkg/enginekit"
 	"github.com/wJiaaa/plume/pkg/pluginapi"
 )
 
@@ -20,19 +20,19 @@ type flushedLineRaw struct {
 func (c *Client) handleProcessEvent(ev pluginapi.ProcessStdioEvent) {
 	switch ev.Kind {
 	case "stdout":
-		chunk := decodeEventChunk(ev, true)
+		chunk := enginekit.DecodeStdioChunk(ev, true)
 		if len(chunk) == 0 {
 			return
 		}
 		c.feedStdoutBytes(chunk)
 	case "stderr":
-		chunk := decodeEventChunk(ev, false)
+		chunk := enginekit.DecodeStdioChunk(ev, false)
 		if len(chunk) == 0 {
 			return
 		}
 		c.mu.Lock()
 		if !c.closed {
-			c.stderrTail = sliceValidUTF8Tail(append(c.stderrTail, chunk...), maxStderrTailBytes)
+			c.stderrTail = enginekit.AppendValidUTF8Tail(c.stderrTail, chunk, maxStderrTailBytes)
 		}
 		c.mu.Unlock()
 	case "error":
@@ -222,47 +222,11 @@ func (c *Client) resetLineStateLocked() {
 	c.overflowTotalBytes = 0
 }
 
-func decodeEventChunk(ev pluginapi.ProcessStdioEvent, preferBase64 bool) []byte {
-	if preferBase64 {
-		if ev.DataBase64 != "" {
-			if b, err := base64.StdEncoding.DecodeString(ev.DataBase64); err == nil {
-				return b
-			}
-		}
-		if ev.Text != "" {
-			return []byte(ev.Text)
-		}
-		return nil
-	}
-	if ev.Text != "" {
-		return []byte(ev.Text)
-	}
-	if ev.DataBase64 != "" {
-		if b, err := base64.StdEncoding.DecodeString(ev.DataBase64); err == nil {
-			return b
-		}
-	}
-	return nil
-}
-
 func stripTrailingCR(b []byte) []byte {
 	if len(b) > 0 && b[len(b)-1] == 0x0d {
 		return b[:len(b)-1]
 	}
 	return b
-}
-
-func sliceValidUTF8Tail(buf []byte, maxBytes int) []byte {
-	if len(buf) <= maxBytes {
-		return buf
-	}
-	start := len(buf) - maxBytes
-	for start < len(buf) && (buf[start]&0xc0) == 0x80 {
-		start++
-	}
-	out := make([]byte, len(buf)-start)
-	copy(out, buf[start:])
-	return out
 }
 
 func appendBoundedTail(existing, chunk []byte, maxBytes int) []byte {

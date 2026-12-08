@@ -6,11 +6,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+
+	"github.com/wJiaaa/plume-plugins/pkg/enginekit"
 )
 
 func (c *Client) handleOversizedLine(headBuf, tailBuf []byte, totalBytes int) {
 	head := string(headBuf)
-	tail := string(sliceValidUTF8Tail(tailBuf, peekWindowBytes))
+	tail := string(enginekit.AppendValidUTF8Tail(nil, tailBuf, peekWindowBytes))
 	peek := PeekOversizedWindows(head, tail)
 
 	if peek.HasID && peek.Method == "" {

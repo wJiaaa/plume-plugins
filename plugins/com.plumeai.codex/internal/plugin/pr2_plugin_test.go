@@ -15,8 +15,8 @@ import (
 )
 
 func TestPR2RailMeterThirdPartyToggleAndVersion(t *testing.T) {
-	if PluginVersion != "0.3.0" {
-		t.Fatalf("expected PluginVersion=0.3.0, got %q", PluginVersion)
+	if PluginVersion != "0.4.0" {
+		t.Fatalf("expected PluginVersion=0.4.0, got %q", PluginVersion)
 	}
 	snap := &protocol.AccountRateLimitSnapshot{
 		Primary: &protocol.AccountRateLimitWindow{UsedPercent: 20},
@@ -115,8 +115,8 @@ func TestPR5PluginExtV1HandshakeCWDCommandsAndBranchActions(t *testing.T) {
 
 	h := plugintest.New(t, p.Server(), plugintest.WithAllCapabilities())
 	hello := h.Hello()
-	if hello.PluginVersion != "0.3.0" {
-		t.Fatalf("expected Hello.PluginVersion=0.3.0, got %q", hello.PluginVersion)
+	if hello.PluginVersion != "0.4.0" {
+		t.Fatalf("expected Hello.PluginVersion=0.4.0, got %q", hello.PluginVersion)
 	}
 	if !slices.Contains(hello.Features, pluginapi.FeatureEngineExtV1) {
 		t.Fatalf("expected FeatureEngineExtV1 in Hello.Features, got %v", hello.Features)

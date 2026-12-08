@@ -365,17 +365,19 @@ func (p *Plugin) performReadQuota(ctx context.Context, h *pluginsdk.Host) engine
 }
 
 func (p *Plugin) performRefreshModels(ctx context.Context, h *pluginsdk.Host) engine.ListModelsResult {
-	res := p.discovery.ListModels(ctx, true)
+	res, err := p.discovery.ListModels(ctx, true)
 	p.mu.Lock()
 	p.lastCLI = res.CLI
-	p.lastModels = append([]pluginapi.EngineModel(nil), res.Models...)
-	p.lastModelsCache = res.FromCache
-	p.lastModelsCachedAt = time.Now().UnixMilli()
+	if err == nil {
+		p.lastModels = append([]pluginapi.EngineModel(nil), res.Models...)
+		p.lastModelsCache = res.FromCache
+		p.lastModelsCachedAt = time.Now().UnixMilli()
+	}
 	p.lastModelsErr = res.Error
 	p.mu.Unlock()
 
-	if err := h.NotifyProviderChanged(ctx, "models_refreshed"); err != nil && p.logger != nil {
-		p.logger.Warn("Failed to emit provider.changed after model refresh", "error", err.Error())
+	if nerr := h.NotifyProviderChanged(ctx, "models_refreshed"); nerr != nil && p.logger != nil {
+		p.logger.Warn("Failed to emit provider.changed after model refresh", "error", nerr.Error())
 	}
 	p.publishNativeSettings(ctx, h)
 	return res

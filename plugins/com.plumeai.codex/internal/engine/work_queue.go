@@ -314,40 +314,6 @@ func queryActiveBackgroundItemIDs(
 	return active
 }
 
-func (c *SessionCoordinator) requestTitleTurnWithFallback(ctx context.Context, params map[string]any, codexVersion string) error {
-	cur := params
-	strippedSummary := false
-	for {
-		_, err := c.host.Request(ctx, protocol.MethodTurnStart, cur, turnStartTimeout, codexVersion)
-		if err == nil {
-			if strippedSummary {
-				c.markSummaryUnsupported(codexVersion)
-			}
-			return nil
-		}
-		if isAbortErr(ctx, err) {
-			return err
-		}
-		corpus := collectErrorCorpus(err)
-		if reInvalidParamsError.MatchString(corpus) {
-			if cur["approvalsReviewer"] != nil && reApprovalsReviewerError.MatchString(corpus) {
-				cur = stripParamKey(cur, "approvalsReviewer")
-				continue
-			}
-			if cur["summary"] != nil {
-				strippedSummary = true
-				cur = stripParamKey(cur, "summary")
-				continue
-			}
-			if cur["approvalsReviewer"] != nil {
-				cur = stripParamKey(cur, "approvalsReviewer")
-				continue
-			}
-		}
-		return err
-	}
-}
-
 func resolveBackoffCancelState(transportErrCh <-chan struct{}) turnTerminalState {
 	select {
 	case <-transportErrCh:

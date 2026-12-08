@@ -4,10 +4,10 @@ package plugin
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"strings"
 	"time"
 
+	"github.com/wJiaaa/plume-plugins/pkg/enginekit"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.codex/internal/engine"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.codex/internal/protocol"
 	"github.com/wJiaaa/plume/pkg/pluginapi"
@@ -51,15 +51,26 @@ func (p *Plugin) hydrateCachesFromStore(ctx context.Context, h *pluginsdk.Host) 
 	}
 	st := h.Store()
 	if raw, ok, err := st.Get(ctx, engine.ModelCacheStoreKey); err == nil && ok && len(raw) > 0 {
-		var cached engine.StoredModelCatalogCache
-		if json.Unmarshal(raw, &cached) == nil {
+		var snap enginekit.CatalogSnapshot
+		if json.Unmarshal(raw, &snap) == nil && len(snap.Models) > 0 {
 			p.mu.Lock()
-			if len(p.lastModels) == 0 && len(cached.Models) > 0 {
-				p.lastModels = cached.Models
+			if len(p.lastModels) == 0 {
+				p.lastModels = snap.Models
 				p.lastModelsCache = true
-				p.lastModelsCachedAt = cached.CachedAtMs
+				p.lastModelsCachedAt = snap.FetchedAtMs
 			}
 			p.mu.Unlock()
+		} else {
+			var cached engine.StoredModelCatalogCache
+			if json.Unmarshal(raw, &cached) == nil && len(cached.Models) > 0 {
+				p.mu.Lock()
+				if len(p.lastModels) == 0 {
+					p.lastModels = cached.Models
+					p.lastModelsCache = true
+					p.lastModelsCachedAt = cached.CachedAtMs
+				}
+				p.mu.Unlock()
+			}
 		}
 	}
 	if raw, ok, err := st.Get(ctx, engine.RateLimitsStoreKey); err == nil && ok && len(raw) > 0 {
@@ -111,7 +122,7 @@ func (p *Plugin) publishNativeSettings(ctx context.Context, h *pluginsdk.Host) {
 	p.mu.Unlock()
 
 	doc := BuildNativeSettingsDocument(snap)
-	if err := p.publishDocumentExplicit(h, NativeSettingsID, string(uischema.SlotNativeSettings), rev, doc); err != nil && p.logger != nil {
+	if err := enginekit.PublishDocumentExplicit(h, NativeSettingsID, string(uischema.SlotNativeSettings), rev, doc); err != nil && p.logger != nil {
 		p.logger.Warn("Failed to publish native_settings document", "error", err.Error())
 	}
 }
@@ -189,7 +200,7 @@ func (p *Plugin) publishRailMeter(h *pluginsdk.Host, snap *protocol.AccountRateL
 		Error:        errMsg,
 		NowMs:        time.Now().UnixMilli(),
 	})
-	if err := p.publishDocumentExplicit(h, RailMeterID, string(uischema.SlotRailMeter), rev, doc); err != nil && p.logger != nil {
+	if err := enginekit.PublishDocumentExplicit(h, RailMeterID, string(uischema.SlotRailMeter), rev, doc); err != nil && p.logger != nil {
 		p.logger.Warn("Failed to publish rail_meter document", "error", err.Error())
 	}
 }
@@ -245,27 +256,4 @@ func equalStringSlice(a, b []string) bool {
 		}
 	}
 	return true
-}
-
-func (p *Plugin) publishDocumentExplicit(h *pluginsdk.Host, surfaceID, slotID string, rev uint64, doc uischema.Document) error {
-	if h == nil {
-		return nil
-	}
-	if err := doc.Validate(); err != nil {
-		return fmt.Errorf("validate ui document %s: %w", doc.ID, err)
-	}
-	rawDoc, err := json.Marshal(doc)
-	if err != nil {
-		return err
-	}
-	if len(rawDoc) > uischema.MaxDocumentBytes {
-		return fmt.Errorf("ui document %s exceeds 64 KiB limit (%d bytes)", doc.ID, len(rawDoc))
-	}
-	// 使用无 callScope 的 Background 上下文，防止跨槽位发布时被当前请求 surfaceId/slotId 覆盖。
-	return h.PublishUI(context.Background(), pluginapi.UIPublishBody{
-		SurfaceID: surfaceID,
-		SlotID:    slotID,
-		Revision:  rev,
-		Document:  rawDoc,
-	})
 }

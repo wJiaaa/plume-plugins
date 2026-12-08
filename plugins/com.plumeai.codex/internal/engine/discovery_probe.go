@@ -3,7 +3,6 @@ package engine
 
 import (
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/wJiaaa/plume-plugins/pkg/enginekit"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.codex/internal/protocol"
 	"github.com/wJiaaa/plume/pkg/pluginapi"
 	"github.com/wJiaaa/plume/pkg/pluginsdk"
@@ -50,20 +50,54 @@ func (d *DiscoveryService) ensureModelMetaLoaded(ctx context.Context) {
 		d.mu.Unlock()
 	}()
 
-	raw, found, err := d.store.Get(ctx, ModelCacheStoreKey)
+	raw, found, err := d.store.Get(ctx, ModelMetaStoreKey)
 	if err != nil {
 		if d.logger != nil {
 			d.logger.Warn("Failed to lazily hydrate cached codex model metadata", "error", err.Error())
 		}
 		return
 	}
+	if found && len(raw) > 0 {
+		var cached StoredModelCatalogCache
+		if json.Unmarshal(raw, &cached) == nil {
+			d.hydrateModelMeta(cached.ModelMeta, cached.Models, cached.ObservedWindows)
+			succeeded = true
+			return
+		}
+	}
+	rawCat, foundCat, errCat := d.store.Get(ctx, ModelCacheStoreKey)
+	if errCat != nil {
+		if d.logger != nil {
+			d.logger.Warn("Failed to lazily hydrate cached codex model catalog", "error", errCat.Error())
+		}
+		return
+	}
 	succeeded = true
-	if !found || len(raw) == 0 {
+	if !foundCat || len(rawCat) == 0 {
 		return
 	}
 	var cached StoredModelCatalogCache
-	if json.Unmarshal(raw, &cached) == nil {
+	if json.Unmarshal(rawCat, &cached) == nil {
 		d.hydrateModelMeta(cached.ModelMeta, cached.Models, cached.ObservedWindows)
+	}
+}
+
+func (d *DiscoveryService) persistModelMeta(ctx context.Context, cli CLIInfo, modelMeta map[string]CachedModelMeta) {
+	if d.store == nil {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	payload := StoredModelCatalogCache{
+		Fingerprint:     cli.Fingerprint,
+		Version:         cli.Version,
+		CachedAtMs:      time.Now().UnixMilli(),
+		ModelMeta:       modelMeta,
+		ObservedWindows: d.snapshotObservedWindows(),
+	}
+	if err := d.store.Set(ctx, ModelMetaStoreKey, payload); err != nil && d.logger != nil {
+		d.logger.Warn("Failed to persist codex model metadata", "error", err.Error())
 	}
 }
 
@@ -352,12 +386,7 @@ func (d *DiscoveryService) isAPIKeyAccount(ctx context.Context, codexVersion str
 }
 
 func decodeStdioText(ev pluginapi.ProcessStdioEvent) string {
-	if ev.DataBase64 != "" {
-		if b, err := base64.StdEncoding.DecodeString(ev.DataBase64); err == nil {
-			return string(b)
-		}
-	}
-	return ev.Text
+	return string(enginekit.DecodeStdioChunk(ev, true))
 }
 
 func filterNormalizedEfforts(in []string) []string {

@@ -6,8 +6,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
-	"sync"
+	"sync/atomic"
 
+	"github.com/wJiaaa/plume-plugins/pkg/enginekit"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.codex/internal/protocol"
 	"github.com/wJiaaa/plume/pkg/pluginsdk"
 )
@@ -24,6 +25,7 @@ type ServerRequestContext struct {
 	PermissionMode    string
 	ReadOnly          bool
 	CWD               string
+	ProtectedDirs     []string
 	LookupFileChanges func(threadID, itemID string) FileChangeLookupResult
 }
 
@@ -36,15 +38,15 @@ var supportedServerRequestMethods = map[string]bool{
 	protocol.MethodMcpServerElicitationRequest:     true,
 }
 
-// ServerRequestRouter 管理单回合内的挂起反向审批/问答请求生命周期，确保异常或中止时严格 fail-closed。
+// ServerRequestRouter 基于 enginekit.RequestTracker 管理单回合内挂起的反向审批/问答生命周期，确保异常或中止时严格 fail-closed。
 type ServerRequestRouter struct {
-	mu      sync.Mutex
-	pending map[string]context.CancelFunc
+	tracker *enginekit.RequestTracker
+	nextSeq atomic.Uint64
 }
 
 // NewServerRequestRouter 创建新的反向请求安全路由器。
 func NewServerRequestRouter() *ServerRequestRouter {
-	return &ServerRequestRouter{pending: make(map[string]context.CancelFunc)}
+	return &ServerRequestRouter{tracker: enginekit.NewRequestTracker()}
 }
 
 // HandleRequest 分发 Codex app-server 发起的审批与问答请求，不支持的方法返回 -32601。
@@ -66,24 +68,20 @@ func (r *ServerRequestRouter) HandleRequest(
 		ctx = context.Background()
 	}
 
-	reqCtx, cancel := context.WithCancel(ctx)
 	key := reqID.Key
 	if key == "" {
 		key = reqID.String()
 	}
-	r.mu.Lock()
-	if prev := r.pending[key]; prev != nil {
-		prev()
+	if key == "" {
+		key = "anon"
 	}
-	r.pending[key] = cancel
-	r.mu.Unlock()
-
-	defer func() {
-		cancel()
-		r.mu.Lock()
-		delete(r.pending, key)
-		r.mu.Unlock()
-	}()
+	r.tracker.CancelSession(key)
+	invID := fmt.Sprintf("%s#%d", key, r.nextSeq.Add(1))
+	reqCtx, unregister, err := r.tracker.Register(ctx, invID, key)
+	if err != nil {
+		return nil, err
+	}
+	defer unregister()
 
 	switch method {
 	case protocol.MethodCommandExecutionRequestApproval:
@@ -111,27 +109,12 @@ func (r *ServerRequestRouter) NotifyResolved(reqID protocol.RPCID) {
 	if key == "" {
 		key = reqID.String()
 	}
-	r.mu.Lock()
-	cancel := r.pending[key]
-	delete(r.pending, key)
-	r.mu.Unlock()
-	if cancel != nil {
-		cancel()
-	}
+	r.tracker.CancelSession(key)
 }
 
 // AbortAll 在回合结束或连接断开时取消所有挂起的反向审批与提问。
 func (r *ServerRequestRouter) AbortAll() {
-	r.mu.Lock()
-	cancels := make([]context.CancelFunc, 0, len(r.pending))
-	for k, fn := range r.pending {
-		cancels = append(cancels, fn)
-		delete(r.pending, k)
-	}
-	r.mu.Unlock()
-	for _, fn := range cancels {
-		fn()
-	}
+	r.tracker.CancelAll()
 }
 
 func (r *ServerRequestRouter) handleCommandExecutionApproval(ctx context.Context, params map[string]any, rc ServerRequestContext) map[string]any {
@@ -146,7 +129,10 @@ func (r *ServerRequestRouter) handleCommandExecutionApproval(ctx context.Context
 		cwd = strings.TrimSpace(rc.CWD)
 	}
 	reason := nonEmptyStr(params["reason"])
-	sens := IsSensitiveTarget(commandText, nil, cwd)
+	sens := IsSensitiveTargetWithProtected(commandText, nil, cwd, rc.ProtectedDirs)
+	if sens.Sensitive {
+		allowSession = false
+	}
 
 	var lines []string
 	if sens.Sensitive {
@@ -255,7 +241,12 @@ func (r *ServerRequestRouter) handleFileChangeApproval(ctx context.Context, para
 	}
 	candidates, extraPaths, diffPreview := extractFileChangeApprovalCandidates(params, grantRoot, lookup.Items)
 
-	sens := IsSensitiveTarget("", candidates, rc.CWD)
+	audit := enginekit.CheckApprovalPaths(rc.CWD, candidates, enginekit.MergeBlockedRoots(rc.ProtectedDirs))
+	if len(audit.InvalidPaths) > 0 {
+		// 非法审批路径（含 NUL 或不受支持 URL scheme）严格按 fail-closed 硬拒绝。
+		return map[string]any{"decision": "decline"}
+	}
+	sens := IsSensitiveTargetWithProtected("", candidates, rc.CWD, rc.ProtectedDirs)
 	unknownTargets := len(candidates) == 0 && grantRoot == ""
 	var lines []string
 	if sens.Sensitive {
@@ -310,7 +301,7 @@ func (r *ServerRequestRouter) handleFileChangeApproval(ctx context.Context, para
 		"sensitiveReasons": sens.Reasons,
 	})
 
-	allowSession := allowsAcceptForSession(params["availableDecisions"])
+	allowSession := allowsAcceptForSession(params["availableDecisions"]) && !sens.Sensitive && !unknownTargets && lookup.Truncated == 0
 	primaryTarget := firstNonEmpty(grantRoot, strings.Join(extraPaths, ","), rc.CWD, "workspace")
 	diffPath := ""
 	if len(extraPaths) > 0 {
@@ -351,7 +342,7 @@ func (r *ServerRequestRouter) handlePermissionsApproval(ctx context.Context, par
 		cwd = rc.CWD
 	}
 
-	sens := IsSensitiveTarget("", collectStringLeaves(granted, 4), cwd)
+	sens := IsSensitiveTargetWithProtected("", collectStringLeaves(granted, 4), cwd, rc.ProtectedDirs)
 	var lines []string
 	if sens.Sensitive {
 		lines = append(lines, fmt.Sprintf("⚠️ 高风险警示：请求的额外权限涉及敏感路径（%s）。", strings.Join(sens.Reasons, "、")))
@@ -374,7 +365,7 @@ func (r *ServerRequestRouter) handlePermissionsApproval(ctx context.Context, par
 		"sensitive":        sens.Sensitive,
 		"sensitiveReasons": sens.Reasons,
 	})
-	allowSession := allowsScopeSession(params)
+	allowSession := allowsScopeSession(params) && !sens.Sensitive
 	permKeys := strings.Join(sortedMapKeys(granted), ",")
 	res, err := rc.Actor.Approve(ctx, pluginsdk.ApproveRequest{
 		Title:       title,

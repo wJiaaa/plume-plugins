@@ -12,8 +12,10 @@ import (
 )
 
 const (
-	// ModelCacheStoreKey 是模型目录缓存写入插件 store 的固定键名。
+	// ModelCacheStoreKey 是模型目录缓存写入插件 store 的固定键名（由 enginekit.ModelCatalogCache 管理）。
 	ModelCacheStoreKey = "codex.modelCatalogCache"
+	// ModelMetaStoreKey 是 Codex 专属模型能力元数据（思考档位/Fast 支持/实测窗口）的持久化键名。
+	ModelMetaStoreKey = "codex.modelMetaCache"
 	// RateLimitsStoreKey 是账号配额快照写入插件 store 的固定键名。
 	RateLimitsStoreKey = "codex.rateLimitsSnapshot"
 
@@ -45,14 +47,15 @@ var (
 	}
 )
 
-// CLIInfo 描述本机 codex 可执行文件探测结果。
+// CLIInfo 描述本机 codex 可执行文件探测结果（含宿主下发的只读受保护目录列表）。
 type CLIInfo struct {
-	Found       bool    `json:"found"`
-	Path        string  `json:"path,omitempty"`
-	Version     *string `json:"version,omitempty"`
-	Fingerprint string  `json:"fingerprint,omitempty"`
-	Platform    string  `json:"platform,omitempty"`
-	Error       string  `json:"error,omitempty"`
+	Found         bool     `json:"found"`
+	Path          string   `json:"path,omitempty"`
+	Version       *string  `json:"version,omitempty"`
+	Fingerprint   string   `json:"fingerprint,omitempty"`
+	Platform      string   `json:"platform,omitempty"`
+	ProtectedDirs []string `json:"protectedDirs,omitempty"`
+	Error         string   `json:"error,omitempty"`
 }
 
 // CachedModelMeta 记录单个模型的默认思考强度、支持档位与 Fast mode 支持标记。

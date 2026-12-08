@@ -17,8 +17,9 @@ const (
 )
 
 type threadSubscription struct {
-	deliverMu sync.Mutex
-	handlers  protocol.ThreadSubscriptionHandlers
+	deliverMu    sync.Mutex
+	handlers     protocol.ThreadSubscriptionHandlers
+	releaseLease func()
 }
 
 type bufferedThreadEvent struct {
@@ -32,10 +33,14 @@ type bufferedThreadEvent struct {
 // SubscribeThread 注册线程事件处理器并回放未过期的早到缓冲事件，返回幂等注销函数。
 func (h *AppServerHost) SubscribeThread(threadID string, handlers protocol.ThreadSubscriptionHandlers) func() {
 	sub := &threadSubscription{handlers: handlers}
+	if h.pool != nil {
+		if release, err := h.pool.AcquireLease(sharedServerPoolKey); err == nil {
+			sub.releaseLease = release
+		}
+	}
 	// 先持有 sub.deliverMu 再注册订阅并完成回放，确保并发实时通知严格排在早到缓冲事件之后。
 	sub.deliverMu.Lock()
 	h.mu.Lock()
-	h.cancelIdleTimerLocked()
 	h.subscriptions[threadID] = sub
 	h.notifyLineageWaitersLocked(threadID, "")
 	drained := h.takeUnclaimedBufferLocked(threadID)
@@ -46,6 +51,7 @@ func (h *AppServerHost) SubscribeThread(threadID string, handlers protocol.Threa
 
 	active := true
 	return func() {
+		var release func()
 		h.mu.Lock()
 		if !active {
 			h.mu.Unlock()
@@ -55,10 +61,12 @@ func (h *AppServerHost) SubscribeThread(threadID string, handlers protocol.Threa
 		if h.subscriptions[threadID] == sub {
 			delete(h.subscriptions, threadID)
 		}
-		if len(h.subscriptions) == 0 {
-			h.scheduleIdleShutdownLocked()
-		}
+		release = sub.releaseLease
+		sub.releaseLease = nil
 		h.mu.Unlock()
+		if release != nil {
+			release()
+		}
 	}
 }
 
@@ -125,7 +133,12 @@ func (h *AppServerHost) WaitForThreadClosed(ctx context.Context, threadID string
 
 // UnsubscribeThread 清理本地订阅/血缘并向 app-server 发送 thread/unsubscribe。
 func (h *AppServerHost) UnsubscribeThread(ctx context.Context, threadID string) {
+	var release func()
 	h.mu.Lock()
+	if sub := h.subscriptions[threadID]; sub != nil {
+		release = sub.releaseLease
+		sub.releaseLease = nil
+	}
 	delete(h.subscriptions, threadID)
 	h.deleteUnclaimedBufferLocked(threadID)
 	delete(h.loadedThreads, threadID)
@@ -135,10 +148,10 @@ func (h *AppServerHost) UnsubscribeThread(ctx context.Context, threadID string) 
 		}
 	}
 	sess := h.session
-	if len(h.subscriptions) == 0 {
-		h.scheduleIdleShutdownLocked()
-	}
 	h.mu.Unlock()
+	if release != nil {
+		release()
+	}
 
 	if sess != nil && !sess.client.IsClosed() {
 		if ctx == nil {

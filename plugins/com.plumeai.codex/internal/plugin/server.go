@@ -1,13 +1,15 @@
-// server.go 装配 Codex 纯 Go 原生插件服务端，统一绑定引擎回调、宿主池、发现服务与原生 UI 槽位发布。
+// server.go 装配 Codex 纯 Go 原生插件服务端，统一接入 enginekit 桥接、动作路由、Force 模型探测与 state.sync 响应。
 package plugin
 
 import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"sync"
 	"time"
 
+	"github.com/wJiaaa/plume-plugins/pkg/enginekit"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.codex/internal/engine"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.codex/internal/host"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.codex/internal/protocol"
@@ -18,8 +20,8 @@ import (
 const (
 	// PluginID 是本插件的唯一反向域名标识。
 	PluginID = "com.plumeai.codex"
-	// PluginVersion 是本插件编译期语义版本。
-	PluginVersion = "0.3.0"
+	// PluginVersion 是本插件编译期语义版本（与 manifest.json 保持一致）。
+	PluginVersion = "0.4.0"
 	// EngineID 是 manifest.json 中声明的外部引擎 ID。
 	EngineID = "codex"
 	// defaultHostRequestTimeout 为共享 app-server 的默认单次 RPC 超时，防止零超时永久挂起。
@@ -37,51 +39,38 @@ type Options struct {
 
 type hostBridge struct {
 	overrideStdio protocol.ProcessStdio
-	mu            sync.RWMutex
-	host          *pluginsdk.Host
-	sdkStdio      *protocol.SDKProcessStdio
+	sdkBridge     *enginekit.HostStdioBridge
+}
+
+func newHostBridge(override protocol.ProcessStdio) *hostBridge {
+	return &hostBridge{
+		overrideStdio: override,
+		sdkBridge:     enginekit.NewHostStdioBridge(nil),
+	}
 }
 
 func (b *hostBridge) bind(h *pluginsdk.Host) {
-	if h == nil {
-		return
+	if h != nil {
+		b.sdkBridge.BindHost(h)
 	}
-	b.mu.Lock()
-	if b.host != h {
-		b.host = h
-		if b.sdkStdio == nil {
-			b.sdkStdio = protocol.NewSDKProcessStdio(h)
-		} else {
-			b.sdkStdio.BindHost(h)
-		}
-	}
-	b.mu.Unlock()
 }
 
-func (b *hostBridge) currentHost() *pluginsdk.Host {
-	b.mu.RLock()
-	h := b.host
-	b.mu.RUnlock()
-	return h
-}
+func (b *hostBridge) currentHost() *pluginsdk.Host { return b.sdkBridge.Host() }
 
 func (b *hostBridge) stdio() (protocol.ProcessStdio, error) {
 	if b.overrideStdio != nil {
 		return b.overrideStdio, nil
 	}
-	b.mu.RLock()
-	s := b.sdkStdio
-	b.mu.RUnlock()
-	if s == nil {
+	if b.sdkBridge.Host() == nil {
 		return nil, errors.New("Codex plugin host transport is not bound yet")
 	}
-	return s, nil
+	return b.sdkBridge, nil
 }
 
-func (b *hostBridge) Resolve(ctx context.Context, req pluginsdk.ProcessResolveRequest) (pluginsdk.ProcessResolveResult, error) {
+func (b *hostBridge) Resolve(ctx context.Context, req pluginsdk.ProcessResolveRequest) (enginekit.ResolveResult, error) {
 	s, err := b.stdio()
 	if err != nil {
-		return pluginsdk.ProcessResolveResult{}, err
+		return enginekit.ResolveResult{}, err
 	}
 	return s.Resolve(ctx, req)
 }
@@ -153,14 +142,23 @@ func (b *hostBridge) Set(ctx context.Context, key string, value any) error {
 	return h.Store().Set(ctx, key, value)
 }
 
+func (b *hostBridge) Delete(ctx context.Context, key string) error {
+	h := b.currentHost()
+	if h == nil {
+		return nil
+	}
+	return h.Store().Delete(ctx, key)
+}
+
 // Plugin 封装 Codex CLI 原生插件的全部运行时组件与状态。
 type Plugin struct {
-	server    *pluginsdk.Server
-	bridge    *hostBridge
-	hostPool  *host.AppServerHost
-	discovery *engine.DiscoveryService
-	sessions  *engine.SessionCoordinator
-	logger    protocol.Logger
+	server     *pluginsdk.Server
+	bridge     *hostBridge
+	hostPool   *host.AppServerHost
+	discovery  *engine.DiscoveryService
+	sessions   *engine.SessionCoordinator
+	turnRouter enginekit.ActionRouter
+	logger     protocol.Logger
 
 	mu                   sync.Mutex
 	settingsRev          uint64
@@ -186,13 +184,13 @@ type Plugin struct {
 	ratePushPending      bool
 }
 
-// New 构造并注册 Codex 原生插件服务端。
+// New 构造并注册 Codex 原生插件服务端（对齐 Plume v2.2 协议契约）。
 func New(opts Options) (*Plugin, error) {
 	logger := opts.Logger
 	if logger == nil {
 		logger = protocol.NewStderrLogger(PluginID)
 	}
-	bridge := &hostBridge{overrideStdio: opts.ProcessStdio}
+	bridge := newHostBridge(opts.ProcessStdio)
 
 	p := &Plugin{
 		bridge: bridge,
@@ -225,19 +223,31 @@ func New(opts Options) (*Plugin, error) {
 		Logger:                  logger,
 		SteerReadyWait:          opts.SteerReadyWait,
 	})
+	dispatchTurn := func(ctx context.Context, run pluginsdk.EngineTurnRun) (pluginapi.EngineTurnResult, error) {
+		return p.sessions.RunTurn(ctx, engine.SDKTurnRun{Run: run}), nil
+	}
+	p.turnRouter = enginekit.ActionRouter{
+		Default: dispatchTurn,
+		Oneshot: dispatchTurn,
+		Title:   dispatchTurn,
+		Compact: dispatchTurn,
+		Revert:  dispatchTurn,
+		Fork:    dispatchTurn,
+	}
 
 	srv := pluginsdk.New(pluginapi.Identity{
 		ID:      PluginID,
 		Version: PluginVersion,
-		API:     pluginapi.VersionRange{Major: 2, MinMinor: 1, MaxMinor: 1},
+		API:     pluginapi.V2_2Range,
 	})
 	if err := srv.Engine(EngineID, pluginsdk.EngineHandler{
-		ListModels:         p.handleListModels,
-		ListCommands:       p.handleListCommands,
-		ListCommandsForCWD: p.handleListCommandsForCWD,
-		RunTurn:            p.handleRunTurn,
-		SteerTurn:          p.handleSteerTurn,
-		CancelTurn:         p.handleCancelTurn,
+		ListModelsForRequest: p.handleListModelsForRequest,
+		ListModels:           p.handleListModels,
+		ListCommands:         p.handleListCommands,
+		ListCommandsForCWD:   p.handleListCommandsForCWD,
+		RunTurn:              p.handleRunTurn,
+		SteerTurn:            p.handleSteerTurn,
+		CancelTurn:           p.handleCancelTurn,
 	}); err != nil {
 		return nil, err
 	}
@@ -256,6 +266,9 @@ func New(opts Options) (*Plugin, error) {
 	if err := srv.OnLocaleChanged(p.handleLocaleChanged); err != nil {
 		return nil, err
 	}
+	if err := srv.OnStateSync(p.handleStateSync); err != nil {
+		return nil, err
+	}
 	p.server = srv
 	return p, nil
 }
@@ -270,20 +283,73 @@ func (p *Plugin) Shutdown(reason string) {
 	}
 }
 
+func (p *Plugin) handleListModelsForRequest(ctx context.Context, req pluginapi.EngineModelsRequest, h *pluginsdk.Host) (pluginapi.EngineModelsResponse, error) {
+	p.bridge.bind(h)
+	force := req.Force || pluginsdk.EngineModelsForceFromContext(ctx)
+	res, err := p.discovery.ListModels(ctx, force)
+	p.recordModelsDiscovery(ctx, h, res, err)
+	if err != nil {
+		return pluginapi.EngineModelsResponse{}, wrapModelDiscoveryError(err, res.Error)
+	}
+	var cmds []pluginapi.EngineSlashCommand
+	if strings.TrimSpace(req.CWD) != "" {
+		cmds = p.discovery.ListCommandsForCWD(ctx, req.CWD)
+	} else {
+		cmds = p.discovery.ListCommands(ctx)
+	}
+	return pluginapi.EngineModelsResponse{Models: res.Models, Commands: cmds}, nil
+}
+
 func (p *Plugin) handleListModels(ctx context.Context, h *pluginsdk.Host) ([]pluginapi.EngineModel, error) {
 	p.bridge.bind(h)
-	res := p.discovery.ListModels(ctx, false)
+	force := pluginsdk.EngineModelsForceFromContext(ctx)
+	res, err := p.discovery.ListModels(ctx, force)
+	p.recordModelsDiscovery(ctx, h, res, err)
+	if err != nil {
+		return nil, wrapModelDiscoveryError(err, res.Error)
+	}
+	return res.Models, nil
+}
+
+// wrapModelDiscoveryError 将模型探测原始错误封装为结构化 pluginapi.Error，避免被 pluginsdk 脱敏成笼统的 handler_error。
+func wrapModelDiscoveryError(err error, fallbackMsg string) error {
+	if err == nil {
+		return nil
+	}
+	var perr *pluginapi.Error
+	if errors.As(err, &perr) {
+		return perr
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return pluginapi.NewError(pluginapi.CodeDeadlineExceeded, "request deadline exceeded")
+	}
+	if errors.Is(err, context.Canceled) {
+		return pluginapi.NewError(pluginapi.CodeCancelled, "request cancelled")
+	}
+	msg := strings.TrimSpace(fallbackMsg)
+	if msg == "" {
+		msg = strings.TrimSpace(err.Error())
+	}
+	if msg == "" {
+		msg = "codex model discovery failed"
+	}
+	return pluginapi.NewError(pluginapi.CodeHandlerError, msg)
+}
+
+func (p *Plugin) recordModelsDiscovery(ctx context.Context, h *pluginsdk.Host, res engine.ListModelsResult, err error) {
 	p.mu.Lock()
 	p.lastCLI = res.CLI
-	p.lastModels = append([]pluginapi.EngineModel(nil), res.Models...)
-	p.lastModelsCache = res.FromCache
 	p.lastModelsErr = res.Error
+	if err == nil {
+		p.lastModels = append([]pluginapi.EngineModel(nil), res.Models...)
+		p.lastModelsCache = res.FromCache
+		p.lastModelsCachedAt = time.Now().UnixMilli()
+	}
 	settingsMounted := p.settingsMounted
 	p.mu.Unlock()
 	if settingsMounted {
 		p.publishNativeSettings(ctx, h)
 	}
-	return res.Models, nil
 }
 
 func (p *Plugin) handleListCommands(ctx context.Context, h *pluginsdk.Host) ([]pluginapi.EngineSlashCommand, error) {
@@ -298,7 +364,7 @@ func (p *Plugin) handleListCommandsForCWD(ctx context.Context, cwd string, h *pl
 
 func (p *Plugin) handleRunTurn(ctx context.Context, run pluginsdk.EngineTurnRun) (pluginapi.EngineTurnResult, error) {
 	p.bridge.bind(run.Host)
-	return p.sessions.RunTurn(ctx, engine.SDKTurnRun{Run: run}), nil
+	return p.turnRouter.Dispatch(ctx, run)
 }
 
 func (p *Plugin) handleSteerTurn(ctx context.Context, req pluginapi.EngineTurnSteerRequest, h *pluginsdk.Host) (pluginapi.EngineTurnSteerResponse, error) {
@@ -309,6 +375,24 @@ func (p *Plugin) handleSteerTurn(ctx context.Context, req pluginapi.EngineTurnSt
 func (p *Plugin) handleCancelTurn(_ context.Context, body pluginapi.EngineTurnCancelBody, h *pluginsdk.Host) error {
 	p.bridge.bind(h)
 	p.sessions.CancelTurn(body)
+	return nil
+}
+
+func (p *Plugin) handleStateSync(ctx context.Context, body pluginapi.StateSyncBody) error {
+	if body.Scope == "sessionStore" {
+		p.sessions.HandleStateSync(body)
+		return nil
+	}
+	if body.Scope == "store" {
+		var data struct {
+			Key string `json:"key"`
+		}
+		_ = json.Unmarshal(body.Data, &data)
+		key := strings.TrimSpace(data.Key)
+		if key == "" || key == engine.ModelCacheStoreKey || key == engine.ModelMetaStoreKey {
+			p.discovery.InvalidateModelCache(ctx)
+		}
+	}
 	return nil
 }
 

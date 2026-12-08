@@ -61,7 +61,7 @@ type hostBranchOps interface {
 	ForkThread(ctx context.Context, threadID, lastTurnID, cwd, codexVersion string) (string, string, error)
 }
 
-func (c *SessionCoordinator) appendPersistedTurnID(ctx context.Context, store KVStore, threadID, turnID string) {
+func (c *SessionCoordinator) appendPersistedTurnID(ctx context.Context, sessionID string, store KVStore, threadID, turnID string) {
 	tid, cid := strings.TrimSpace(threadID), strings.TrimSpace(turnID)
 	if store == nil || tid == "" || cid == "" {
 		return
@@ -72,12 +72,8 @@ func (c *SessionCoordinator) appendPersistedTurnID(ctx context.Context, store KV
 	}
 	pctx, cancel := context.WithTimeout(baseCtx, 5*time.Second)
 	defer cancel()
-	raw, found, err := store.Get(pctx, SessionThreadStateKey)
-	if err != nil || !found || len(raw) == 0 {
-		return
-	}
-	var st StoredThreadState
-	if json.Unmarshal(raw, &st) != nil || strings.TrimSpace(st.ThreadID) != tid {
+	st, found, err := c.loadSessionBinding(pctx, sessionID, store)
+	if err != nil || !found || strings.TrimSpace(st.ThreadID) != tid {
 		return
 	}
 	for _, existing := range st.TurnIDs {
@@ -90,7 +86,7 @@ func (c *SessionCoordinator) appendPersistedTurnID(ctx context.Context, store KV
 		st.TurnIDs = st.TurnIDs[len(st.TurnIDs)-maxPersistedTurnIDs:]
 	}
 	st.UpdatedAtMs = time.Now().UnixMilli()
-	if err := store.Set(pctx, SessionThreadStateKey, st); err != nil && c.logger != nil {
+	if err := c.saveSessionBinding(pctx, sessionID, store, st); err != nil && c.logger != nil {
 		c.logger.Warn("Failed to append persisted codex turnId", "threadId", tid, "turnId", cid, "error", err.Error())
 	}
 }

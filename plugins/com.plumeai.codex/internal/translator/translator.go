@@ -57,6 +57,8 @@ type TurnTranslator struct {
 	reasoningEmittedLen    map[string]int
 	currentReasoningItemID string
 	toolStates             map[string]*toolCallState
+	fileWillWriteEmitted   map[string]bool
+	cachedFileChanges      map[string][]any
 	subagents              map[string]*codexSubagentState
 	subagentOrder          []string
 	planUpdateSeq          int
@@ -76,14 +78,16 @@ type TurnTranslator struct {
 // New 创建单回合 Codex 通知流翻译状态机。
 func New(opts Options) *TurnTranslator {
 	return &TurnTranslator{
-		emitFn:              opts.Emit,
-		ignoredTurnIDs:      opts.IgnoredTurnIDs,
-		onWarningFn:         opts.OnWarning,
-		onModelReroutedFn:   opts.OnModelRerouted,
-		agentMessageEmitted: make(map[string]string),
-		reasoningEmittedLen: make(map[string]int),
-		toolStates:          make(map[string]*toolCallState),
-		subagents:           make(map[string]*codexSubagentState),
+		emitFn:               opts.Emit,
+		ignoredTurnIDs:       opts.IgnoredTurnIDs,
+		onWarningFn:          opts.OnWarning,
+		onModelReroutedFn:    opts.OnModelRerouted,
+		agentMessageEmitted:  make(map[string]string),
+		reasoningEmittedLen:  make(map[string]int),
+		toolStates:           make(map[string]*toolCallState),
+		fileWillWriteEmitted: make(map[string]bool),
+		cachedFileChanges:    make(map[string][]any),
+		subagents:            make(map[string]*codexSubagentState),
 	}
 }
 

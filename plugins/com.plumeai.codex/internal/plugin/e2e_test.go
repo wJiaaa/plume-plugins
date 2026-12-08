@@ -41,8 +41,8 @@ func newFakeCodexRuntime() *fakeCodexRuntime {
 	}
 }
 
-func (f *fakeCodexRuntime) Resolve(context.Context, pluginsdk.ProcessResolveRequest) (pluginsdk.ProcessResolveResult, error) {
-	return pluginsdk.ProcessResolveResult{
+func (f *fakeCodexRuntime) Resolve(context.Context, pluginsdk.ProcessResolveRequest) (protocol.ResolveResult, error) {
+	return protocol.ResolveResult{
 		Found:       true,
 		Path:        "/usr/local/bin/codex",
 		Fingerprint: "codex-fp-1",

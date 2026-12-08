@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/wJiaaa/plume-plugins/pkg/enginekit"
 	"github.com/wJiaaa/plume/pkg/pluginapi"
 )
 
@@ -303,27 +304,20 @@ func (c *Client) writeFrame(ctx context.Context, frame any) error {
 		return errors.New("Codex JSON-RPC transport is closed")
 	}
 
-	// 按 process.stdio 单块上限（180 KiB）自动分块顺序写入，确保超大请求帧也能完整发送。
+	// 按 process.stdio 单块上限（180 KiB）自动分块顺序写入并支持 Busy/QuotaExceeded 退避重试。
 	// 若已写出部分分块后失败，必须立即关闭连接，防止半帧污染子进程 stdin。
-	const maxChunk = pluginapi.MaxStdioChunkBytes
-	offset := 0
-	for offset < len(raw) {
-		n := len(raw) - offset
-		if n > maxChunk {
-			n = maxChunk
+	chunks := (len(raw) + pluginapi.MaxStdioChunkBytes - 1) / pluginapi.MaxStdioChunkBytes
+	if chunks < 1 {
+		chunks = 1
+	}
+	wctx, cancel := context.WithTimeout(ctx, time.Duration(chunks)*10*time.Second)
+	defer cancel()
+	partial, werr := enginekit.WriteChunked(wctx, c.stdio, c.procID, raw, c.lifeCtx.Done(), enginekit.WriteRetryOptions{})
+	if werr != nil {
+		if partial {
+			c.Close(werr)
 		}
-		wctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		stopLife := context.AfterFunc(c.lifeCtx, cancel)
-		_, werr := c.stdio.Write(wctx, c.procID, raw[offset:offset+n])
-		stopLife()
-		cancel()
-		if werr != nil {
-			if offset > 0 {
-				c.Close(werr)
-			}
-			return werr
-		}
-		offset += n
+		return werr
 	}
 	return nil
 }

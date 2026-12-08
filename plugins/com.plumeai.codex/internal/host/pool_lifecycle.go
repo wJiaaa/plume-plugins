@@ -1,14 +1,16 @@
-// pool_lifecycle.go 实现 codex app-server 启动重试、握手、优雅关闭与空闲超时回收。
+// pool_lifecycle.go 基于 enginekit.ProcessPool 实现 codex app-server 启动重试、握手与优雅退休回收。
 package host
 
 import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/wJiaaa/plume-plugins/pkg/enginekit"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.codex/internal/protocol"
 	"github.com/wJiaaa/plume/pkg/pluginapi"
 	"github.com/wJiaaa/plume/pkg/pluginsdk"
@@ -50,6 +52,9 @@ func (h *AppServerHost) startWithRetry(sctx context.Context, gen uint64, codexVe
 }
 
 func (h *AppServerHost) startOnce(sctx context.Context, gen uint64, codexVersion string) (protocol.InitializeResponse, error) {
+	if h.pool == nil {
+		return protocol.InitializeResponse{}, errors.New("Codex process pool is not initialized")
+	}
 	var settings protocol.PluginSettings
 	if h.getSettings != nil {
 		var err error
@@ -76,6 +81,7 @@ func (h *AppServerHost) startOnce(sctx context.Context, gen uint64, codexVersion
 			earlyMu.Unlock()
 		})
 	}
+	defer func() { unsubEarly() }()
 
 	spawnReq := pluginsdk.ProcessSpawnRequest{
 		Binary:       "codex",
@@ -89,130 +95,157 @@ func (h *AppServerHost) startOnce(sctx context.Context, gen uint64, codexVersion
 			"CODEX_INTERNAL_ORIGINATOR_OVERRIDE": "Plume Codex",
 		},
 	}
-	spawned, err := h.stdio.Spawn(sctx, spawnReq)
-	if err != nil {
-		unsubEarly()
-		return protocol.InitializeResponse{}, err
-	}
 
-	sess := &activeSession{
-		procID:   spawned.ProcID,
-		pid:      spawned.PID,
-		exitedCh: make(chan struct{}),
-	}
-
-	earlyMu.Lock()
-	var initForProc []pluginapi.ProcessStdioEvent
-	for _, ev := range earlyEvents {
-		if ev.ProcID == spawned.ProcID {
-			initForProc = append(initForProc, ev)
+	initFn := func(initCtx context.Context, handle *enginekit.ProcessHandle) (any, error) {
+		sess := &activeSession{
+			procID:   handle.ProcID,
+			pid:      handle.PID,
+			exitedCh: make(chan struct{}),
 		}
-	}
-	earlyMu.Unlock()
+		earlyMu.Lock()
+		var initForProc []pluginapi.ProcessStdioEvent
+		for _, ev := range earlyEvents {
+			if ev.ProcID == handle.ProcID {
+				initForProc = append(initForProc, ev)
+			}
+		}
+		earlyMu.Unlock()
 
-	// protocol.NewClient 必须是 spawned.ProcID 的首个 OnEvent 订阅者，确保完整承接 SDK 缓冲的早到 stderr/exit 事件。
-	client := protocol.NewClient(protocol.ClientOptions{
-		ProcessStdio:            h.stdio,
-		ProcID:                  spawned.ProcID,
-		InitialEvents:           initForProc,
-		MaxLineBytes:            h.maxLineBytes,
-		DefaultRequestTimeout:   h.requestTimeout,
-		Logger:                  h.logger,
-		OnNotification:          h.routeNotification,
-		OnOversizedNotification: h.routeOversizedNotification,
-		OnServerRequest:         h.routeServerRequest,
-		OnExit: func(exitErr *protocol.ProcessExitError) {
-			sess.markExited()
-			h.handleUnexpectedExit(sess, exitErr)
-		},
-		OnTransportError: func(err error) {
-			var exitErr *protocol.ProcessExitError
-			if errors.As(err, &exitErr) {
-				return
-			}
-			h.mu.Lock()
-			isCurrent := h.session == sess
-			h.mu.Unlock()
-			if isCurrent {
-				h.broadcastTransportError(err)
-			}
-		},
-	})
-	unsubEarly()
-	sess.client = client
-	if !sess.isExited() {
-		sess.unsubscribeExit = h.stdio.OnEvent(spawned.ProcID, func(ev pluginapi.ProcessStdioEvent) {
-			if ev.Kind == "exit" || ev.Kind == "error" {
+		// protocol.NewClient 必须是 handle.ProcID 的首个 OnEvent 订阅者，确保完整承接 SDK 缓冲的早到 stderr/exit 事件。
+		client := protocol.NewClient(protocol.ClientOptions{
+			ProcessStdio:            h.stdio,
+			ProcID:                  handle.ProcID,
+			InitialEvents:           initForProc,
+			MaxLineBytes:            h.maxLineBytes,
+			DefaultRequestTimeout:   h.requestTimeout,
+			Logger:                  h.logger,
+			OnNotification:          h.routeNotification,
+			OnOversizedNotification: h.routeOversizedNotification,
+			OnServerRequest:         h.routeServerRequest,
+			OnExit: func(exitErr *protocol.ProcessExitError) {
 				sess.markExited()
-			}
-		})
-	}
-
-	h.mu.Lock()
-	h.startingSession = sess
-	h.mu.Unlock()
-
-	initParams := map[string]any{
-		"clientInfo": map[string]any{
-			"name":    "plume_codex",
-			"title":   "Plume Codex",
-			"version": h.clientVersion,
-		},
-		"capabilities": map[string]any{
-			"experimentalApi":           true,
-			"requiredHumanApproval":     true,
-			"optOutNotificationMethods": append([]string(nil), optOutNotificationMethods...),
-			"extensions": map[string]any{
-				"openai/standard-form-input": map[string]any{},
+				h.handleUnexpectedExit(sess, exitErr)
 			},
-		},
-	}
+			OnTransportError: func(err error) {
+				var exitErr *protocol.ProcessExitError
+				if errors.As(err, &exitErr) {
+					return
+				}
+				h.mu.Lock()
+				isCurrent := h.session == sess
+				h.mu.Unlock()
+				if isCurrent {
+					h.broadcastTransportError(err)
+				}
+			},
+		})
+		unsubEarly()
+		sess.client = client
+		if !sess.isExited() {
+			sess.unsubscribeExit = h.stdio.OnEvent(handle.ProcID, func(ev pluginapi.ProcessStdioEvent) {
+				if ev.Kind == "exit" || ev.Kind == "error" {
+					sess.markExited()
+				}
+			})
+		}
 
-	rawInit, err := client.Request(sctx, protocol.MethodInitialize, initParams, h.requestTimeout)
-	if err == nil {
-		err = client.Notify(protocol.MethodInitialized, nil)
-	}
-	if err == nil && !h.isGeneration(gen) {
-		err = errors.New("Codex app-server startup cancelled due to shutdown")
-	}
-	if err != nil {
+		h.mu.Lock()
+		h.startingSession = sess
+		h.mu.Unlock()
+
+		initParams := map[string]any{
+			"clientInfo": map[string]any{
+				"name":    "plume_codex",
+				"title":   "Plume Codex",
+				"version": h.clientVersion,
+			},
+			"capabilities": map[string]any{
+				"experimentalApi":           true,
+				"requiredHumanApproval":     true,
+				"optOutNotificationMethods": append([]string(nil), optOutNotificationMethods...),
+				"extensions": map[string]any{
+					"openai/standard-form-input": map[string]any{},
+				},
+			},
+		}
+
+		rawInit, err := client.Request(initCtx, protocol.MethodInitialize, initParams, h.requestTimeout)
+		if err == nil {
+			err = client.Notify(protocol.MethodInitialized, nil)
+		}
+		if err == nil && !h.isGeneration(gen) {
+			err = errors.New("Codex app-server startup cancelled due to shutdown")
+		}
+		if err != nil {
+			h.mu.Lock()
+			if h.startingSession == sess {
+				h.startingSession = nil
+			}
+			h.mu.Unlock()
+			client.Close(err)
+			if sess.unsubscribeExit != nil {
+				sess.unsubscribeExit()
+			}
+			return nil, err
+		}
+
+		var initResp protocol.InitializeResponse
+		_ = json.Unmarshal(rawInit, &initResp)
+		sess.initResp = initResp
 		h.mu.Lock()
 		if h.startingSession == sess {
 			h.startingSession = nil
 		}
+		h.session = sess
 		h.mu.Unlock()
-		h.cleanupFailedAttempt(sess, err)
+		return sess, nil
+	}
+
+	handle, err := h.pool.Acquire(sctx, sharedServerPoolKey, spawnReq, initFn)
+	if err != nil {
 		return protocol.InitializeResponse{}, err
 	}
-
-	var initResp protocol.InitializeResponse
-	_ = json.Unmarshal(rawInit, &initResp)
-	sess.initResp = initResp
-
-	h.mu.Lock()
-	if h.startingSession == sess {
-		h.startingSession = nil
+	sess, _ := handle.Meta.(*activeSession)
+	if sess == nil {
+		return protocol.InitializeResponse{}, errors.New("Codex app-server session metadata missing")
 	}
-	h.session = sess
-	if len(h.subscriptions) == 0 {
-		h.scheduleIdleShutdownLocked()
-	}
-	h.mu.Unlock()
-	return initResp, nil
+	h.attachLeasesForActiveSubscriptions()
+	return sess.initResp, nil
 }
 
-func (h *AppServerHost) cleanupFailedAttempt(sess *activeSession, err error) {
-	sess.client.Close(err)
-	if !sess.isExited() {
-		kctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		_, kerr := h.stdio.Kill(kctx, sess.procID, true)
-		cancel()
-		if kerr != nil && h.logger != nil {
-			h.logger.Warn("Failed to kill codex process after startup error", "procId", sess.procID, "error", kerr.Error())
+func (h *AppServerHost) attachLeasesForActiveSubscriptions() {
+	if h.pool == nil {
+		return
+	}
+	h.mu.Lock()
+	var need []*threadSubscription
+	for _, sub := range h.subscriptions {
+		if sub.releaseLease == nil {
+			need = append(need, sub)
 		}
 	}
-	if sess.unsubscribeExit != nil {
-		sess.unsubscribeExit()
+	h.mu.Unlock()
+	for _, sub := range need {
+		release, err := h.pool.AcquireLease(sharedServerPoolKey)
+		if err != nil {
+			return
+		}
+		h.mu.Lock()
+		stillSub := false
+		for _, cur := range h.subscriptions {
+			if cur == sub {
+				stillSub = true
+				break
+			}
+		}
+		if stillSub && sub.releaseLease == nil {
+			sub.releaseLease = release
+		} else {
+			h.mu.Unlock()
+			release()
+			continue
+		}
+		h.mu.Unlock()
 	}
 }
 
@@ -223,7 +256,6 @@ func (h *AppServerHost) handleUnexpectedExit(sess *activeSession, exitErr *proto
 		return
 	}
 	h.session = nil
-	h.cancelIdleTimerLocked()
 	subs := make([]*threadSubscription, 0, len(h.subscriptions))
 	for _, sub := range h.subscriptions {
 		subs = append(subs, sub)
@@ -234,6 +266,9 @@ func (h *AppServerHost) handleUnexpectedExit(sess *activeSession, exitErr *proto
 	if sess.unsubscribeExit != nil {
 		sess.unsubscribeExit()
 	}
+	if h.pool != nil {
+		go h.pool.NotifyExited(sharedServerPoolKey, sess.procID, "unexpected_exit", exitErr)
+	}
 	for _, sub := range subs {
 		if sub.handlers.OnTransportError != nil {
 			sub.handlers.OnTransportError(exitErr)
@@ -241,10 +276,42 @@ func (h *AppServerHost) handleUnexpectedExit(sess *activeSession, exitErr *proto
 	}
 }
 
-func (h *AppServerHost) stopSessionGracefully(sess *activeSession, reason string, threads []string) {
-	if len(threads) > 0 && !sess.isExited() && !sess.client.IsClosed() {
+func (h *AppServerHost) onPoolRetire(handle *enginekit.ProcessHandle, reason string) {
+	if handle == nil {
+		return
+	}
+	sess, _ := handle.Meta.(*activeSession)
+	if sess == nil {
+		return
+	}
+	h.mu.Lock()
+	var (
+		subsToNotify    []*threadSubscription
+		threadsToUnload []string
+	)
+	if h.session == sess {
+		h.session = nil
+		for _, sub := range h.subscriptions {
+			subsToNotify = append(subsToNotify, sub)
+		}
+		for tid := range h.loadedThreads {
+			threadsToUnload = append(threadsToUnload, tid)
+		}
+		h.clearSessionScopedStateLocked()
+	}
+	h.mu.Unlock()
+
+	if len(subsToNotify) > 0 {
+		err := fmt.Errorf("Codex app-server %s", reason)
+		for _, sub := range subsToNotify {
+			if sub.handlers.OnTransportError != nil {
+				sub.handlers.OnTransportError(err)
+			}
+		}
+	}
+	if len(threadsToUnload) > 0 && !sess.isExited() && !sess.client.IsClosed() {
 		var wg sync.WaitGroup
-		for _, tid := range threads {
+		for _, tid := range threadsToUnload {
 			wg.Add(1)
 			go func(threadID string) {
 				defer wg.Done()
@@ -257,33 +324,7 @@ func (h *AppServerHost) stopSessionGracefully(sess *activeSession, reason string
 		}
 		wg.Wait()
 	}
-
 	sess.client.Close(errors.New(reason))
-
-	if !sess.isExited() {
-		cctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		if err := h.stdio.CloseStdin(cctx, sess.procID); err != nil && h.logger != nil {
-			h.logger.Warn("closeStdin failed during codex shutdown", "procId", sess.procID, "error", err.Error())
-		}
-		cancel()
-	}
-
-	if !sess.isExited() && h.gracefulShutdown > 0 {
-		timer := time.NewTimer(h.gracefulShutdown)
-		select {
-		case <-sess.exitedCh:
-			timer.Stop()
-		case <-timer.C:
-		}
-	}
-
-	if !sess.isExited() {
-		kctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		if _, err := h.stdio.Kill(kctx, sess.procID, true); err != nil && h.logger != nil {
-			h.logger.Warn("Force kill failed during codex shutdown", "procId", sess.procID, "error", err.Error())
-		}
-		cancel()
-	}
 	if sess.unsubscribeExit != nil {
 		sess.unsubscribeExit()
 	}
@@ -293,38 +334,6 @@ func (h *AppServerHost) isGeneration(gen uint64) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return h.generation == gen
-}
-
-func (h *AppServerHost) touchActivity() {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if len(h.subscriptions) == 0 && h.session != nil {
-		h.scheduleIdleShutdownLocked()
-	}
-}
-
-func (h *AppServerHost) cancelIdleTimerLocked() {
-	if h.idleTimer != nil {
-		h.idleTimer.Stop()
-		h.idleTimer = nil
-	}
-}
-
-func (h *AppServerHost) scheduleIdleShutdownLocked() {
-	h.cancelIdleTimerLocked()
-	if h.session == nil || h.idleTimeout <= 0 || len(h.subscriptions) > 0 {
-		return
-	}
-	gen := h.generation
-	h.idleTimer = time.AfterFunc(h.idleTimeout, func() {
-		h.mu.Lock()
-		shouldStop := h.generation == gen && len(h.subscriptions) == 0 && h.session != nil
-		h.idleTimer = nil
-		h.mu.Unlock()
-		if shouldStop {
-			h.Shutdown("idle_timeout")
-		}
-	})
 }
 
 func minInt(a, b int) int {

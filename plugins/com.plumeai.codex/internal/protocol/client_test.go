@@ -26,8 +26,8 @@ func newFakeStdio() *fakeStdio {
 	return &fakeStdio{handlers: make(map[string][]func(pluginapi.ProcessStdioEvent))}
 }
 
-func (f *fakeStdio) Resolve(context.Context, pluginsdk.ProcessResolveRequest) (pluginsdk.ProcessResolveResult, error) {
-	return pluginsdk.ProcessResolveResult{Found: true, Path: "/usr/local/bin/codex", Fingerprint: "fp-1"}, nil
+func (f *fakeStdio) Resolve(context.Context, pluginsdk.ProcessResolveRequest) (ResolveResult, error) {
+	return ResolveResult{Found: true, Path: "/usr/local/bin/codex", Fingerprint: "fp-1"}, nil
 }
 
 func (f *fakeStdio) Spawn(context.Context, pluginsdk.ProcessSpawnRequest) (pluginsdk.ProcessSpawnResult, error) {

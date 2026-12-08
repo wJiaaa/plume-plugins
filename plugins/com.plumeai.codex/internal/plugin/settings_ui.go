@@ -1,4 +1,4 @@
-// settings_ui.go 构建 Codex CLI 纯 Go 原生设置页（native_settings）文档入口、顶部 3-KPI 摘要与配额区块。
+// settings_ui.go 基于 enginekit.BuildNativeSettingsDocument 构建 Codex CLI 原生设置页（native_settings）文档。
 package plugin
 
 import (
@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/wJiaaa/plume-plugins/pkg/enginekit"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.codex/internal/engine"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.codex/internal/host"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.codex/internal/protocol"
@@ -77,38 +78,78 @@ type SettingsSnapshot struct {
 	NowMs                  int64
 }
 
-// BuildNativeSettingsDocument 构建 Codex CLI 原生设置页声明式文档，严格满足 uischema.Document.Validate 约束。
+// BuildNativeSettingsDocument 委托 enginekit.BuildNativeSettingsDocument 构建 Codex CLI 原生设置页声明式文档。
 func BuildNativeSettingsDocument(s SettingsSnapshot) uischema.Document {
 	m := messagesFor(s.Locale)
-	nowMs := s.NowMs
-	if nowMs <= 0 {
-		nowMs = time.Now().UnixMilli()
+	now := time.Now()
+	if s.NowMs > 0 {
+		now = time.UnixMilli(s.NowMs)
 	}
 
-	nodes := make([]uischema.Node, 0, 48)
-	nodes = append(nodes, buildPreambleSection(m, s)...)
-	nodes = append(nodes, buildPreferencesTab(m, s.Form)...)
-	nodes = append(nodes, buildQuotaAndModelsTab(m, s, nowMs)...)
-	nodes = append(nodes, buildDiagnosticsTab(m, s)...)
+	topBtnLabel := m.btnRestartServer
+	if !s.CLI.Found {
+		topBtnLabel = m.btnRecheck
+	}
 
-	return uischema.Document{
-		SchemaVersion: uischema.SchemaVersion,
-		Slot:          uischema.SlotNativeSettings,
-		ID:            NativeSettingsID,
-		Title:         "Codex CLI",
-		Subtitle:      m.settingsSubtitle,
-		Icon:          "openai",
-		Nodes:         nodes,
+	formErr, formOK := splitFormFeedback(s.Form)
+	return enginekit.BuildNativeSettingsDocument(enginekit.NativeSettingsSpec{
+		SlotID:           NativeSettingsID,
+		Title:            "Codex CLI",
+		Subtitle:         m.settingsSubtitle,
+		Icon:             "openai",
+		Locale:           s.Locale,
+		Now:              now,
+		KPIs:             buildSettingsKPIs(m, s),
+		Alerts:           buildSettingsAlerts(m, s),
+		TopActionID:      ActionRestartServer,
+		TopActionLabel:   topBtnLabel,
+		TopActionTooltip: m.btnRestartTip,
+		PreferencesTitle: m.tabPrefs,
+		PreferenceNodes:  buildPreferenceNodes(m, s.Form),
+		SaveActionID:     ActionSaveSettings,
+		SaveActionLabel:  m.btnSaveSettings,
+		FormError:        formErr,
+		FormSuccess:      formOK,
+		Quota:            buildSettingsQuotaSpec(m, s, now),
+		Models:           s.Models,
+		ModelsFromCache:  s.ModelsFromCache,
+		ModelsError:      s.ModelsError,
+		RefreshActionID:  ActionRefreshModels,
+		MaxModelsShown:   maxSettingsModelsShown,
+		DiagnosticsTitle: m.tabDiagnostics,
+		Diagnostics:      buildDiagnosticsItems(m, s),
+		DiagnosticsHelp: &enginekit.CalloutSpec{
+			Title: m.diagLoginTitle,
+			Text:  fmt.Sprintf(m.diagLoginTextFmt, codexLoginCommand),
+			Tone:  uischema.ToneInfo,
+		},
+	})
+}
+
+func splitFormFeedback(form SettingsFormDraft) (errMsg, okMsg string) {
+	msg := strings.TrimSpace(form.FeedbackMessage)
+	if msg == "" {
+		return "", ""
+	}
+	if form.FeedbackTone == uischema.ToneDanger {
+		return msg, ""
+	}
+	if form.FeedbackTone == uischema.ToneSuccess {
+		return "", msg
+	}
+	return "", ""
+}
+
+func buildSettingsKPIs(m uiMessages, s SettingsSnapshot) []enginekit.KPISpec {
+	return []enginekit.KPISpec{
+		buildCLIKPISpec(m, s),
+		buildQuotaKPISpec(m, s),
+		buildModelsKPISpec(m, s),
 	}
 }
 
-func buildPreambleSection(m uiMessages, s SettingsSnapshot) []uischema.Node {
-	nodes := []uischema.Node{
-		buildCLIKPINode(m, s),
-		buildQuotaKPINode(m, s),
-		buildModelsKPINode(m, s),
-	}
-
+func buildSettingsAlerts(m uiMessages, s SettingsSnapshot) []enginekit.CalloutSpec {
+	var alerts []enginekit.CalloutSpec
 	alertMsg := strings.TrimSpace(s.RuntimeError)
 	if alertMsg == "" && !s.CLI.Found {
 		alertMsg = strings.TrimSpace(s.CLI.Error)
@@ -117,14 +158,12 @@ func buildPreambleSection(m uiMessages, s SettingsSnapshot) []uischema.Node {
 		}
 	}
 	if alertMsg != "" {
-		nodes = append(nodes, uischema.Node{
-			Kind:  uischema.NodeCallout,
+		alerts = append(alerts, enginekit.CalloutSpec{
 			Title: m.envErrTitle,
-			Text:  SanitizeText(alertMsg),
+			Text:  alertMsg,
 			Tone:  uischema.ToneDanger,
 		})
 	}
-
 	if s.CLI.Found && s.RateLimitsAuthRequired {
 		authMsg := strings.TrimSpace(s.RateLimitsError)
 		if authMsg == "" {
@@ -132,36 +171,16 @@ func buildPreambleSection(m uiMessages, s SettingsSnapshot) []uischema.Node {
 		} else if !strings.Contains(authMsg, "`"+codexLoginCommand+"`") {
 			authMsg = fmt.Sprintf(m.authAppendFmt, authMsg, codexLoginCommand)
 		}
-		nodes = append(nodes, uischema.Node{
-			Kind:  uischema.NodeCallout,
+		alerts = append(alerts, enginekit.CalloutSpec{
 			Title: m.authNeededTitle,
-			Text:  SanitizeText(authMsg),
+			Text:  authMsg,
 			Tone:  uischema.ToneWarning,
 		})
 	}
-
-	btnLabel := m.btnRestartServer
-	if !s.CLI.Found {
-		btnLabel = m.btnRecheck
-	}
-	nodes = append(nodes, uischema.Node{
-		Kind:  uischema.NodeRow,
-		Align: "end",
-		Gap:   8,
-		Children: []uischema.Node{
-			{
-				Kind:    uischema.NodeButton,
-				ID:      ActionRestartServer,
-				Label:   btnLabel,
-				Style:   uischema.StyleGhost,
-				Tooltip: m.btnRestartTip,
-			},
-		},
-	})
-	return nodes
+	return alerts
 }
 
-func buildCLIKPINode(m uiMessages, s SettingsSnapshot) uischema.Node {
+func buildCLIKPISpec(m uiMessages, s SettingsSnapshot) enginekit.KPISpec {
 	val := m.kpiCLINotFound
 	tone := uischema.ToneDanger
 	if s.CLI.Found {
@@ -179,16 +198,15 @@ func buildCLIKPINode(m uiMessages, s SettingsSnapshot) uischema.Node {
 			tone = uischema.ToneSuccess
 		}
 	}
-	return uischema.Node{
-		Kind:    uischema.NodeKV,
+	return enginekit.KPISpec{
 		Key:     m.kpiCLILabel,
-		Value:   SanitizeText(val),
-		Tooltip: SanitizeTooltip(formatHostStateText(m, s.HostStatus)),
+		Value:   val,
+		Tooltip: formatHostStateText(m, s.HostStatus),
 		Tone:    tone,
 	}
 }
 
-func buildQuotaKPINode(m uiMessages, s SettingsSnapshot) uischema.Node {
+func buildQuotaKPISpec(m uiMessages, s SettingsSnapshot) enginekit.KPISpec {
 	val := m.kpiQuotaUnqueried
 	tone := uischema.ToneNeutral
 	tip := m.kpiQuotaManualTip
@@ -200,32 +218,23 @@ func buildQuotaKPINode(m uiMessages, s SettingsSnapshot) uischema.Node {
 		if s.RateLimitsAtMs > 0 {
 			tip = m.updatedAtPrefix + time.UnixMilli(s.RateLimitsAtMs).Local().Format("15:04")
 		}
-		win := pickPrimaryQuotaWindow(s.RateLimits)
-		if win != nil {
+		if win := pickPrimaryQuotaWindow(s.RateLimits); win != nil {
 			used := clampPercent(win.UsedPercent)
 			remaining := clampPercent(float64(100 - used))
-			prefix := formatShortWindowPrefix(win.WindowDurationMins)
-			if prefix != "" {
+			if prefix := formatShortWindowPrefix(win.WindowDurationMins); prefix != "" {
 				val = fmt.Sprintf(m.kpiQuotaRemainPrefFmt, prefix, remaining)
 			} else {
 				val = fmt.Sprintf(m.kpiQuotaRemainFmt, remaining)
 			}
-			tone = quotaToneForRemaining(remaining)
+			tone = enginekit.ToneForRemainingPercent(float64(remaining))
 		} else {
 			val = m.kpiQuotaNoWindow
 		}
 	}
-
-	return uischema.Node{
-		Kind:    uischema.NodeKV,
-		Key:     m.kpiQuotaLabel,
-		Value:   SanitizeText(val),
-		Tooltip: SanitizeTooltip(tip),
-		Tone:    tone,
-	}
+	return enginekit.KPISpec{Key: m.kpiQuotaLabel, Value: val, Tooltip: tip, Tone: tone}
 }
 
-func buildModelsKPINode(m uiMessages, s SettingsSnapshot) uischema.Node {
+func buildModelsKPISpec(m uiMessages, s SettingsSnapshot) enginekit.KPISpec {
 	tip := m.kpiModelsUnloaded
 	tone := uischema.ToneNeutral
 	if len(s.Models) > 0 {
@@ -236,26 +245,15 @@ func buildModelsKPINode(m uiMessages, s SettingsSnapshot) uischema.Node {
 			tip = m.kpiModelsLive
 		}
 	}
-	return uischema.Node{
-		Kind:    uischema.NodeKV,
+	return enginekit.KPISpec{
 		Key:     m.kpiModelsLabel,
 		Value:   fmt.Sprintf("%d", len(s.Models)),
-		Tooltip: SanitizeTooltip(tip),
+		Tooltip: tip,
 		Tone:    tone,
 	}
 }
 
-func buildQuotaAndModelsTab(m uiMessages, s SettingsSnapshot, nowMs int64) []uischema.Node {
-	nodes := []uischema.Node{
-		{Kind: uischema.NodeDivider, Label: m.tabQuotaModels},
-	}
-	nodes = append(nodes, buildQuotaGroup(m, s, nowMs)...)
-	nodes = append(nodes, uischema.Node{Kind: uischema.NodeDivider})
-	nodes = append(nodes, buildModelsGroup(m, s)...)
-	return nodes
-}
-
-func buildQuotaGroup(m uiMessages, s SettingsSnapshot, nowMs int64) []uischema.Node {
+func buildSettingsQuotaSpec(m uiMessages, s SettingsSnapshot, now time.Time) *enginekit.QuotaSectionSpec {
 	statusText := m.quotaManualStatus
 	if s.RateLimits != nil {
 		parts := make([]string, 0, 3)
@@ -275,82 +273,51 @@ func buildQuotaGroup(m uiMessages, s SettingsSnapshot, nowMs int64) []uischema.N
 		}
 	}
 
-	nodes := []uischema.Node{
-		{
-			Kind:  uischema.NodeRow,
-			Gap:   8,
-			Align: "between",
-			Wrap:  true,
-			Children: []uischema.Node{
-				{Kind: uischema.NodeText, Text: SanitizeText(statusText), Muted: true},
-				{Kind: uischema.NodeButton, ID: ActionReadQuota, Label: m.btnQueryQuota, Style: uischema.StyleSecondary},
-			},
-		},
+	errMsg := strings.TrimSpace(s.RateLimitsError)
+	if errMsg != "" && s.RateLimitsAuthRequired && !strings.Contains(errMsg, "`"+codexLoginCommand+"`") {
+		errMsg = fmt.Sprintf(m.authAppendFmt, errMsg, codexLoginCommand)
 	}
 
-	if msg := strings.TrimSpace(s.RateLimitsError); msg != "" {
-		tone := uischema.ToneDanger
-		if s.RateLimitsAuthRequired {
-			tone = uischema.ToneWarning
-			if !strings.Contains(msg, "`"+codexLoginCommand+"`") {
-				msg = fmt.Sprintf(m.authAppendFmt, msg, codexLoginCommand)
-			}
+	var fetchedAt time.Time
+	if s.RateLimitsAtMs > 0 {
+		fetchedAt = time.UnixMilli(s.RateLimitsAtMs)
+	}
+
+	var windows []enginekit.QuotaWindow
+	if s.RateLimits != nil {
+		if s.RateLimits.Primary != nil && isValidPercent(s.RateLimits.Primary.UsedPercent) {
+			windows = append(windows, toSettingsQuotaWindow(m, s.Locale, m.quotaPrimaryFallback, s.RateLimits.Primary, now))
 		}
-		nodes = append(nodes, uischema.Node{
-			Kind: uischema.NodeCallout,
-			Text: SanitizeText(msg),
-			Tone: tone,
-		})
+		if s.RateLimits.Secondary != nil && isValidPercent(s.RateLimits.Secondary.UsedPercent) {
+			windows = append(windows, toSettingsQuotaWindow(m, s.Locale, m.quotaSecondaryFallback, s.RateLimits.Secondary, now))
+		}
 	}
 
-	if s.RateLimits == nil {
-		nodes = append(nodes, uischema.Node{
-			Kind:  uischema.NodeText,
-			Text:  m.quotaEmptyText,
-			Muted: true,
-		})
-		return nodes
+	return &enginekit.QuotaSectionSpec{
+		ActionID:    ActionReadQuota,
+		ButtonLabel: m.btnQueryQuota,
+		StatusText:  statusText,
+		Error:       errMsg,
+		FetchedAt:   fetchedAt,
+		Windows:     windows,
 	}
-
-	windowCount := 0
-	if s.RateLimits.Primary != nil && isValidPercent(s.RateLimits.Primary.UsedPercent) {
-		nodes = append(nodes, buildSettingsQuotaProgress(m, m.quotaPrimaryFallback, s.RateLimits.Primary, nowMs))
-		windowCount++
-	}
-	if s.RateLimits.Secondary != nil && isValidPercent(s.RateLimits.Secondary.UsedPercent) {
-		nodes = append(nodes, buildSettingsQuotaProgress(m, m.quotaSecondaryFallback, s.RateLimits.Secondary, nowMs))
-		windowCount++
-	}
-	if windowCount == 0 {
-		nodes = append(nodes, uischema.Node{
-			Kind:  uischema.NodeText,
-			Text:  m.quotaNoWindowsText,
-			Muted: true,
-		})
-	}
-	return nodes
 }
 
-func buildSettingsQuotaProgress(m uiMessages, fallbackLabel string, win *protocol.AccountRateLimitWindow, nowMs int64) uischema.Node {
+func toSettingsQuotaWindow(m uiMessages, locale, fallbackLabel string, win *protocol.AccountRateLimitWindow, now time.Time) enginekit.QuotaWindow {
 	used := clampPercent(win.UsedPercent)
 	remaining := clampPercent(float64(100 - used))
-	tone := uischema.ToneSuccess
-	if remaining <= 10 {
-		tone = uischema.ToneDanger
-	} else if remaining <= 25 {
-		tone = uischema.ToneWarning
-	}
 	label := formatWindowLabel(m, win.WindowDurationMins, fallbackLabel) + m.quotaRemainingSuffix
+	resetAt := unixSecToTimePtr(win.ResetsAt)
 	tip := fmt.Sprintf(m.usedOnlyFmt, used)
-	if reset := formatResetCountdown(m, win.ResetsAt, nowMs); reset != "" {
-		tip += " · " + reset
+	if resetAt != nil {
+		if cd := enginekit.FormatResetCountdown(*resetAt, now, locale); cd != "" {
+			tip += " · " + cd
+		}
 	}
-	return uischema.Node{
-		Kind:    uischema.NodeProgress,
-		Label:   SanitizeLabel(label),
-		Value:   float64(remaining),
-		Max:     100,
-		Tone:    tone,
-		Tooltip: SanitizeTooltip(tip),
+	return enginekit.QuotaWindow{
+		Label:            label,
+		RemainingPercent: float64(remaining),
+		ResetAt:          resetAt,
+		Tooltip:          tip,
 	}
 }

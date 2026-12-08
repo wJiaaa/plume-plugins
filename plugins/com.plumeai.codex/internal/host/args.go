@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/wJiaaa/plume-plugins/pkg/enginekit"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.codex/internal/protocol"
 )
 
@@ -33,14 +34,16 @@ var (
 	reSemver = regexp.MustCompile(`(\d+)\.(\d+)\.(\d+)`)
 )
 
-// FilterSafeExtraArgs 过滤用户额外传入的 CLI 参数，剥离一切可能绕过审批/沙箱安全策略的参数形式。
+// FilterSafeExtraArgs 过滤用户额外传入的 CLI 参数，先由 enginekit.StripDangerousCLIArgs 剥离通用高危参数，
+// 再拦截 Codex 特有的 -s / -a / -c 策略覆写形式。
 func FilterSafeExtraArgs(args []string) []string {
-	if len(args) == 0 {
+	stripped := enginekit.StripDangerousCLIArgs(args)
+	if len(stripped) == 0 {
 		return nil
 	}
-	safe := make([]string, 0, len(args))
-	for i := 0; i < len(args); i++ {
-		raw := args[i]
+	safe := make([]string, 0, len(stripped))
+	for i := 0; i < len(stripped); i++ {
+		raw := stripped[i]
 		if raw == "" {
 			continue
 		}
@@ -50,7 +53,7 @@ func FilterSafeExtraArgs(args []string) []string {
 		}
 		// 拦截 -c / --config 覆盖 approval_policy、sandbox_mode 或 sandbox_workspace_write。
 		if raw == "-c" || rawLower == "--config" {
-			if i+1 < len(args) && isBlockedConfigOverride(args[i+1]) {
+			if i+1 < len(stripped) && isBlockedConfigOverride(stripped[i+1]) {
 				i++
 				continue
 			}
@@ -71,7 +74,7 @@ func FilterSafeExtraArgs(args []string) []string {
 			}
 		}
 		if blockedShortValueFlags[raw] || blockedLongValueFlags[rawLower] {
-			if i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
+			if i+1 < len(stripped) && !strings.HasPrefix(stripped[i+1], "-") {
 				i++
 			}
 			continue

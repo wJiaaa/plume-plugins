@@ -41,6 +41,13 @@ func (m *memKV) Set(_ context.Context, key string, value any) error {
 	return nil
 }
 
+func (m *memKV) Delete(_ context.Context, key string) error {
+	m.mu.Lock()
+	delete(m.data, key)
+	m.mu.Unlock()
+	return nil
+}
+
 type stubDiscoveryStdio struct {
 	found bool
 	path  string
@@ -48,8 +55,8 @@ type stubDiscoveryStdio struct {
 	ver   string
 }
 
-func (s *stubDiscoveryStdio) Resolve(context.Context, pluginsdk.ProcessResolveRequest) (pluginsdk.ProcessResolveResult, error) {
-	return pluginsdk.ProcessResolveResult{Found: s.found, Path: s.path, Fingerprint: s.fp, Platform: "darwin"}, nil
+func (s *stubDiscoveryStdio) Resolve(context.Context, pluginsdk.ProcessResolveRequest) (protocol.ResolveResult, error) {
+	return protocol.ResolveResult{Found: s.found, Path: s.path, Fingerprint: s.fp, Platform: "darwin"}, nil
 }
 func (s *stubDiscoveryStdio) Spawn(context.Context, pluginsdk.ProcessSpawnRequest) (pluginsdk.ProcessSpawnResult, error) {
 	return pluginsdk.ProcessSpawnResult{ProcID: "v-1", PID: 10}, nil
@@ -363,9 +370,9 @@ func TestDiscoveryObservedContextWindowBackfillAndRefresh(t *testing.T) {
 	})
 
 	// 1. 初次拉取 model/list 无 contextWindow，模型窗口应为 0（不填假值）。
-	initial := ds.ListModels(context.Background(), true)
-	if initial.Error != "" || len(initial.Models) != 1 || initial.Models[0].ContextWindow != 0 {
-		t.Fatalf("expected initial ContextWindow=0, got %+v", initial)
+	initial, err := ds.ListModels(context.Background(), true)
+	if err != nil || initial.Error != "" || len(initial.Models) != 1 || initial.Models[0].ContextWindow != 0 {
+		t.Fatalf("expected initial ContextWindow=0, got %+v err=%v", initial, err)
 	}
 
 	// 2. 运行一轮观测到 modelContextWindow=380000 后自动写入缓存，且同值不重复触发回调。
@@ -404,12 +411,12 @@ func TestDiscoveryObservedContextWindowBackfillAndRefresh(t *testing.T) {
 	}
 
 	// 3. 缓存读取与强制刷新 model/list 均须保留已观测的 380000 上限。
-	fromCache := ds.ListModels(context.Background(), false)
-	if !fromCache.FromCache || len(fromCache.Models) != 1 || fromCache.Models[0].ContextWindow != 380000 {
-		t.Fatalf("expected cached ContextWindow=380000, got %+v", fromCache)
+	fromCache, err := ds.ListModels(context.Background(), false)
+	if err != nil || !fromCache.FromCache || len(fromCache.Models) != 1 || fromCache.Models[0].ContextWindow != 380000 {
+		t.Fatalf("expected cached ContextWindow=380000, got %+v err=%v", fromCache, err)
 	}
-	refreshed := ds.ListModels(context.Background(), true)
-	if refreshed.FromCache || len(refreshed.Models) != 1 || refreshed.Models[0].ContextWindow != 380000 {
-		t.Fatalf("expected force-refreshed ContextWindow=380000, got %+v", refreshed)
+	refreshed, err := ds.ListModels(context.Background(), true)
+	if err != nil || refreshed.FromCache || len(refreshed.Models) != 1 || refreshed.Models[0].ContextWindow != 380000 {
+		t.Fatalf("expected force-refreshed ContextWindow=380000, got %+v err=%v", refreshed, err)
 	}
 }

@@ -41,7 +41,7 @@ func TestCodexRailMeterAndSettingsEnglishLocale(t *testing.T) {
 	if doc.Nodes[0].Label != "Weekly limit" || doc.Nodes[1].Label != "5h limit" {
 		t.Fatalf("unexpected English window labels: %q / %q", doc.Nodes[0].Label, doc.Nodes[1].Label)
 	}
-	if doc.Nodes[2].Key != "Extra credits" || doc.Nodes[3].Label != "Refresh quota" {
+	if doc.Nodes[2].Key != "Extra credits" || doc.Nodes[3].Label != "Refresh Quota" {
 		t.Fatalf("unexpected English credits/button: key=%q btn=%q", doc.Nodes[2].Key, doc.Nodes[3].Label)
 	}
 

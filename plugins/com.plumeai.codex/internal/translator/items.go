@@ -117,13 +117,21 @@ func (t *TurnTranslator) handleFileChangeItem(phase, itemID string, item map[str
 		toolInput["path"] = diffPath
 	}
 	if phase == "started" || phase == "updated" {
-		return t.ensureToolStarted(itemID, toolName, toolInput)
+		if err := t.ensureToolStarted(itemID, toolName, toolInput); err != nil {
+			return err
+		}
+		return t.emitFileWillWriteForChanges(itemID, changes)
 	}
 	status := asString(item["status"])
 	isError := status == "failed" || status == "declined"
 	summary := formatFileChangesSummary(changes, status)
 	if err := t.ensureToolStarted(itemID, toolName, toolInput); err != nil {
 		return err
+	}
+	if !isError {
+		if err := t.emitFileChangedForChanges(itemID, changes); err != nil {
+			return err
+		}
 	}
 	var doneInput map[string]any
 	if diffPath != "" {

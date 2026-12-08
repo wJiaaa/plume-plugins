@@ -26,14 +26,10 @@ const (
 
 func (c *SessionCoordinator) runCompactTurn(ctx context.Context, run TurnRun, cli CLIInfo) pluginapi.EngineTurnResult {
 	store := run.SessionStore()
+	sid := run.Request().SessionID
 	var stored *StoredThreadState
-	if store != nil {
-		if raw, found, err := store.Get(ctx, SessionThreadStateKey); err == nil && found && len(raw) > 0 {
-			var st StoredThreadState
-			if json.Unmarshal(raw, &st) == nil && strings.TrimSpace(st.ThreadID) != "" {
-				stored = &st
-			}
-		}
+	if st, found, err := c.loadSessionBinding(ctx, sid, store); err == nil && found && strings.TrimSpace(st.ThreadID) != "" {
+		stored = &st
 	}
 	if stored == nil {
 		return pluginapi.EngineTurnResult{
@@ -81,7 +77,7 @@ func (c *SessionCoordinator) runCompactTurn(ctx context.Context, run TurnRun, cl
 		coldResumed = true
 		// 压缩冷恢复未携带正常回合的 MCP/developerInstructions，严禁标记为可热复用，并清空上下文指纹迫使下轮完整重载。
 		if stored.MCPFingerprint != "" || stored.DevInstrHash != "" || len(stored.MCPServerNames) > 0 {
-			c.persistThreadState(ctx, store, threadID, cwd, stored.Model, "", "", nil, "", stored.BriefingDelivered)
+			c.persistThreadState(ctx, sid, store, threadID, cwd, stored.Model, "", "", nil, "", stored.BriefingDelivered)
 		}
 	}
 	_ = coldResumed
@@ -300,7 +296,7 @@ func (c *SessionCoordinator) runTitleTurn(ctx context.Context, run TurnRun, cli 
 	if m := strings.TrimSpace(req.ModelID); m != "" {
 		turnParams["model"] = m
 	}
-	if err := c.requestTitleTurnWithFallback(tctx, turnParams, ver); err != nil {
+	if _, err := c.requestEphemeralTurnWithFallback(tctx, turnParams, ver); err != nil {
 		return pluginapi.EngineTurnResult{StopReason: "done"}
 	}
 
@@ -316,21 +312,17 @@ func (c *SessionCoordinator) runTitleTurn(ctx context.Context, run TurnRun, cli 
 	title := cleanCodexSessionTitle(res.Text)
 	if title != "" {
 		_ = run.Emit(ctx, pluginapi.EngineTurnEvent{Kind: "session_title", Text: title})
-		c.syncBoundThreadName(ctx, run.SessionStore(), title, ver)
+		c.syncBoundThreadName(ctx, req.SessionID, run.SessionStore(), title, ver)
 	}
 	return pluginapi.EngineTurnResult{StopReason: "done", Text: title}
 }
 
-func (c *SessionCoordinator) syncBoundThreadName(ctx context.Context, store KVStore, title, codexVersion string) {
+func (c *SessionCoordinator) syncBoundThreadName(ctx context.Context, sessionID string, store KVStore, title, codexVersion string) {
 	if store == nil || title == "" {
 		return
 	}
-	raw, found, err := store.Get(ctx, SessionThreadStateKey)
-	if err != nil || !found || len(raw) == 0 {
-		return
-	}
-	var st StoredThreadState
-	if json.Unmarshal(raw, &st) != nil || strings.TrimSpace(st.ThreadID) == "" {
+	st, found, err := c.loadSessionBinding(ctx, sessionID, store)
+	if err != nil || !found || strings.TrimSpace(st.ThreadID) == "" {
 		return
 	}
 	nctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)

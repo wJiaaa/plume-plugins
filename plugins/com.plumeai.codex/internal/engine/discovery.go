@@ -1,4 +1,4 @@
-// discovery.go 实现 Codex CLI 探测、模型目录分页发现与缓存，以及账号配额查询和 401 刷新令牌单次重试。
+// discovery.go 实现 Codex CLI 探测、基于 enginekit.ModelCatalogCache 的 Force 穿透模型目录缓存与手动账号配额查询。
 package engine
 
 import (
@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/wJiaaa/plume-plugins/pkg/enginekit"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.codex/internal/protocol"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.codex/internal/translator"
 	"github.com/wJiaaa/plume/pkg/pluginapi"
@@ -24,11 +25,8 @@ const (
 	accountRefreshTimeout = 8 * time.Second
 )
 
-// KVStore 抽象插件级或会话级 KV 存储客户端。
-type KVStore interface {
-	Get(ctx context.Context, key string) (json.RawMessage, bool, error)
-	Set(ctx context.Context, key string, value any) error
-}
+// KVStore 直接复用 enginekit.KVStore 抽象插件级或会话级 KV 存储客户端。
+type KVStore = enginekit.KVStore
 
 // DiscoveryHost 抽象发现服务依赖的宿主池能力。
 type DiscoveryHost interface {
@@ -63,16 +61,18 @@ type RateLimitsResult struct {
 	Error        string                             `json:"error,omitempty"`
 }
 
-// DiscoveryService 负责 CLI 探测、模型目录发现缓存与手动账号配额查询。
+// DiscoveryService 负责 CLI 探测、基于 enginekit.ModelCatalogCache 的模型目录缓存与手动账号配额查询。
 type DiscoveryService struct {
-	stdio       protocol.ProcessStdio
-	host        DiscoveryHost
-	store       KVStore
-	getSettings func(ctx context.Context) (protocol.PluginSettings, error)
-	logger      protocol.Logger
+	stdio        protocol.ProcessStdio
+	host         DiscoveryHost
+	store        KVStore
+	catalogCache *enginekit.ModelCatalogCache
+	getSettings  func(ctx context.Context) (protocol.PluginSettings, error)
+	logger       protocol.Logger
 
 	mu                 sync.Mutex
 	versionByFP        map[string]string
+	protectedDirs      []string
 	modelMetaByID      map[string]CachedModelMeta
 	observedWindows    map[string]int
 	metaHydrated       bool
@@ -88,9 +88,13 @@ type DiscoveryService struct {
 // NewDiscoveryService 创建新的 Codex 环境探测与发现服务。
 func NewDiscoveryService(opts DiscoveryOptions) *DiscoveryService {
 	return &DiscoveryService{
-		stdio:           opts.ProcessStdio,
-		host:            opts.Host,
-		store:           opts.Store,
+		stdio: opts.ProcessStdio,
+		host:  opts.Host,
+		store: opts.Store,
+		catalogCache: enginekit.NewModelCatalogCache(enginekit.ModelCatalogCacheOptions{
+			Store:    opts.Store,
+			StoreKey: ModelCacheStoreKey,
+		}),
 		getSettings:     opts.GetSettings,
 		logger:          opts.Logger,
 		versionByFP:     make(map[string]string),
@@ -99,7 +103,35 @@ func NewDiscoveryService(opts DiscoveryOptions) *DiscoveryService {
 	}
 }
 
-// ProbeCLI 探测本机 codex 二进制位置、指纹与版本；同指纹在非强制模式下复用内存版本缓存。
+// ProtectedDirs 返回最近一次 process.stdio/resolve 下发的受保护目录列表副本。
+func (d *DiscoveryService) ProtectedDirs() []string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if len(d.protectedDirs) == 0 {
+		return nil
+	}
+	return append([]string(nil), d.protectedDirs...)
+}
+
+// PeekCachedCatalog 返回模型目录缓存器当前内存快照（不触发 IO 或探测）。
+func (d *DiscoveryService) PeekCachedCatalog() (enginekit.CatalogSnapshot, bool) {
+	if d.catalogCache == nil {
+		return enginekit.CatalogSnapshot{}, false
+	}
+	return d.catalogCache.Peek()
+}
+
+// InvalidateModelCache 立即失效模型目录缓存（如收到宿主 state.sync store 清理通知）。
+func (d *DiscoveryService) InvalidateModelCache(ctx context.Context) {
+	if d.catalogCache != nil {
+		_ = d.catalogCache.Invalidate(ctx)
+	}
+	d.mu.Lock()
+	d.metaHydrated = false
+	d.mu.Unlock()
+}
+
+// ProbeCLI 探测本机 codex 二进制位置、指纹、受保护目录与版本；非强制模式复用同指纹版本缓存。
 func (d *DiscoveryService) ProbeCLI(ctx context.Context, force bool) (CLIInfo, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -117,8 +149,14 @@ func (d *DiscoveryService) ProbeCLI(ctx context.Context, force bool) (CLIInfo, e
 	if err != nil {
 		return CLIInfo{}, err
 	}
+	protected := enginekit.MergeBlockedRoots(res.ProtectedDirs)
+	if len(protected) > 0 {
+		d.mu.Lock()
+		d.protectedDirs = protected
+		d.mu.Unlock()
+	}
 	if !res.Found {
-		return CLIInfo{Found: false, Error: cliNotFoundError}, nil
+		return CLIInfo{Found: false, ProtectedDirs: protected, Error: cliNotFoundError}, nil
 	}
 
 	if !force && res.Fingerprint != "" {
@@ -127,11 +165,12 @@ func (d *DiscoveryService) ProbeCLI(ctx context.Context, force bool) (CLIInfo, e
 		d.mu.Unlock()
 		if ok {
 			return CLIInfo{
-				Found:       true,
-				Path:        res.Path,
-				Version:     strPtrOrNil(cachedVer),
-				Fingerprint: res.Fingerprint,
-				Platform:    res.Platform,
+				Found:         true,
+				Path:          res.Path,
+				Version:       strPtrOrNil(cachedVer),
+				Fingerprint:   res.Fingerprint,
+				Platform:      res.Platform,
+				ProtectedDirs: protected,
 			}, nil
 		}
 	}
@@ -143,74 +182,73 @@ func (d *DiscoveryService) ProbeCLI(ctx context.Context, force bool) (CLIInfo, e
 		d.mu.Unlock()
 	}
 	return CLIInfo{
-		Found:       true,
-		Path:        res.Path,
-		Version:     strPtrOrNil(ver),
-		Fingerprint: res.Fingerprint,
-		Platform:    res.Platform,
+		Found:         true,
+		Path:          res.Path,
+		Version:       strPtrOrNil(ver),
+		Fingerprint:   res.Fingerprint,
+		Platform:      res.Platform,
+		ProtectedDirs: protected,
 	}, nil
 }
 
-// ListModels 获取 Codex 可用模型目录：优先命中同指纹缓存，失败时降级为空列表返回错误文案不抛致命异常。
-func (d *DiscoveryService) ListModels(ctx context.Context, forceRefresh bool) ListModelsResult {
-	if forceRefresh {
-		d.mu.Lock()
-		d.commandsCached = false
-		d.mu.Unlock()
+// ListModels 获取 Codex 可用模型目录：
+// - forceRefresh=true 时穿透版本与模型缓存并刷新命令缓存；
+// - CLI 未找到、启动失败或 model/list 报错时原样返回真实错误（绝不吞错返回空列表，绝不写正缓存）；
+// - 空模型列表由 enginekit.ModelCatalogCache 保证不写正缓存。
+func (d *DiscoveryService) ListModels(ctx context.Context, forceRefresh bool) (ListModelsResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	cli, err := d.ProbeCLI(ctx, false)
+	if forceRefresh {
+		d.InvalidateCommandsCache()
+	}
+	cli, err := d.ProbeCLI(ctx, forceRefresh)
 	if err != nil {
 		msg := translator.FormatErrorMessage(err)
-		return ListModelsResult{Models: []pluginapi.EngineModel{}, CLI: CLIInfo{Found: false, Error: msg}, Error: msg}
+		return ListModelsResult{CLI: CLIInfo{Found: false, Error: msg}, Error: msg}, err
 	}
 	if !cli.Found {
 		msg := cli.Error
 		if msg == "" {
 			msg = cliNotFoundError
 		}
-		return ListModelsResult{Models: []pluginapi.EngineModel{}, CLI: cli, Error: msg}
-	}
-
-	if !forceRefresh && cli.Fingerprint != "" && d.store != nil {
-		if raw, found, err := d.store.Get(ctx, ModelCacheStoreKey); err == nil && found && len(raw) > 0 {
-			var cached StoredModelCatalogCache
-			if json.Unmarshal(raw, &cached) == nil && cached.Fingerprint == cli.Fingerprint && len(cached.Models) > 0 {
-				d.hydrateModelMeta(cached.ModelMeta, cached.Models, cached.ObservedWindows)
-				models := d.applyObservedWindows(cached.Models)
-				return ListModelsResult{Models: models, FromCache: true, CLI: cli}
-			}
-		}
+		missingErr := pluginapi.NewError(pluginapi.CodeDependencyMissing, msg)
+		return ListModelsResult{CLI: cli, Error: msg}, missingErr
 	}
 
 	d.ensureModelMetaLoaded(ctx)
 	ver := derefStr(cli.Version)
-	if _, err := d.host.EnsureStarted(ctx, ver); err != nil {
-		return ListModelsResult{Models: []pluginapi.EngineModel{}, CLI: cli, Error: translator.FormatErrorMessage(err)}
-	}
-	rawItems, err := d.fetchAllModels(ctx, ver)
+	catRes, err := d.catalogCache.GetOrFetch(ctx, cli.Fingerprint, forceRefresh, func(fctx context.Context) (enginekit.CatalogSnapshot, error) {
+		if _, serr := d.host.EnsureStarted(fctx, ver); serr != nil {
+			return enginekit.CatalogSnapshot{}, serr
+		}
+		rawItems, ferr := d.fetchAllModels(fctx, ver)
+		if ferr != nil {
+			return enginekit.CatalogSnapshot{}, ferr
+		}
+		models := d.applyObservedWindows(MapCodexModelsToEngineModels(rawItems))
+		if len(models) > 0 {
+			modelMeta := buildModelMetaRecord(rawItems)
+			d.hydrateModelMeta(modelMeta, models, nil)
+			d.persistModelMeta(fctx, cli, modelMeta)
+		}
+		return enginekit.CatalogSnapshot{
+			Fingerprint: cli.Fingerprint,
+			Version:     ver,
+			Models:      models,
+			FetchedAtMs: time.Now().UnixMilli(),
+		}, nil
+	})
 	if err != nil {
-		return ListModelsResult{Models: []pluginapi.EngineModel{}, CLI: cli, Error: translator.FormatErrorMessage(err)}
+		msg := translator.FormatErrorMessage(err)
+		return ListModelsResult{CLI: cli, Error: msg}, err
 	}
 
-	models := d.applyObservedWindows(MapCodexModelsToEngineModels(rawItems))
-	modelMeta := buildModelMetaRecord(rawItems)
-	d.hydrateModelMeta(modelMeta, models, nil)
-	observed := d.snapshotObservedWindows()
-
-	if len(models) > 0 && d.store != nil {
-		payload := StoredModelCatalogCache{
-			Fingerprint:     cli.Fingerprint,
-			Version:         cli.Version,
-			CachedAtMs:      time.Now().UnixMilli(),
-			Models:          models,
-			ModelMeta:       modelMeta,
-			ObservedWindows: observed,
-		}
-		if err := d.store.Set(ctx, ModelCacheStoreKey, payload); err != nil && d.logger != nil {
-			d.logger.Warn("Failed to persist codex model catalog cache", "error", err.Error())
-		}
+	models := d.applyObservedWindows(catRes.Snapshot.Models)
+	if models == nil {
+		models = []pluginapi.EngineModel{}
 	}
-	return ListModelsResult{Models: models, FromCache: false, CLI: cli}
+	return ListModelsResult{Models: models, FromCache: catRes.FromCache, CLI: cli}, nil
 }
 
 // ReadRateLimits 手动查询账号配额，遇可恢复 401 token_expired 自动执行一次 account/read({refreshToken:true}) 重试。
@@ -344,7 +382,7 @@ func (d *DiscoveryService) snapshotObservedWindows() map[string]int {
 	return out
 }
 
-// RecordObservedContextWindow 记录运行期实测到的模型上下文窗口并回写模型目录缓存；窗口有新增或变更时返回 true。
+// RecordObservedContextWindow 记录运行期实测到的模型上下文窗口并同步回写 enginekit.ModelCatalogCache 与元信息存储。
 func (d *DiscoveryService) RecordObservedContextWindow(ctx context.Context, modelID string, windowTokens int) bool {
 	id := strings.TrimSpace(modelID)
 	if id == "" || windowTokens <= 0 || windowTokens > 1<<30 {
@@ -361,31 +399,15 @@ func (d *DiscoveryService) RecordObservedContextWindow(ctx context.Context, mode
 		return false
 	}
 	d.observedWindows[id] = windowTokens
-	observedSnap := make(map[string]int, len(d.observedWindows))
-	for k, v := range d.observedWindows {
-		observedSnap[k] = v
+	metaSnap := make(map[string]CachedModelMeta, len(d.modelMetaByID))
+	for k, v := range d.modelMetaByID {
+		metaSnap[k] = v.Clone()
 	}
 	d.mu.Unlock()
 
-	if d.store == nil {
-		return true
+	if d.catalogCache != nil {
+		d.catalogCache.UpdateObservedContextWindow(ctx, id, windowTokens)
 	}
-	raw, found, err := d.store.Get(ctx, ModelCacheStoreKey)
-	if err != nil || !found || len(raw) == 0 {
-		return true
-	}
-	var cached StoredModelCatalogCache
-	if json.Unmarshal(raw, &cached) != nil {
-		return true
-	}
-	cached.ObservedWindows = observedSnap
-	for i := range cached.Models {
-		if strings.TrimSpace(cached.Models[i].ModelID) == id {
-			cached.Models[i].ContextWindow = windowTokens
-		}
-	}
-	if err := d.store.Set(ctx, ModelCacheStoreKey, cached); err != nil && d.logger != nil {
-		d.logger.Warn("Failed to persist observed codex context window", "model", id, "window", windowTokens, "error", err.Error())
-	}
+	d.persistModelMeta(ctx, CLIInfo{}, metaSnap)
 	return true
 }

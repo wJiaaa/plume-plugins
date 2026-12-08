@@ -459,8 +459,8 @@ type anyEventVersionStdio struct {
 	anyList  []func(pluginapi.ProcessStdioEvent)
 }
 
-func (a *anyEventVersionStdio) Resolve(context.Context, pluginsdk.ProcessResolveRequest) (pluginsdk.ProcessResolveResult, error) {
-	return pluginsdk.ProcessResolveResult{Found: true, Path: "/usr/bin/codex", Fingerprint: "fp-race"}, nil
+func (a *anyEventVersionStdio) Resolve(context.Context, pluginsdk.ProcessResolveRequest) (protocol.ResolveResult, error) {
+	return protocol.ResolveResult{Found: true, Path: "/usr/bin/codex", Fingerprint: "fp-race"}, nil
 }
 func (a *anyEventVersionStdio) Spawn(context.Context, pluginsdk.ProcessSpawnRequest) (pluginsdk.ProcessSpawnResult, error) {
 	go func() {

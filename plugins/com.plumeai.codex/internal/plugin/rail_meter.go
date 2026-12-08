@@ -1,4 +1,4 @@
-// rail_meter.go 构建 Codex 侧栏环形配额指示器（rail_meter）原生文档及通用配额/文本清洗辅助函数。
+// rail_meter.go 基于 enginekit.BuildRailMeterDocument 构建 Codex 侧栏手动配额指示器文档及通用配额辅助。
 package plugin
 
 import (
@@ -6,9 +6,8 @@ import (
 	"math"
 	"strings"
 	"time"
-	"unicode"
-	"unicode/utf8"
 
+	"github.com/wJiaaa/plume-plugins/pkg/enginekit"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.codex/internal/protocol"
 	"github.com/wJiaaa/plume/pkg/uischema"
 )
@@ -24,96 +23,85 @@ type RailMeterInput struct {
 	Error        string
 	NowMs        int64
 	IsThirdParty bool
+	Loading      bool
 }
 
-// BuildRailMeterDocument 将账号配额快照映射为 uischema.SlotRailMeter 声明式文档。
+// BuildRailMeterDocument 基于 enginekit.BuildRailMeterDocument 将账号配额快照映射为纯手动刷新的 rail_meter 文档。
 // 第三方提供商、鉴权失效或无有效配额窗口时返回空节点数组以隐藏侧栏指示器。
 func BuildRailMeterDocument(in RailMeterInput) uischema.Document {
 	m := messagesFor(in.Locale)
-	nowMs := in.NowMs
-	if nowMs <= 0 {
-		nowMs = time.Now().UnixMilli()
+	now := time.Now()
+	if in.NowMs > 0 {
+		now = time.UnixMilli(in.NowMs)
 	}
-	base := uischema.Document{
-		SchemaVersion: uischema.SchemaVersion,
-		Slot:          uischema.SlotRailMeter,
-		ID:            RailMeterID,
-		Title:         "Codex CLI",
-		Icon:          "openai",
-		Priority:      10,
+	spec := enginekit.RailMeterSpec{
+		SlotID:          RailMeterID,
+		Title:           "Codex CLI",
+		Icon:            "openai",
+		Priority:        10,
+		Locale:          in.Locale,
+		Now:             now,
+		Loading:         in.Loading,
+		RefreshActionID: enginekit.DefaultRefreshQuotaActionID,
 	}
 	if in.IsThirdParty || in.AuthRequired || in.Snapshot == nil {
-		return base
+		return enginekit.BuildRailMeterDocument(spec).Document
 	}
 
 	snap := in.Snapshot
-	var meters []uischema.Node
+	var windows []enginekit.QuotaWindow
 	// 外环优先承载次窗口（周配额），内环承载主窗口（5 小时配额）。
 	if snap.Secondary != nil && isValidPercent(snap.Secondary.UsedPercent) {
-		meters = append(meters, buildRailProgressNode(m, m.weeklyQuota, snap.Secondary, nowMs))
+		windows = append(windows, toRailQuotaWindow(m, in.Locale, m.weeklyQuota, snap.Secondary, now))
 	}
 	if snap.Primary != nil && isValidPercent(snap.Primary.UsedPercent) {
-		meters = append(meters, buildRailProgressNode(m, m.fiveHourQuota, snap.Primary, nowMs))
+		windows = append(windows, toRailQuotaWindow(m, in.Locale, m.fiveHourQuota, snap.Primary, now))
 	}
-	if len(meters) == 0 {
-		return base
+	if len(windows) == 0 {
+		return enginekit.BuildRailMeterDocument(spec).Document
 	}
-
+	spec.Windows = windows
 	if snap.PlanType != nil {
 		if plan := formatPlanTypeLabel(m, *snap.PlanType); plan != "" {
-			base.Subtitle = SanitizeTooltip(plan)
+			spec.Subtitle = plan
 		}
 	}
-	nodes := make([]uischema.Node, 0, len(meters)+3)
-	nodes = append(nodes, meters...)
-
 	if credits := formatCreditsText(m, snap.Credits); credits != "" {
-		nodes = append(nodes, uischema.Node{
-			Kind:  uischema.NodeKV,
+		spec.SecondaryKVs = []enginekit.KVItem{{
 			Key:   m.extraCreditsKey,
-			Value: SanitizeText(credits),
+			Value: credits,
 			Mono:  true,
-		})
+		}}
 	}
-	if errMsg := strings.TrimSpace(in.Error); errMsg != "" {
-		nodes = append(nodes, uischema.Node{
-			Kind: uischema.NodeCallout,
-			Tone: uischema.ToneWarning,
-			Text: SanitizeText(errMsg),
-		})
-	}
-	nodes = append(nodes, uischema.Node{
-		Kind:  uischema.NodeButton,
-		ID:    "refresh",
-		Label: m.btnRefreshQuota,
-		Style: uischema.StyleGhost,
-	})
-	base.Nodes = nodes
-	return base
+	spec.Error = strings.TrimSpace(in.Error)
+	return enginekit.BuildRailMeterDocument(spec).Document
 }
 
-func buildRailProgressNode(m uiMessages, fallbackLabel string, win *protocol.AccountRateLimitWindow, nowMs int64) uischema.Node {
+func toRailQuotaWindow(m uiMessages, locale, fallbackLabel string, win *protocol.AccountRateLimitWindow, now time.Time) enginekit.QuotaWindow {
 	used := clampPercent(win.UsedPercent)
 	remaining := clampPercent(float64(100 - used))
-	tone := uischema.ToneSuccess
-	if remaining <= 10 {
-		tone = uischema.ToneDanger
-	} else if remaining <= 25 {
-		tone = uischema.ToneWarning
-	}
 	label := formatWindowLabel(m, win.WindowDurationMins, fallbackLabel)
+	resetAt := unixSecToTimePtr(win.ResetsAt)
 	tip := fmt.Sprintf(m.usedAndRemainingFmt, used, remaining)
-	if reset := formatResetCountdown(m, win.ResetsAt, nowMs); reset != "" {
-		tip += " · " + reset
+	if resetAt != nil {
+		if cd := enginekit.FormatResetCountdown(*resetAt, now, locale); cd != "" {
+			tip += " · " + cd
+		}
 	}
-	return uischema.Node{
-		Kind:    uischema.NodeProgress,
-		Label:   SanitizeLabel(label),
-		Value:   float64(remaining),
-		Max:     100,
-		Tone:    tone,
-		Tooltip: SanitizeTooltip(tip),
+	return enginekit.QuotaWindow{
+		Label:            label,
+		RemainingPercent: float64(remaining),
+		ResetAt:          resetAt,
+		Tooltip:          tip,
 	}
+}
+
+func unixSecToTimePtr(sec *float64) *time.Time {
+	if sec == nil || math.IsNaN(*sec) || math.IsInf(*sec, 0) || *sec <= 0 {
+		return nil
+	}
+	t := time.Unix(int64(math.Round(*sec)), 0)
+	return &t
 }
 
 func isValidPercent(v float64) bool {
@@ -121,17 +109,7 @@ func isValidPercent(v float64) bool {
 }
 
 func clampPercent(v float64) int {
-	if math.IsNaN(v) || math.IsInf(v, 0) {
-		return 0
-	}
-	n := int(math.Round(v))
-	if n < 0 {
-		return 0
-	}
-	if n > 100 {
-		return 100
-	}
-	return n
+	return int(math.Round(enginekit.ClampPercent(v)))
 }
 
 // FormatPlanTypeLabel 将 Codex 套餐枚举转为中文可读标签。
@@ -196,38 +174,17 @@ func formatWindowLabel(m uiMessages, mins *float64, fallback string) string {
 	return fmt.Sprintf(m.minsQuotaFmt, v)
 }
 
-// FormatResetCountdown 格式化配额重置倒计时文本。
+// FormatResetCountdown 复用 enginekit.FormatResetCountdown 格式化配额重置倒计时文本。
 func FormatResetCountdown(resetsAtSec *float64, nowMs int64) string {
-	return formatResetCountdown(zhHansMessages, resetsAtSec, nowMs)
-}
-
-func formatResetCountdown(m uiMessages, resetsAtSec *float64, nowMs int64) string {
-	if resetsAtSec == nil || math.IsNaN(*resetsAtSec) || math.IsInf(*resetsAtSec, 0) || *resetsAtSec <= 0 {
+	resetAt := unixSecToTimePtr(resetsAtSec)
+	if resetAt == nil {
 		return ""
 	}
-	diffSec := int64(math.Round((*resetsAtSec*1000 - float64(nowMs)) / 1000.0))
-	if diffSec <= 0 {
-		return m.resetSoon
+	now := time.Now()
+	if nowMs > 0 {
+		now = time.UnixMilli(nowMs)
 	}
-	days := diffSec / 86400
-	hours := (diffSec % 86400) / 3600
-	mins := (diffSec % 3600) / 60
-	if days > 0 {
-		if hours > 0 {
-			return fmt.Sprintf(m.resetDaysHoursFmt, days, hours)
-		}
-		return fmt.Sprintf(m.resetDaysFmt, days)
-	}
-	if hours > 0 {
-		if mins > 0 {
-			return fmt.Sprintf(m.resetHoursMinsFmt, hours, mins)
-		}
-		return fmt.Sprintf(m.resetHoursFmt, hours)
-	}
-	if mins < 1 {
-		mins = 1
-	}
-	return fmt.Sprintf(m.resetMinsFmt, mins)
+	return enginekit.FormatResetCountdown(*resetAt, now, "zh-Hans")
 }
 
 // FormatCreditsText 格式化账号额外余额展示文案。
@@ -251,70 +208,20 @@ func formatCreditsText(m uiMessages, credits *protocol.AccountCreditsSnapshot) s
 	return ""
 }
 
-// SanitizeLabel 清理控制字符并按 uischema.MaxLabelRunes 截断短标签，保证不触发校验失败。
+// SanitizeLabel 复用 enginekit.SanitizeUILabel 清理控制字符并按 MaxLabelRunes 截断。
 func SanitizeLabel(raw string) string {
-	s := sanitizeSingleLine(raw, uischema.MaxLabelRunes)
-	if s == "" {
-		return "-"
-	}
-	return s
+	return enginekit.SanitizeUILabel(raw, "-")
 }
 
-// SanitizeTooltip 清理控制字符并按 uischema.MaxTooltipRunes 截断提示文本。
+// SanitizeTooltip 复用 enginekit.SanitizeUITooltip 清理并截断提示文本。
 func SanitizeTooltip(raw string) string {
-	return sanitizeSingleLine(raw, uischema.MaxTooltipRunes)
+	return enginekit.SanitizeUITooltip(raw)
 }
 
-// SanitizeText 清理除 \n/\t 外的控制字符并按 uischema.MaxTextRunes 截断正文文本。
+// SanitizeText 复用 enginekit.SanitizeUIText 清理正文非法控制字符并截断。
 func SanitizeText(raw string) string {
 	if raw == "" {
 		return ""
 	}
-	raw = strings.ToValidUTF8(raw, "\uFFFD")
-	raw = strings.ReplaceAll(raw, "\r\n", "\n")
-	raw = strings.ReplaceAll(raw, "\r", "\n")
-	var b strings.Builder
-	b.Grow(len(raw))
-	count := 0
-	for _, r := range raw {
-		if r != '\n' && r != '\t' && (r < 0x20 || r == 0x7f || unicode.IsControl(r)) {
-			continue
-		}
-		if count >= uischema.MaxTextRunes-3 {
-			b.WriteString("...")
-			break
-		}
-		b.WriteRune(r)
-		count++
-	}
-	return b.String()
-}
-
-func sanitizeSingleLine(raw string, maxRunes int) string {
-	if raw == "" {
-		return ""
-	}
-	raw = strings.ToValidUTF8(raw, "\uFFFD")
-	var b strings.Builder
-	b.Grow(len(raw))
-	count := 0
-	for _, r := range raw {
-		if r == '\n' || r == '\r' || r == '\t' {
-			r = ' '
-		} else if r < 0x20 || r == 0x7f || unicode.IsControl(r) {
-			continue
-		}
-		if count >= maxRunes-3 {
-			if utf8.RuneCountInString(raw) > maxRunes {
-				b.WriteString("...")
-				break
-			}
-		}
-		if count >= maxRunes {
-			break
-		}
-		b.WriteRune(r)
-		count++
-	}
-	return strings.TrimSpace(b.String())
+	return enginekit.SanitizeUIText(raw, "")
 }

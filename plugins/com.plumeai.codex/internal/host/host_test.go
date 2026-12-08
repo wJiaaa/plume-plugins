@@ -33,8 +33,8 @@ func newMockHostStdio() *mockHostStdio {
 	return &mockHostStdio{handlers: make(map[string][]func(pluginapi.ProcessStdioEvent))}
 }
 
-func (m *mockHostStdio) Resolve(context.Context, pluginsdk.ProcessResolveRequest) (pluginsdk.ProcessResolveResult, error) {
-	return pluginsdk.ProcessResolveResult{Found: true, Path: "/usr/local/bin/codex", Fingerprint: "fp"}, nil
+func (m *mockHostStdio) Resolve(context.Context, pluginsdk.ProcessResolveRequest) (protocol.ResolveResult, error) {
+	return protocol.ResolveResult{Found: true, Path: "/usr/local/bin/codex", Fingerprint: "fp"}, nil
 }
 
 func (m *mockHostStdio) Spawn(_ context.Context, req pluginsdk.ProcessSpawnRequest) (pluginsdk.ProcessSpawnResult, error) {
