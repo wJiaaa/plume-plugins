@@ -1,17 +1,28 @@
-// elicitation.go 实现标准 ACP elicitation/create 表单解析（qN 数值排序、qN_other 折叠、
-// enum/oneOf/anyOf/boolean/number/array 写回）与宿主 human.request 提问桥接。
+// elicitation.go 实现标准 ACP elicitation/create 线协议类型与表单 Schema 解析
+// （qN 数值排序、qN_other 折叠与 enum/oneOf/anyOf/boolean/number/array 响应内容写回）。
 package acpkit
 
 import (
-	"context"
 	"math"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
-
-	"github.com/wJiaaa/plume/pkg/pluginsdk"
 )
+
+// ElicitationRequest 描述入站 elicitation/create 表单征询载荷。
+type ElicitationRequest struct {
+	SessionID       string         `json:"sessionId,omitempty"`
+	Message         string         `json:"message,omitempty"`
+	RequestedSchema map[string]any `json:"requestedSchema,omitempty"`
+	Meta            map[string]any `json:"_meta,omitempty"`
+}
+
+// ElicitationResult 描述回传给 ACP Agent 的表单征询结果。
+type ElicitationResult struct {
+	Action  string         `json:"action"`
+	Content map[string]any `json:"content,omitempty"`
+}
 
 // ElicitationOption 表示表单问题的单个可选项（界面展示 Label，提交写回 Value）。
 type ElicitationOption struct {
@@ -170,14 +181,14 @@ func BuildElicitationContent(questions []ElicitationQuestion, answers map[string
 		}
 		switch q.Type {
 		case "boolean":
-			raw := strings.ToLower(strings.TrimSpace(ans.Choice))
+			raw := normalizeBoolAnswer(ans.Choice)
 			if raw == "" {
-				raw = strings.ToLower(custom)
+				raw = normalizeBoolAnswer(custom)
 			}
 			switch raw {
-			case "true", "yes", "1":
+			case "true":
 				content[q.ID] = true
-			case "false", "no", "0":
+			case "false":
 				content[q.ID] = false
 			}
 		case "integer":
@@ -214,83 +225,16 @@ func BuildElicitationContent(questions []ElicitationQuestion, answers map[string
 	return content
 }
 
-// BridgeElicitation 逐题调用宿主 AskHuman 收集表单输入并构造标准 ElicitationResult。
-func BridgeElicitation(ctx context.Context, actor TurnActor, req ElicitationRequest) ElicitationResult {
-	if actor == nil {
-		return ElicitationResult{Action: "cancel"}
+func normalizeBoolAnswer(val string) string {
+	// i18n-exempt: 兼容用户在表单布尔题中直接键入常见肯定/否定值，非 UI 展示文案。
+	switch strings.ToLower(strings.TrimSpace(val)) {
+	case "true", "yes", "1", "是":
+		return "true"
+	case "false", "no", "0", "否":
+		return "false"
+	default:
+		return strings.TrimSpace(val)
 	}
-	questions := ParseElicitationQuestions(req)
-	if len(questions) == 0 {
-		msg := strings.TrimSpace(req.Message)
-		if msg == "" {
-			return ElicitationResult{Action: "cancel"}
-		}
-		res, err := actor.AskHuman(ctx, pluginsdk.AskHumanRequest{
-			Question:         msg,
-			AllowCustomInput: true,
-			AllowSkip:        true,
-		})
-		if err != nil {
-			return ElicitationResult{Action: "cancel"}
-		}
-		if res.Declined {
-			return ElicitationResult{Action: "decline"}
-		}
-		if !res.Answered || res.Skipped {
-			return ElicitationResult{Action: "cancel"}
-		}
-		return ElicitationResult{Action: "accept", Content: map[string]any{"answer": strings.TrimSpace(res.Answer)}}
-	}
-
-	answers := make(map[string]ElicitationAnswer, len(questions))
-	for _, q := range questions {
-		selMode := ""
-		if len(q.Options) > 0 {
-			if q.MultiSelect {
-				selMode = "multiple"
-			} else {
-				selMode = "single"
-			}
-		}
-		res, err := actor.AskHuman(ctx, pluginsdk.AskHumanRequest{
-			Question:         q.Prompt,
-			Options:          q.Options,
-			SelectionMode:    selMode,
-			AllowCustomInput: q.AllowOther,
-			AllowSkip:        !q.Required,
-		})
-		if err != nil {
-			return ElicitationResult{Action: "cancel"}
-		}
-		if res.Declined {
-			return ElicitationResult{Action: "decline"}
-		}
-		if res.Skipped {
-			if q.Required {
-				return ElicitationResult{Action: "cancel"}
-			}
-			continue
-		}
-		if !res.Answered {
-			return ElicitationResult{Action: "cancel"}
-		}
-		ans := ElicitationAnswer{}
-		if q.MultiSelect {
-			if len(res.Answers) > 0 {
-				ans.Choices = append([]string(nil), res.Answers...)
-			} else if strings.TrimSpace(res.Answer) != "" {
-				ans.Custom = strings.TrimSpace(res.Answer)
-			}
-		} else {
-			if _, matched := q.ResolveChoiceValue(res.Answer); matched {
-				ans.Choice = strings.TrimSpace(res.Answer)
-			} else {
-				ans.Custom = strings.TrimSpace(res.Answer)
-			}
-		}
-		answers[q.ID] = ans
-	}
-	return ElicitationResult{Action: "accept", Content: BuildElicitationContent(questions, answers)}
 }
 
 func collectMultiChoices(q ElicitationQuestion, ans ElicitationAnswer) []string {
@@ -332,8 +276,7 @@ func extractSchemaOptions(prop map[string]any, propType string) []ElicitationOpt
 	var opts []ElicitationOption
 	seen := map[string]bool{}
 	addPair := func(val, label string) {
-		v := strings.TrimSpace(val)
-		l := strings.TrimSpace(label)
+		v, l := strings.TrimSpace(val), strings.TrimSpace(label)
 		if v == "" && l == "" {
 			return
 		}

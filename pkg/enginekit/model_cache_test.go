@@ -151,3 +151,121 @@ func TestModelCatalogCacheConcurrentSingleflightAndForceGeneration(t *testing.T)
 		t.Fatalf("stale singleflight overwrote newer force generation: %+v", snap)
 	}
 }
+
+func TestModelCatalogCacheFirstWaiterCancelPreservesSecondWaiter(t *testing.T) {
+	kv := newMemKV()
+	cache := NewModelCatalogCache(ModelCatalogCacheOptions{
+		Store:        kv,
+		TTL:          5 * time.Minute,
+		FetchTimeout: 5 * time.Second,
+	})
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var fetchCalls atomic.Int32
+	fetchFn := func(fctx context.Context) (CatalogSnapshot, error) {
+		if fetchCalls.Add(1) == 1 {
+			close(started)
+		}
+		select {
+		case <-release:
+			return CatalogSnapshot{
+				Version: "2.0.0",
+				Models:  []pluginapi.EngineModel{{ModelID: "shared-model", Name: "Shared"}},
+			}, nil
+		case <-fctx.Done():
+			return CatalogSnapshot{}, fctx.Err()
+		}
+	}
+
+	ctxA, cancelA := context.WithCancel(context.Background())
+	errChA := make(chan error, 1)
+	go func() {
+		_, err := cache.GetOrFetch(ctxA, "fp-shared", false, fetchFn)
+		errChA <- err
+	}()
+	<-started
+
+	resChB := make(chan CatalogResult, 1)
+	errChB := make(chan error, 1)
+	go func() {
+		res, err := cache.GetOrFetch(context.Background(), "fp-shared", false, fetchFn)
+		resChB <- res
+		errChB <- err
+	}()
+
+	// 等待 waiter B 合并到同一个 singleflight 后再取消首个调用方 A。
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		cache.mu.Lock()
+		f := cache.inflight["fp-shared"]
+		w := 0
+		if f != nil {
+			f.mu.Lock()
+			w = f.waiters
+			f.mu.Unlock()
+		}
+		cache.mu.Unlock()
+		if w == 2 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	cancelA()
+	if errA := <-errChA; !errors.Is(errA, context.Canceled) {
+		t.Fatalf("caller A expected context.Canceled, got %v", errA)
+	}
+	close(release)
+
+	resB := <-resChB
+	errB := <-errChB
+	if errB != nil || len(resB.Snapshot.Models) != 1 || resB.Snapshot.Models[0].ModelID != "shared-model" {
+		t.Fatalf("caller B must survive caller A cancel, got res=%+v err=%v", resB, errB)
+	}
+	if fetchCalls.Load() != 1 {
+		t.Fatalf("expected single shared fetch, got %d", fetchCalls.Load())
+	}
+
+	// EvictMemory 仅清内存缓存，绝不删除 KVStore 持久化数据。
+	cache.EvictMemory()
+	if _, ok := cache.Peek(); ok {
+		t.Fatalf("expected memory cache empty after EvictMemory")
+	}
+	hit, err := cache.GetOrFetch(context.Background(), "fp-shared", false, func(context.Context) (CatalogSnapshot, error) {
+		t.Fatalf("EvictMemory must preserve KVStore entry")
+		return CatalogSnapshot{}, nil
+	})
+	if err != nil || !hit.FromCache || hit.Snapshot.Models[0].ModelID != "shared-model" {
+		t.Fatalf("expected KVStore hit after EvictMemory, got res=%+v err=%v", hit, err)
+	}
+}
+
+func TestModelCatalogCacheCancelsFetchWhenAllWaitersLeave(t *testing.T) {
+	cache := NewModelCatalogCache(ModelCatalogCacheOptions{FetchTimeout: 5 * time.Second})
+	started := make(chan struct{})
+	fetchCanceled := make(chan struct{})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := cache.GetOrFetch(ctx, "fp-all-cancel", false, func(fctx context.Context) (CatalogSnapshot, error) {
+			close(started)
+			<-fctx.Done()
+			close(fetchCanceled)
+			return CatalogSnapshot{}, fctx.Err()
+		})
+		errCh <- err
+	}()
+	<-started
+	cancel()
+
+	if err := <-errCh; !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	select {
+	case <-fetchCanceled:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("expected shared fetch context cancelled once all waiters leave")
+	}
+}

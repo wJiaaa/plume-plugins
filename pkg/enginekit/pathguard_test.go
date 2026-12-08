@@ -9,17 +9,17 @@ import (
 )
 
 func TestNormalizePath(t *testing.T) {
-	got, err := NormalizePath("file:///tmp/demo/../work/a.go")
+	got, err := normalizePath("file:///tmp/demo/../work/a.go")
 	if err != nil {
-		t.Fatalf("NormalizePath file URI failed: %v", err)
+		t.Fatalf("normalizePath file URI failed: %v", err)
 	}
 	if got != "/tmp/work/a.go" {
 		t.Fatalf("got %q, want /tmp/work/a.go", got)
 	}
-	if _, err := NormalizePath("bad\x00path"); err == nil {
+	if _, err := normalizePath("bad\x00path"); err == nil {
 		t.Fatalf("expected NUL byte rejection")
 	}
-	if _, err := NormalizePath("https://example.com/a"); err == nil {
+	if _, err := normalizePath("https://example.com/a"); err == nil {
 		t.Fatalf("expected non-file URL scheme rejection")
 	}
 }

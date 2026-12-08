@@ -358,7 +358,7 @@ func buildModelsSectionNodes(m uiMessages, spec NativeSettingsSpec) []uischema.N
 		}
 		parts := []string{mod.ModelID}
 		if mod.ContextWindow > 0 {
-			parts = append(parts, FormatContextWindow(mod.ContextWindow))
+			parts = append(parts, formatContextWindow(mod.ContextWindow))
 		}
 		if len(mod.ThinkingOptions) > 0 {
 			ids := make([]string, 0, len(mod.ThinkingOptions))

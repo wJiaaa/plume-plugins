@@ -94,10 +94,18 @@ func BuildFileChangedEvent(turnID, sessionID string, diff FileDiff) (pluginapi.E
 	}, nil
 }
 
-// ExtractToolDiffs 从 ACP tool_call / tool_call_update 载荷中提取全部结构化文件 Diff。
-func ExtractToolDiffs(update map[string]any) []FileDiff {
+// ExtractToolDiffs 从 ACP tool_call / tool_call_update 载荷中提取全部结构化文件 Diff，
+// 兼容扁平与嵌套 content 块并在块缺省路径时按序回退 fallbackPaths。
+func ExtractToolDiffs(update map[string]any, fallbackPaths ...string) []FileDiff {
 	if len(update) == 0 {
 		return nil
+	}
+	fallbackPath := ""
+	for _, fp := range fallbackPaths {
+		if trimmed := strings.TrimSpace(fp); trimmed != "" {
+			fallbackPath = trimmed
+			break
+		}
 	}
 	var out []FileDiff
 	extractContent := func(raw any) {
@@ -106,15 +114,23 @@ func ExtractToolDiffs(update map[string]any) []FileDiff {
 			return
 		}
 		for _, item := range items {
-			m, ok := item.(map[string]any)
+			entry, ok := item.(map[string]any)
 			if !ok {
 				continue
 			}
-			t := strings.ToLower(strings.TrimSpace(strFromAny(m["type"])))
-			if t != "diff" {
+			var m map[string]any
+			if strings.EqualFold(strings.TrimSpace(strFromAny(entry["type"])), "diff") {
+				m = entry
+			} else if sub, ok := entry["content"].(map[string]any); ok && strings.EqualFold(strings.TrimSpace(strFromAny(sub["type"])), "diff") {
+				m = sub
+			}
+			if m == nil {
 				continue
 			}
 			p := strings.TrimSpace(firstStringMap(m, "path", "filePath", "file_path"))
+			if p == "" {
+				p = fallbackPath
+			}
 			if p == "" {
 				continue
 			}
@@ -123,20 +139,29 @@ func ExtractToolDiffs(update map[string]any) []FileDiff {
 			fd := FileDiff{Path: p}
 			if hasOld && oldRaw != nil {
 				fd.HasOld = true
-				fd.OldText = strFromAny(oldRaw)
+				fd.OldText = TruncateDiffText(strFromAny(oldRaw), MaxTurnEventDiffBytes)
 			}
 			if hasNew && newRaw != nil {
 				fd.HasNew = true
-				fd.NewText = strFromAny(newRaw)
+				fd.NewText = TruncateDiffText(strFromAny(newRaw), MaxTurnEventDiffBytes)
 			}
 			if del, ok := m["deleted"].(bool); ok && del {
 				fd.Deleted = true
 			}
-			if st := pluginapi.EngineFilePreImageState(strings.TrimSpace(strFromAny(m["preImageState"]))); pluginapi.ValidEngineFilePreImageState(st) {
-				fd.PreImageState = st
-			} else if !fd.HasOld && hasOld && oldRaw == nil && fd.HasNew {
+			explicitState := pluginapi.EngineFilePreImageState(strings.TrimSpace(strFromAny(m["preImageState"])))
+			if !fd.HasOld && !fd.HasNew && !fd.Deleted && !pluginapi.ValidEngineFilePreImageState(explicitState) {
+				continue
+			}
+			switch {
+			case pluginapi.ValidEngineFilePreImageState(explicitState):
+				fd.PreImageState = explicitState
+			case fd.Deleted:
+				fd.PreImageState = pluginapi.EngineFilePreImageDeleted
+			case !fd.HasOld && hasOld && oldRaw == nil && fd.HasNew:
 				// ACP 明确传 oldText: null 且给出 newText，语义为新建文件前像缺失（missing）。
 				fd.PreImageState = pluginapi.EngineFilePreImageMissing
+			default:
+				fd.PreImageState = InferPreImageState(fd)
 			}
 			out = append(out, fd)
 		}

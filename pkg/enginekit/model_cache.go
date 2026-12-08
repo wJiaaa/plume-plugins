@@ -15,6 +15,7 @@ import (
 const (
 	defaultCatalogStoreKey      = "engine_model_catalog"
 	defaultCatalogSchemaVersion = 1
+	defaultCatalogFetchTimeout  = 2 * time.Minute
 )
 
 // CatalogSnapshot 描述可按 CLI 指纹持久化的模型与斜杠命令目录快照。
@@ -30,22 +31,19 @@ type CatalogSnapshot struct {
 // Clone 返回快照的深拷贝，避免并发读写引发切片或嵌套选项数据竞争。
 func (s CatalogSnapshot) Clone() CatalogSnapshot {
 	out := s
+	out.Models = nil
 	if len(s.Models) > 0 {
 		out.Models = make([]pluginapi.EngineModel, len(s.Models))
 		for i, m := range s.Models {
-			cp := m
 			if len(m.ThinkingOptions) > 0 {
-				cp.ThinkingOptions = append([]pluginapi.EngineThinkingOption(nil), m.ThinkingOptions...)
+				m.ThinkingOptions = append([]pluginapi.EngineThinkingOption(nil), m.ThinkingOptions...)
 			}
-			out.Models[i] = cp
+			out.Models[i] = m
 		}
-	} else {
-		out.Models = nil
 	}
+	out.Commands = nil
 	if len(s.Commands) > 0 {
 		out.Commands = append([]pluginapi.EngineSlashCommand(nil), s.Commands...)
-	} else {
-		out.Commands = nil
 	}
 	return out
 }
@@ -56,19 +54,25 @@ type CatalogResult struct {
 	FromCache bool
 }
 
-// ModelCatalogCacheOptions 配置模型目录缓存器的持久化存储、TTL 与时钟源。
+// ModelCatalogCacheOptions 配置模型目录缓存器的持久化存储、TTL、单飞超时上限与时钟源。
 type ModelCatalogCacheOptions struct {
 	Store         KVStore
 	StoreKey      string
 	SchemaVersion int
 	TTL           time.Duration
+	FetchTimeout  time.Duration
 	Now           func() time.Time
 }
 
 type catalogFlight struct {
-	done chan struct{}
-	res  CatalogResult
-	err  error
+	done        chan struct{}
+	res         CatalogResult
+	err         error
+	mu          sync.Mutex
+	waiters     int
+	cancelled   bool
+	fetchCtx    context.Context
+	fetchCancel context.CancelFunc
 }
 
 // ModelCatalogCache 提供内存 + 持久化 KV 两级模型目录缓存：
@@ -80,6 +84,7 @@ type ModelCatalogCache struct {
 	storeKey      string
 	schemaVersion int
 	ttl           time.Duration
+	fetchTimeout  time.Duration
 	now           func() time.Time
 
 	mu       sync.Mutex
@@ -98,6 +103,10 @@ func NewModelCatalogCache(opts ModelCatalogCacheOptions) *ModelCatalogCache {
 	if ver <= 0 {
 		ver = defaultCatalogSchemaVersion
 	}
+	fetchTimeout := opts.FetchTimeout
+	if fetchTimeout <= 0 {
+		fetchTimeout = defaultCatalogFetchTimeout
+	}
 	nowFn := opts.Now
 	if nowFn == nil {
 		nowFn = time.Now
@@ -107,6 +116,7 @@ func NewModelCatalogCache(opts ModelCatalogCacheOptions) *ModelCatalogCache {
 		storeKey:      key,
 		schemaVersion: ver,
 		ttl:           opts.TTL,
+		fetchTimeout:  fetchTimeout,
 		now:           nowFn,
 		inflight:      make(map[string]*catalogFlight),
 	}
@@ -151,12 +161,17 @@ func (c *ModelCatalogCache) Peek() (CatalogSnapshot, bool) {
 	return c.cached.Clone(), true
 }
 
-// Invalidate 立即失效内存缓存（并尽力删除持久化缓存键），迫使下次查询重新拉取。
-func (c *ModelCatalogCache) Invalidate(ctx context.Context) error {
+// EvictMemory 仅清理内存缓存并递增代际号，不删除持久化 KVStore 中的数据（供 state.sync 通知响应使用）。
+func (c *ModelCatalogCache) EvictMemory() {
 	c.mu.Lock()
 	c.gen++
 	c.cached = nil
 	c.mu.Unlock()
+}
+
+// Invalidate 立即失效内存缓存（并尽力删除持久化缓存键），迫使下次查询重新拉取。
+func (c *ModelCatalogCache) Invalidate(ctx context.Context) error {
+	c.EvictMemory()
 	if c.store == nil {
 		return nil
 	}
@@ -237,19 +252,11 @@ func (c *ModelCatalogCache) isSnapshotValid(snap CatalogSnapshot, fp string, now
 	if snap.SchemaVersion != c.schemaVersion || len(snap.Models) == 0 {
 		return false
 	}
-	if fp != "" && snap.Fingerprint != fp {
+	if (fp != "" && snap.Fingerprint != fp) || (fp == "" && c.ttl <= 0) {
 		return false
 	}
-	if fp == "" && c.ttl <= 0 {
+	if c.ttl > 0 && (snap.FetchedAtMs <= 0 || now.Sub(time.UnixMilli(snap.FetchedAtMs)) >= c.ttl) {
 		return false
-	}
-	if c.ttl > 0 {
-		if snap.FetchedAtMs <= 0 {
-			return false
-		}
-		if now.Sub(time.UnixMilli(snap.FetchedAtMs)) >= c.ttl {
-			return false
-		}
 	}
 	return true
 }
@@ -261,17 +268,32 @@ func (c *ModelCatalogCache) fetchCoalesced(
 ) (CatalogResult, error) {
 	c.mu.Lock()
 	if f, ok := c.inflight[fp]; ok {
-		c.mu.Unlock()
-		return waitCatalogFlight(ctx, f)
+		f.mu.Lock()
+		canJoin := !f.cancelled
+		if canJoin {
+			f.waiters++
+		}
+		f.mu.Unlock()
+		if canJoin {
+			c.mu.Unlock()
+			return c.waitCatalogFlight(ctx, fp, f)
+		}
 	}
-	f := &catalogFlight{done: make(chan struct{})}
+	fetchCtx, fetchCancel := context.WithTimeout(context.Background(), c.fetchTimeout)
+	f := &catalogFlight{
+		done:        make(chan struct{}),
+		waiters:     1,
+		fetchCtx:    fetchCtx,
+		fetchCancel: fetchCancel,
+	}
 	gen := c.gen
 	c.inflight[fp] = f
 	c.mu.Unlock()
 
 	go func() {
-		// 使用无取消的派生执行时需尊重首个调用 ctx；若调用方取消则提前结束，不污染后续调用。
-		res, err := c.executeFetchAndStore(ctx, fp, gen, fetch)
+		// 共享单飞上下文与单个调用方解耦：仅当全部等待方离开或达到独立超时上限时才取消。
+		defer f.fetchCancel()
+		res, err := c.executeFetchAndStore(f.fetchCtx, fp, gen, fetch)
 		c.mu.Lock()
 		if c.inflight[fp] == f {
 			delete(c.inflight, fp)
@@ -282,7 +304,7 @@ func (c *ModelCatalogCache) fetchCoalesced(
 		close(f.done)
 	}()
 
-	return waitCatalogFlight(ctx, f)
+	return c.waitCatalogFlight(ctx, fp, f)
 }
 
 func (c *ModelCatalogCache) fetchFresh(
@@ -337,7 +359,7 @@ func (c *ModelCatalogCache) executeFetchAndStore(
 	return CatalogResult{Snapshot: clean, FromCache: false}, nil
 }
 
-func waitCatalogFlight(ctx context.Context, f *catalogFlight) (CatalogResult, error) {
+func (c *ModelCatalogCache) waitCatalogFlight(ctx context.Context, fp string, f *catalogFlight) (CatalogResult, error) {
 	select {
 	case <-f.done:
 		if f.err != nil {
@@ -345,6 +367,27 @@ func waitCatalogFlight(ctx context.Context, f *catalogFlight) (CatalogResult, er
 		}
 		return CatalogResult{Snapshot: f.res.Snapshot.Clone(), FromCache: f.res.FromCache}, nil
 	case <-ctx.Done():
+		c.releaseCatalogWaiter(fp, f)
 		return CatalogResult{}, ctx.Err()
+	}
+}
+
+func (c *ModelCatalogCache) releaseCatalogWaiter(fp string, f *catalogFlight) {
+	var cancelFetch context.CancelFunc
+	c.mu.Lock()
+	f.mu.Lock()
+	f.waiters--
+	if f.waiters <= 0 && !f.cancelled {
+		f.cancelled = true
+		cancelFetch = f.fetchCancel
+	}
+	cancelled := f.cancelled
+	f.mu.Unlock()
+	if cancelled && c.inflight[fp] == f {
+		delete(c.inflight, fp)
+	}
+	c.mu.Unlock()
+	if cancelFetch != nil {
+		cancelFetch()
 	}
 }

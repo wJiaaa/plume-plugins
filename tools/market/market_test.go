@@ -303,3 +303,39 @@ func TestValidateV22ManifestAndPkgModule(t *testing.T) {
 		}
 	}
 }
+
+func TestWriteBuildMetaUsesPerManifestAPIVersion(t *testing.T) {
+	cases := []struct {
+		name string
+		api  pluginapi.VersionRange
+		want string
+	}{
+		{name: "v2.0", api: pluginapi.VersionRange{Major: 2, MinMinor: 0, MaxMinor: 0}, want: "2.0.0"},
+		{name: "v2.1", api: pluginapi.VersionRange{Major: 2, MinMinor: 1, MaxMinor: 1}, want: "2.1.0"},
+		{name: "v2.2", api: pluginapi.VersionRange{Major: 2, MinMinor: 0, MaxMinor: 2}, want: "2.2.0"},
+		{name: "fallback", api: pluginapi.VersionRange{}, want: defaultSDKVersion},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			m := pluginapi.Manifest{
+				API:     tc.api,
+				Runtime: pluginapi.RuntimeNativeBin,
+			}
+			if err := writeBuildMeta(dir, m); err != nil {
+				t.Fatalf("writeBuildMeta: %v", err)
+			}
+			raw, err := os.ReadFile(filepath.Join(dir, "dist", "build.json"))
+			if err != nil {
+				t.Fatalf("read build.json: %v", err)
+			}
+			var meta buildMetaFile
+			if err := json.Unmarshal(raw, &meta); err != nil {
+				t.Fatalf("unmarshal build.json: %v", err)
+			}
+			if meta.SDKVersion != tc.want || meta.Runtime != string(pluginapi.RuntimeNativeBin) {
+				t.Fatalf("unexpected build meta: got %+v want sdkVersion=%q", meta, tc.want)
+			}
+		})
+	}
+}

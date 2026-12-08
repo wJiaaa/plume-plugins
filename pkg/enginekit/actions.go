@@ -150,7 +150,7 @@ func BuildTitlePrompt(userText, assistantText string) string {
 	u := truncateRunesCompact(SanitizeUTF8(userText), maxTitleInputRunes)
 	a := truncateRunesCompact(SanitizeUTF8(assistantText), maxTitleInputRunes)
 	var b strings.Builder
-	b.WriteString("Generate a concise session title (under 20 characters, same language as the user, plain text only, no quotes or punctuation).\n\nUser:\n")
+	b.WriteString("Generate a concise session title (under 20 characters, same language as the user, plain text only, no quotes or punctuation). Do not invoke any tools, read files, or run commands.\n\nUser:\n")
 	b.WriteString(u)
 	if a != "" {
 		b.WriteString("\n\nAssistant:\n")

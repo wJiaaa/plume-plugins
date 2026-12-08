@@ -219,7 +219,7 @@ func packPluginForDist(opts distOptions, workDir string, se SourceEntry) (Regist
 					return RegistryV2Entry{}, err
 				}
 			}
-			if err := writeBuildMeta(tgtStage, string(built.Runtime)); err != nil {
+			if err := writeBuildMeta(tgtStage, built); err != nil {
 				return RegistryV2Entry{}, err
 			}
 			if err := copyOptionalPluginAssets(srcDir, tgtStage); err != nil {
@@ -479,7 +479,7 @@ func copyNodePluginPayload(srcDir, dstDir string, m pluginapi.Manifest) error {
 		if err := copyRegularFile(filepath.Join(srcDir, "dist", "build.json"), filepath.Join(dstDir, "dist", "build.json"), 0o644); err != nil {
 			return err
 		}
-	} else if err := writeBuildMeta(dstDir, string(m.Runtime)); err != nil {
+	} else if err := writeBuildMeta(dstDir, m); err != nil {
 		return err
 	}
 	return copyOptionalPluginAssets(srcDir, dstDir)

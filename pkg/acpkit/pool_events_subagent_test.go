@@ -285,3 +285,90 @@ func TestSubagentTranslatorCoalescingRelayedAndTerminalOrder(t *testing.T) {
 		t.Fatalf("invalid subagent lifecycle: starts=%d done=%v deltaAfterDone=%v events=%v", startCalls, doneSeen, deltaAfterDone, events)
 	}
 }
+
+func TestSharedServerPoolNotificationUnicastIsolation(t *testing.T) {
+	bridge := newMockACPBridge()
+	bridge.onLine = func(procID string, line []byte) {
+		var req struct {
+			ID     int64  `json:"id"`
+			Method string `json:"method"`
+		}
+		if json.Unmarshal(line, &req) != nil || req.ID == 0 {
+			return
+		}
+		if req.Method == "initialize" {
+			resp := fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"result":{"protocolVersion":2,"info":{"name":"srv"}}}`, req.ID)
+			go bridge.emitStdout(procID, []byte(resp+"\n"))
+		}
+	}
+
+	pool, err := NewSharedServerPool(PoolOptions{
+		Bridge:             bridge,
+		DisableIdleTimeout: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.DisposeAll()
+
+	entry, err := pool.Acquire(context.Background(), "prof-iso", LaunchSpec{Binary: "agy"})
+	if err != nil {
+		t.Fatalf("Acquire failed: %v", err)
+	}
+
+	var mu sync.Mutex
+	var gotA, gotB []string
+	unregA, err := pool.RegisterSession("prof-iso", "sess-A", SessionHandlers{
+		OnNotification: func(method string, params json.RawMessage) {
+			mu.Lock()
+			gotA = append(gotA, method+":"+string(params))
+			mu.Unlock()
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unregA()
+
+	unregB, err := pool.RegisterSession("prof-iso", "sess-B", SessionHandlers{
+		OnNotification: func(method string, params json.RawMessage) {
+			mu.Lock()
+			gotB = append(gotB, method+":"+string(params))
+			mu.Unlock()
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unregB()
+
+	// 1. 按 rootSessionId 单播给 sess-A；2. 按 parentSessionId 单播给 sess-B；
+	// 3. 按 sessionId 单播给 sess-A；4. 无法归属与未知会话通知必须丢弃，绝不广播。
+	bridge.emitStdout(entry.ProcID, []byte(
+		`{"jsonrpc":"2.0","method":"antigravity/session/child_update","params":{"rootSessionId":"sess-A","childSessionId":"child-a1","summary":"A-root"}}`+"\n"+
+			`{"jsonrpc":"2.0","method":"antigravity/session/child_update","params":{"parentSessionId":"sess-B","childSessionId":"child-b1","summary":"B-parent"}}`+"\n"+
+			`{"jsonrpc":"2.0","method":"session/child_update","params":{"sessionId":"sess-A","childSessionId":"child-a2","summary":"A-sid"}}`+"\n"+
+			`{"jsonrpc":"2.0","method":"antigravity/session/child_update","params":{"childSessionId":"child-orphan","summary":"NO-TARGET"}}`+"\n"+
+			`{"jsonrpc":"2.0","method":"antigravity/session/child_update","params":{"rootSessionId":"sess-unknown","childSessionId":"child-x","summary":"UNKNOWN"}}`+"\n",
+	))
+
+	waitCond(t, time.Second, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(gotA) == 2 && len(gotB) == 1
+	}, "unicast notifications delivered strictly to owners")
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(gotA) != 2 || !strings.Contains(gotA[0], "A-root") || !strings.Contains(gotA[1], "A-sid") {
+		t.Fatalf("sess-A received unexpected notifications: %v", gotA)
+	}
+	if len(gotB) != 1 || !strings.Contains(gotB[0], "B-parent") {
+		t.Fatalf("sess-B received unexpected notifications: %v", gotB)
+	}
+	for _, msg := range append(append([]string(nil), gotA...), gotB...) {
+		if strings.Contains(msg, "NO-TARGET") || strings.Contains(msg, "UNKNOWN") {
+			t.Fatalf("unattributable notification leaked into active session: %s", msg)
+		}
+	}
+}

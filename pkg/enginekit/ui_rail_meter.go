@@ -219,8 +219,8 @@ func ToneForRemainingPercent(remPct float64) uischema.Tone {
 	}
 }
 
-// FormatContextWindow 格式化上下文窗口 token 数（如 1.0M、200k）。
-func FormatContextWindow(tokens int) string {
+// formatContextWindow 格式化上下文窗口 token 数（如 1.0M、200k）。
+func formatContextWindow(tokens int) string {
 	if tokens >= 1000000 {
 		return fmt.Sprintf("%.1fM", float64(tokens)/1000000.0)
 	}

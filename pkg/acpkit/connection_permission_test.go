@@ -344,6 +344,9 @@ func TestElicitationAndMCPHelpers(t *testing.T) {
 	if res.Action != "accept" || res.Content["q1"] != "prod" || res.Content["q10"] != true {
 		t.Fatalf("unexpected elicitation result: %+v", res)
 	}
+	if len(actor.askReqs) != 3 || actor.askReqs[0].SelectionMode != "single" || actor.askReqs[1].SelectionMode != "multi" {
+		t.Fatalf("expected q1=single and q2=multi selection modes, got %+v", actor.askReqs)
+	}
 	if fmt.Sprint(res.Content["q2"]) != "[api ui]" {
 		t.Fatalf("unexpected multi-select result: %+v", res.Content["q2"])
 	}

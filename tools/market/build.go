@@ -156,7 +156,7 @@ func cmdBuild(args []string) error {
 		if err := writeFileAtomic(filepath.Join(dir, "manifest.json"), rawMan, 0o644); err != nil {
 			return err
 		}
-		if err := writeBuildMeta(dir, string(built.Runtime)); err != nil {
+		if err := writeBuildMeta(dir, built); err != nil {
 			return err
 		}
 		fmt.Printf("OK  built %s (%s)\n", e.ID, strings.Join(targets, ", "))
@@ -216,7 +216,7 @@ func cmdInstall(args []string) error {
 				cleanupStaging()
 				return err
 			}
-			if err := writeBuildMeta(staging, string(built.Runtime)); err != nil {
+			if err := writeBuildMeta(staging, built); err != nil {
 				cleanupStaging()
 				return err
 			}
@@ -334,10 +334,19 @@ func marshalUpdatedManifest(m pluginapi.Manifest) ([]byte, error) {
 	return raw, nil
 }
 
-func writeBuildMeta(dir, rt string) error {
+// sdkVersionForManifest 按各插件 manifest.API（major / maxMinor）推导 dist/build.json 的 sdkVersion，
+// 避免全局默认值升级意外改变未改动历史版本插件的打包内容指纹。
+func sdkVersionForManifest(m pluginapi.Manifest) string {
+	if m.API.Major > 0 {
+		return fmt.Sprintf("%d.%d.0", m.API.Major, m.API.MaxMinor)
+	}
+	return defaultSDKVersion
+}
+
+func writeBuildMeta(dir string, m pluginapi.Manifest) error {
 	raw, err := json.MarshalIndent(buildMetaFile{
-		SDKVersion: defaultSDKVersion,
-		Runtime:    rt,
+		SDKVersion: sdkVersionForManifest(m),
+		Runtime:    string(m.Runtime),
 	}, "", "  ")
 	if err != nil {
 		return err

@@ -1,5 +1,6 @@
-// pool.go 实现构建在 enginekit.ProcessPool 之上的共享 ACP 服务器连接池：
-// 按 profileKey 单飞复用受控子进程、按 sessionId 多路路由通知/权限/征询，并提供建连期有界早期事件 FIFO 回放。
+// pool.go 实现构建在 enginekit.ProcessPool 之上的共享 ACP 服务器连接池与按原生会话 ID 的严格单播路由：
+// 按 profileKey 单飞复用受控子进程、按 sessionId/rootSessionId/parentSessionId 单播投递通知并禁止广播串流、
+// 提供建连期有界早期 session/update FIFO 回放。
 package acpkit
 
 import (
@@ -13,45 +14,7 @@ import (
 	"github.com/wJiaaa/plume-plugins/pkg/enginekit"
 )
 
-const (
-	maxEarlyBufferedSessions  = 16
-	maxEarlyUpdatesPerSession = 64
-	defaultPoolInitTimeout    = 30 * time.Second
-)
-
-// SessionHandlers 描述绑定到共享 ACP 服务器上单个 sessionId 的入站处理器集合。
-type SessionHandlers struct {
-	OnSessionUpdate func(update RawSessionUpdate)
-	OnPermission    func(ctx context.Context, req PermissionRequest) PermissionOutcome
-	OnElicitation   func(ctx context.Context, req ElicitationRequest) ElicitationResult
-	OnNotification  func(method string, params json.RawMessage)
-	OnClose         func(CloseInfo)
-}
-
-// PoolOptions 配置 SharedServerPool。
-type PoolOptions struct {
-	Bridge              enginekit.StdioBridge
-	Dialect             Dialect
-	ClientInfo          ClientInfo
-	MaxConcurrentStarts int
-	IdleTimeout         time.Duration
-	DisableIdleTimeout  bool
-	GracefulStopWait    time.Duration
-	InitTimeout         time.Duration
-	MaxNDJSONLineBytes  int
-	OnStderr            func(profileKey, chunk string)
-	OnProtocolError     func(profileKey string, err error, rawLine string)
-	OnRetire            func(profileKey, reason string)
-}
-
-// SharedServerEntry 暴露已初始化共享 ACP 连接与底层进程句柄的只读视图。
-type SharedServerEntry struct {
-	ProfileKey string
-	ProcID     string
-	TempDir    string
-	Conn       *Connection
-	InitResult InitializeResult
-}
+const defaultPoolInitTimeout = 30 * time.Second
 
 type sessionSlot struct {
 	handlers  SessionHandlers
@@ -64,14 +27,13 @@ type serverState struct {
 	conn       *Connection
 	initResult InitializeResult
 
-	mu           sync.Mutex
-	retired      bool
-	sessions     map[string]*sessionSlot
-	earlyUpdates map[string][]RawSessionUpdate
-	earlyOrder   []string
+	mu       sync.Mutex
+	retired  bool
+	sessions map[string]*sessionSlot
+	early    earlyUpdateBuffer
 }
 
-// SharedServerPool 基于 enginekit.ProcessPool 管理长驻 ACP 子进程与按 sessionId 路由。
+// SharedServerPool 基于 enginekit.ProcessPool 管理长驻 ACP 子进程与按原生会话 ID 单播路由。
 type SharedServerPool struct {
 	bridge      enginekit.StdioBridge
 	procPool    *enginekit.ProcessPool
@@ -128,61 +90,8 @@ func (p *SharedServerPool) Acquire(ctx context.Context, profileKey string, spec 
 		return nil, errors.New("acpkit.SharedServerPool.Acquire requires profileKey")
 	}
 	spec.CWDMode = "isolated-empty"
-	spawnReq := spec.ToSpawnRequest()
-
-	handle, err := p.procPool.Acquire(ctx, profileKey, spawnReq, func(initCtx context.Context, h *enginekit.ProcessHandle) (any, error) {
-		st := &serverState{
-			profileKey: profileKey,
-			sessions:   make(map[string]*sessionSlot),
-		}
-		rpcClient, err := NewRPCClient(RPCClientOptions{
-			Bridge:       p.bridge,
-			ProcID:       h.ProcID,
-			MaxLineBytes: p.maxLine,
-			OnStderr: func(chunk string) {
-				if p.onStderr != nil {
-					p.onStderr(profileKey, chunk)
-				}
-			},
-			OnProtocolError: func(perr error, raw string) {
-				if p.onProtoErr != nil {
-					p.onProtoErr(profileKey, perr, raw)
-				}
-			},
-			OnClose: func(info CloseInfo) {
-				p.handleServerClosed(st, h.ProcID, info)
-			},
-		})
-		if err != nil {
-			return nil, err
-		}
-		conn, err := NewConnection(ConnectionOptions{
-			RPC:        rpcClient,
-			Dialect:    p.dialect,
-			ClientInfo: p.clientInfo,
-			Handlers: ConnectionHandlers{
-				OnSessionUpdate: func(sid string, upd RawSessionUpdate) { st.dispatchSessionUpdate(sid, upd) },
-				OnPermission: func(pctx context.Context, req PermissionRequest) PermissionOutcome {
-					return st.dispatchPermission(pctx, req)
-				},
-				OnElicitation: func(ectx context.Context, req ElicitationRequest) ElicitationResult {
-					return st.dispatchElicitation(ectx, req)
-				},
-				OnNotification: func(method string, params json.RawMessage) { st.dispatchNotification(method, params) },
-			},
-		})
-		if err != nil {
-			rpcClient.Dispose("connection_init_failed", err)
-			return nil, err
-		}
-		st.conn = conn
-		res, err := conn.Initialize(initCtx, p.initTimeout)
-		if err != nil {
-			conn.Dispose("initialize_failed", err)
-			return nil, err
-		}
-		st.initResult = res
-		return st, nil
+	handle, err := p.procPool.Acquire(ctx, profileKey, spec.ToSpawnRequest(), func(initCtx context.Context, h *enginekit.ProcessHandle) (any, error) {
+		return p.initServerState(initCtx, profileKey, h)
 	})
 	if err != nil {
 		return nil, err
@@ -191,13 +100,53 @@ func (p *SharedServerPool) Acquire(ctx context.Context, profileKey string, spec 
 	if !ok || st == nil {
 		return nil, fmt.Errorf("acpkit.SharedServerPool: missing server state for %q", profileKey)
 	}
-	return &SharedServerEntry{
-		ProfileKey: profileKey,
-		ProcID:     handle.ProcID,
-		TempDir:    handle.TempDir,
-		Conn:       st.conn,
-		InitResult: st.initResult,
-	}, nil
+	return newSharedEntry(profileKey, handle, st), nil
+}
+
+func (p *SharedServerPool) initServerState(initCtx context.Context, profileKey string, h *enginekit.ProcessHandle) (*serverState, error) {
+	st := &serverState{profileKey: profileKey, sessions: make(map[string]*sessionSlot)}
+	rpcClient, err := NewRPCClient(RPCClientOptions{
+		Bridge:       p.bridge,
+		ProcID:       h.ProcID,
+		MaxLineBytes: p.maxLine,
+		OnStderr: func(chunk string) {
+			if p.onStderr != nil {
+				p.onStderr(profileKey, chunk)
+			}
+		},
+		OnProtocolError: func(perr error, raw string) {
+			if p.onProtoErr != nil {
+				p.onProtoErr(profileKey, perr, raw)
+			}
+		},
+		OnClose: func(info CloseInfo) { p.handleServerClosed(st, h.ProcID, info) },
+	})
+	if err != nil {
+		return nil, err
+	}
+	conn, err := NewConnection(ConnectionOptions{
+		RPC:        rpcClient,
+		Dialect:    p.dialect,
+		ClientInfo: p.clientInfo,
+		Handlers: ConnectionHandlers{
+			OnSessionUpdate: st.dispatchSessionUpdate,
+			OnPermission:    st.dispatchPermission,
+			OnElicitation:   st.dispatchElicitation,
+			OnNotification:  st.dispatchNotification,
+		},
+	})
+	if err != nil {
+		rpcClient.Dispose("connection_init_failed", err)
+		return nil, err
+	}
+	st.conn = conn
+	res, err := conn.Initialize(initCtx, p.initTimeout)
+	if err != nil {
+		conn.Dispose("initialize_failed", err)
+		return nil, err
+	}
+	st.initResult = res
+	return st, nil
 }
 
 // BeginSessionSetup 在调用 session/new 前持有进程池租约，防止建连窗口触发空闲回收。
@@ -210,13 +159,9 @@ func (p *SharedServerPool) RegisterSession(profileKey, sessionID string, handler
 	if sessionID == "" {
 		return nil, errors.New("acpkit.SharedServerPool.RegisterSession requires sessionID")
 	}
-	handle := p.procPool.Get(profileKey)
-	if handle == nil {
-		return nil, fmt.Errorf("acpkit.SharedServerPool: no active server for %q", profileKey)
-	}
-	st, _ := handle.Meta.(*serverState)
+	_, st := p.activeState(profileKey)
 	if st == nil {
-		return nil, fmt.Errorf("acpkit.SharedServerPool: invalid server state for %q", profileKey)
+		return nil, fmt.Errorf("acpkit.SharedServerPool: no active server for %q", profileKey)
 	}
 	releaseLease, err := p.procPool.AcquireLease(profileKey)
 	if err != nil {
@@ -231,7 +176,7 @@ func (p *SharedServerPool) RegisterSession(profileKey, sessionID string, handler
 		return nil, fmt.Errorf("acpkit.SharedServerPool: server for %q already retired", profileKey)
 	}
 	st.sessions[sessionID] = slot
-	early := st.popEarlyUpdatesLocked(sessionID)
+	early := st.early.pop(sessionID)
 	if len(early) > 0 && handlers.OnSessionUpdate != nil {
 		slot.replaying = true
 	}
@@ -256,21 +201,11 @@ func (p *SharedServerPool) RegisterSession(profileKey, sessionID string, handler
 
 // Get 返回指定 profileKey 当前活跃的共享连接条目；不存在返回 nil。
 func (p *SharedServerPool) Get(profileKey string) *SharedServerEntry {
-	handle := p.procPool.Get(profileKey)
-	if handle == nil {
-		return nil
-	}
-	st, _ := handle.Meta.(*serverState)
+	handle, st := p.activeState(profileKey)
 	if st == nil || st.conn.IsClosed() {
 		return nil
 	}
-	return &SharedServerEntry{
-		ProfileKey: profileKey,
-		ProcID:     handle.ProcID,
-		TempDir:    handle.TempDir,
-		Conn:       st.conn,
-		InitResult: st.initResult,
-	}
+	return newSharedEntry(profileKey, handle, st)
 }
 
 // Size 返回当前池中活跃的共享 ACP 服务器数量。
@@ -278,11 +213,7 @@ func (p *SharedServerPool) Size() int { return p.procPool.Size() }
 
 // ActiveSessionCount 返回指定 profileKey 当前已注册的活跃会话数。
 func (p *SharedServerPool) ActiveSessionCount(profileKey string) int {
-	handle := p.procPool.Get(profileKey)
-	if handle == nil {
-		return 0
-	}
-	st, _ := handle.Meta.(*serverState)
+	_, st := p.activeState(profileKey)
 	if st == nil {
 		return 0
 	}
@@ -296,6 +227,25 @@ func (p *SharedServerPool) Retire(profileKey, reason string) { p.procPool.Retire
 
 // DisposeAll 关闭整个共享连接池并回收全部底层受控子进程。
 func (p *SharedServerPool) DisposeAll() { p.procPool.DisposeAll() }
+
+func (p *SharedServerPool) activeState(profileKey string) (*enginekit.ProcessHandle, *serverState) {
+	handle := p.procPool.Get(profileKey)
+	if handle == nil {
+		return nil, nil
+	}
+	st, _ := handle.Meta.(*serverState)
+	return handle, st
+}
+
+func newSharedEntry(profileKey string, h *enginekit.ProcessHandle, st *serverState) *SharedServerEntry {
+	return &SharedServerEntry{
+		ProfileKey: profileKey,
+		ProcID:     h.ProcID,
+		TempDir:    h.TempDir,
+		Conn:       st.conn,
+		InitResult: st.initResult,
+	}
+}
 
 func (p *SharedServerPool) handleProcessRetire(handle *enginekit.ProcessHandle, reason string) {
 	if st, ok := handle.Meta.(*serverState); ok && st != nil {
@@ -316,4 +266,128 @@ func (p *SharedServerPool) handleServerClosed(st *serverState, procID string, in
 		st.conn.NotifyClosed(info)
 	}
 	p.procPool.NotifyExited(st.profileKey, procID, info.Reason, info.Err)
+}
+
+func (s *serverState) markRetiredAndNotify(info CloseInfo) {
+	s.mu.Lock()
+	if s.retired {
+		s.mu.Unlock()
+		return
+	}
+	s.retired = true
+	cbs := make([]func(CloseInfo), 0, len(s.sessions))
+	for _, slot := range s.sessions {
+		if slot.handlers.OnClose != nil {
+			cbs = append(cbs, slot.handlers.OnClose)
+		}
+	}
+	s.sessions = make(map[string]*sessionSlot)
+	s.early.clear()
+	s.mu.Unlock()
+	for _, fn := range cbs {
+		fn(info)
+	}
+}
+
+func (s *serverState) dispatchSessionUpdate(sessionID string, update RawSessionUpdate) {
+	s.mu.Lock()
+	if s.retired {
+		s.mu.Unlock()
+		return
+	}
+	slot := s.sessions[sessionID]
+	if slot == nil {
+		if sessionID != "" {
+			s.early.push(sessionID, update)
+		}
+		s.mu.Unlock()
+		return
+	}
+	if slot.replaying {
+		slot.pending = append(slot.pending, update)
+		s.mu.Unlock()
+		return
+	}
+	fn := slot.handlers.OnSessionUpdate
+	s.mu.Unlock()
+	if fn != nil {
+		fn(update)
+	}
+}
+
+func (s *serverState) dispatchPermission(ctx context.Context, req PermissionRequest) PermissionOutcome {
+	s.mu.Lock()
+	var fn func(context.Context, PermissionRequest) PermissionOutcome
+	if slot := s.sessions[req.SessionID]; slot != nil {
+		fn = slot.handlers.OnPermission
+	}
+	s.mu.Unlock()
+	if fn == nil {
+		return PermissionOutcome{Outcome: "cancelled"}
+	}
+	return fn(ctx, req)
+}
+
+func (s *serverState) dispatchElicitation(ctx context.Context, req ElicitationRequest) ElicitationResult {
+	s.mu.Lock()
+	var fn func(context.Context, ElicitationRequest) ElicitationResult
+	if slot := s.sessions[req.SessionID]; slot != nil {
+		fn = slot.handlers.OnElicitation
+	} else if req.SessionID == "" && len(s.sessions) == 1 {
+		for _, only := range s.sessions {
+			fn = only.handlers.OnElicitation
+		}
+	}
+	s.mu.Unlock()
+	if fn == nil {
+		return ElicitationResult{Action: "cancel"}
+	}
+	return fn(ctx, req)
+}
+
+// dispatchNotification 严格按 rootSessionId -> parentSessionId -> sessionId 单播投递通知，
+// 严禁向共享池内其他会话广播，无法归属或未注册会话的通知直接丢弃。
+func (s *serverState) dispatchNotification(method string, params json.RawMessage) {
+	var obj map[string]any
+	if len(params) == 0 || json.Unmarshal(params, &obj) != nil {
+		return
+	}
+	target := firstStringMap(obj, "rootSessionId", "parentSessionId", "sessionId")
+	if target == "" {
+		return
+	}
+	s.mu.Lock()
+	if s.retired {
+		s.mu.Unlock()
+		return
+	}
+	var fn func(string, json.RawMessage)
+	if slot := s.sessions[target]; slot != nil {
+		fn = slot.handlers.OnNotification
+	}
+	s.mu.Unlock()
+	if fn != nil {
+		fn(method, params)
+	}
+}
+
+func (s *serverState) replaySlotUpdates(slot *sessionSlot, batch []RawSessionUpdate) {
+	fn := slot.handlers.OnSessionUpdate
+	for {
+		if fn != nil {
+			for _, upd := range batch {
+				fn(upd)
+			}
+		}
+		s.mu.Lock()
+		if len(slot.pending) == 0 || s.retired {
+			slot.pending = nil
+			slot.replaying = false
+			s.mu.Unlock()
+			return
+		}
+		batch = slot.pending
+		slot.pending = nil
+		s.mu.Unlock()
+	}
 }

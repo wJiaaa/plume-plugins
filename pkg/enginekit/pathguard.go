@@ -27,8 +27,8 @@ type PathAuditResult struct {
 	Reasons            []string
 }
 
-// NormalizePath 归一化待校验路径：拒绝 NUL、解包 file:// URI、展开 ~ 前缀并统一斜杠与相对折叠。
-func NormalizePath(raw string) (string, error) {
+// normalizePath 归一化待校验路径：拒绝 NUL、解包 file:// URI、展开 ~ 前缀并统一斜杠与相对折叠。
+func normalizePath(raw string) (string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return "", errors.New("path is empty")
@@ -156,7 +156,7 @@ func CheckApprovalPaths(workspaceCWD string, paths []string, extraBlockedRoots [
 	}
 
 	for _, raw := range paths {
-		norm, err := NormalizePath(raw)
+		norm, err := normalizePath(raw)
 		if err != nil {
 			res.AllWithinWorkspace = false
 			res.InvalidPaths = append(res.InvalidPaths, raw)

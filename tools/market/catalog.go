@@ -13,7 +13,7 @@ import (
 const (
 	registryVersionV2 = 2
 	protocolVersionV2 = 2
-	defaultSDKVersion = "2.2.0"
+	defaultSDKVersion = "2.0.0"
 	maxIconBytes      = 256 * 1024
 )
 

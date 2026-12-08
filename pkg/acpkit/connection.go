@@ -1,5 +1,4 @@
-// connection.go 实现 ACP v1/v2 协议连接状态机、入站安全闸（禁用 fs/terminal 反向回调）、
-// 会话建立/恢复/加载/分叉/关闭、有序配置项下发与取消宽限等待。
+// connection.go 实现 ACP v1/v2 协议连接状态机、initialize 握手、入站安全闸（禁用 fs/terminal 反向回调）与取消宽限等待。
 package acpkit
 
 import (
@@ -24,8 +23,7 @@ const (
 	CancelGraceDuration = 15 * time.Second
 )
 
-// DefaultClientCapabilities 返回标准安全客户端能力：显式禁用本地文件系统与终端回调，仅启用表单征询。
-func DefaultClientCapabilities() ClientCapabilities {
+func defaultClientCapabilities() ClientCapabilities {
 	return ClientCapabilities{
 		FS:          ClientFSCapabilities{ReadTextFile: false, WriteTextFile: false},
 		Terminal:    false,
@@ -160,7 +158,7 @@ func (c *Connection) Initialize(ctx context.Context, timeout time.Duration) (Ini
 	params := InitializeParams{
 		ProtocolVersion:    2,
 		ClientInfo:         c.clientInfo,
-		ClientCapabilities: DefaultClientCapabilities(),
+		ClientCapabilities: defaultClientCapabilities(),
 	}
 	raw, err := c.rpc.Request(ctx, "initialize", params, timeout)
 	if err != nil {
@@ -228,107 +226,33 @@ func (c *Connection) hasSessionCapability(name string) bool {
 	return val == true || isJSONMap(val)
 }
 
-// SessionNew 创建新的远端 ACP 会话。
-func (c *Connection) SessionNew(ctx context.Context, params SessionNewParams, timeout time.Duration) (SessionNewResult, error) {
-	if params.MCPServers == nil {
-		params.MCPServers = []HTTPMCPServer{}
+// CancelWithGrace 发送 session/cancel 并在宽限期内等待回合收敛；收敛返回 true，超时返回 false。
+func (c *Connection) CancelWithGrace(ctx context.Context, sessionID string, turnDone <-chan struct{}, grace time.Duration) bool {
+	if grace <= 0 {
+		grace = CancelGraceDuration
 	}
-	return c.callSessionResult(ctx, "session/new", params, timeout)
-}
-
-// SessionResume 恢复已有远端 ACP 会话。
-func (c *Connection) SessionResume(ctx context.Context, params SessionResumeParams, timeout time.Duration) (SessionNewResult, error) {
-	if params.MCPServers == nil {
-		params.MCPServers = []HTTPMCPServer{}
+	cancelCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	// 取消通知属 best-effort，发送失败后仍按宽限等待确认回合状态。
+	_ = c.SessionCancel(cancelCtx, sessionID)
+	if turnDone == nil {
+		return true
 	}
-	return c.callSessionResult(ctx, "session/resume", params, timeout)
-}
-
-// SessionLoad 加载已有远端 ACP 会话历史。
-func (c *Connection) SessionLoad(ctx context.Context, params SessionResumeParams, timeout time.Duration) (SessionNewResult, error) {
-	if params.MCPServers == nil {
-		params.MCPServers = []HTTPMCPServer{}
-	}
-	return c.callSessionResult(ctx, "session/load", params, timeout)
-}
-
-// SessionFork 从指定远端会话分叉新会话。
-func (c *Connection) SessionFork(ctx context.Context, params SessionForkRequest, timeout time.Duration) (SessionNewResult, error) {
-	if params.MCPServers == nil {
-		params.MCPServers = []HTTPMCPServer{}
-	}
-	return c.callSessionResult(ctx, "session/fork", params, timeout)
-}
-
-func (c *Connection) callSessionResult(ctx context.Context, method string, params any, timeout time.Duration) (SessionNewResult, error) {
-	raw, err := c.rpc.Request(ctx, method, params, timeout)
-	if err != nil {
-		return SessionNewResult{}, err
-	}
-	var res SessionNewResult
-	if len(raw) > 0 {
-		if err := json.Unmarshal(raw, &res); err != nil {
-			return SessionNewResult{}, fmt.Errorf("failed to decode ACP %s result: %w", method, err)
+	t := time.NewTimer(grace)
+	defer t.Stop()
+	select {
+	case <-turnDone:
+		return true
+	case <-t.C:
+		return false
+	case <-ctx.Done():
+		select {
+		case <-turnDone:
+			return true
+		default:
+			return false
 		}
 	}
-	return res, nil
-}
-
-// SessionClose 显式关闭指定远端会话。
-func (c *Connection) SessionClose(ctx context.Context, sessionID string, timeout time.Duration) error {
-	_, err := c.rpc.Request(ctx, "session/close", map[string]any{"sessionId": sessionID}, timeout)
-	return err
-}
-
-// SessionSetMode 设置远端会话权限模式。
-func (c *Connection) SessionSetMode(ctx context.Context, sessionID, modeID string, timeout time.Duration) error {
-	_, err := c.rpc.Request(ctx, "session/set_mode", map[string]any{
-		"sessionId": sessionID,
-		"modeId":    modeID,
-	}, timeout)
-	return err
-}
-
-// SessionSetConfigOption 设置单个会话配置项并返回远端回传的最新配置快照。
-func (c *Connection) SessionSetConfigOption(ctx context.Context, sessionID, configID, value string, timeout time.Duration) ([]ConfigOption, error) {
-	raw, err := c.rpc.Request(ctx, "session/set_config_option", map[string]any{
-		"sessionId": sessionID,
-		"configId":  configID,
-		"value":     value,
-	}, timeout)
-	if err != nil {
-		return nil, err
-	}
-	var resp struct {
-		ConfigOptions []ConfigOption `json:"configOptions,omitempty"`
-	}
-	if len(raw) > 0 && json.Unmarshal(raw, &resp) == nil {
-		return resp.ConfigOptions, nil
-	}
-	return nil, nil
-}
-
-// SessionPrompt 向远端会话发起单回合推理请求。
-func (c *Connection) SessionPrompt(ctx context.Context, sessionID string, prompt []ContentBlock, timeout time.Duration) (PromptResult, error) {
-	raw, err := c.rpc.Request(ctx, "session/prompt", map[string]any{
-		"sessionId": sessionID,
-		"prompt":    prompt,
-	}, timeout)
-	if err != nil {
-		return PromptResult{}, err
-	}
-	var res PromptResult
-	if len(raw) > 0 {
-		if err := json.Unmarshal(raw, &res); err != nil {
-			return PromptResult{}, fmt.Errorf("failed to decode ACP session/prompt result: %w", err)
-		}
-	}
-	return res, nil
-}
-
-// SessionCancel 向远端会话发送单向取消通知。
-func (c *Connection) SessionCancel(ctx context.Context, sessionID string) error {
-	return c.rpc.Notify(ctx, "session/cancel", map[string]any{"sessionId": sessionID})
 }
 
 // Dispose 主动关闭协议连接与底层 JSON-RPC 传输。
@@ -337,4 +261,126 @@ func (c *Connection) Dispose(reason string, err error) {
 	c.state = ConnStateClosed
 	c.mu.Unlock()
 	c.rpc.Dispose(reason, err)
+}
+
+func (c *Connection) handleInboundRequest(ctx context.Context, method string, params json.RawMessage) (any, error) {
+	c.mu.RLock()
+	h := c.handlers
+	c.mu.RUnlock()
+
+	switch method {
+	case "session/request_permission":
+		var req PermissionRequest
+		if len(params) == 0 || json.Unmarshal(params, &req) != nil {
+			return nil, &RPCError{Code: JSONRPCInvalidParams, Message: "session/request_permission params must be an object"}
+		}
+		if h.OnPermission == nil {
+			return map[string]any{"outcome": PermissionOutcome{Outcome: "cancelled"}}, nil
+		}
+		return map[string]any{"outcome": normalizePermissionOutcome(req.Options, h.OnPermission(ctx, req))}, nil
+
+	case "elicitation/create", "session/elicitation", "_session/elicitation":
+		var req ElicitationRequest
+		if len(params) == 0 || json.Unmarshal(params, &req) != nil {
+			return nil, &RPCError{Code: JSONRPCInvalidParams, Message: method + " params must be an object"}
+		}
+		if h.OnElicitation == nil {
+			return ElicitationResult{Action: "cancel"}, nil
+		}
+		return normalizeElicitationResult(h.OnElicitation(ctx, req)), nil
+
+	default:
+		// 显式拦截 fs/*、terminal/* 及所有未声明反向调用，确保零越权回调面。
+		return nil, &RPCError{Code: JSONRPCMethodNotFound, Message: "Method not found: " + method}
+	}
+}
+
+func (c *Connection) handleInboundNotification(method string, params json.RawMessage) {
+	c.mu.RLock()
+	h := c.handlers
+	c.mu.RUnlock()
+	if method == "session/update" {
+		var body map[string]any
+		if len(params) == 0 || json.Unmarshal(params, &body) != nil {
+			return
+		}
+		sessionID, _ := body["sessionId"].(string)
+		update := body
+		if nested, ok := body["update"].(map[string]any); ok {
+			update = nested
+		}
+		if h.OnSessionUpdate != nil {
+			h.OnSessionUpdate(sessionID, update)
+		}
+		return
+	}
+	if h.OnNotification != nil {
+		h.OnNotification(method, params)
+	}
+}
+
+func normalizePermissionOutcome(options []PermissionOption, raw PermissionOutcome) PermissionOutcome {
+	if raw.Outcome == "selected" && raw.OptionID != "" {
+		return ValidateSelectedOption(options, raw.OptionID)
+	}
+	return PermissionOutcome{Outcome: "cancelled"}
+}
+
+func normalizeElicitationResult(res ElicitationResult) ElicitationResult {
+	switch res.Action {
+	case "accept":
+		return ElicitationResult{Action: "accept", Content: res.Content}
+	case "decline", "cancel":
+		return ElicitationResult{Action: res.Action}
+	default:
+		return ElicitationResult{Action: "cancel"}
+	}
+}
+
+const (
+	maxEarlyBufferedSessions  = 16
+	maxEarlyUpdatesPerSession = 64
+)
+
+type earlyUpdateBuffer struct {
+	updates map[string][]RawSessionUpdate
+	order   []string
+}
+
+func (b *earlyUpdateBuffer) push(sessionID string, update RawSessionUpdate) {
+	if b.updates == nil {
+		b.updates = make(map[string][]RawSessionUpdate)
+	}
+	list, exists := b.updates[sessionID]
+	if !exists {
+		for len(b.order) >= maxEarlyBufferedSessions {
+			delete(b.updates, b.order[0])
+			b.order = b.order[1:]
+		}
+		b.order = append(b.order, sessionID)
+	}
+	if len(list) >= maxEarlyUpdatesPerSession {
+		return
+	}
+	b.updates[sessionID] = append(list, update)
+}
+
+func (b *earlyUpdateBuffer) pop(sessionID string) []RawSessionUpdate {
+	list := b.updates[sessionID]
+	if len(list) == 0 {
+		return nil
+	}
+	delete(b.updates, sessionID)
+	for i, id := range b.order {
+		if id == sessionID {
+			b.order = append(b.order[:i], b.order[i+1:]...)
+			break
+		}
+	}
+	return list
+}
+
+func (b *earlyUpdateBuffer) clear() {
+	b.updates = nil
+	b.order = nil
 }

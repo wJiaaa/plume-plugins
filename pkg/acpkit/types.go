@@ -7,8 +7,11 @@
 package acpkit
 
 import (
+	"context"
 	"encoding/json"
+	"time"
 
+	"github.com/wJiaaa/plume-plugins/pkg/enginekit"
 	"github.com/wJiaaa/plume/pkg/pluginsdk"
 )
 
@@ -269,20 +272,6 @@ type PermissionOutcome struct {
 	OptionID string `json:"optionId,omitempty"`
 }
 
-// ElicitationRequest 描述入站 elicitation/create 表单征询载荷。
-type ElicitationRequest struct {
-	SessionID       string         `json:"sessionId,omitempty"`
-	Message         string         `json:"message,omitempty"`
-	RequestedSchema map[string]any `json:"requestedSchema,omitempty"`
-	Meta            map[string]any `json:"_meta,omitempty"`
-}
-
-// ElicitationResult 描述回传给 ACP Agent 的表单征询结果。
-type ElicitationResult struct {
-	Action  string         `json:"action"`
-	Content map[string]any `json:"content,omitempty"`
-}
-
 // PromptUsage 描述 session/prompt 终态用量汇总。
 type PromptUsage struct {
 	InputTokens      int `json:"inputTokens,omitempty"`
@@ -351,3 +340,37 @@ func (s LaunchSpec) ToSpawnRequest() pluginsdk.ProcessSpawnRequest {
 
 // RawSessionUpdate 表示入站 session/update 通知的通用 JSON 对象。
 type RawSessionUpdate = map[string]any
+
+// SessionHandlers 描述绑定到共享 ACP 服务器上单个 sessionId 的入站处理器集合。
+type SessionHandlers struct {
+	OnSessionUpdate func(update RawSessionUpdate)
+	OnPermission    func(ctx context.Context, req PermissionRequest) PermissionOutcome
+	OnElicitation   func(ctx context.Context, req ElicitationRequest) ElicitationResult
+	OnNotification  func(method string, params json.RawMessage)
+	OnClose         func(CloseInfo)
+}
+
+// PoolOptions 配置 SharedServerPool。
+type PoolOptions struct {
+	Bridge              enginekit.StdioBridge
+	Dialect             Dialect
+	ClientInfo          ClientInfo
+	MaxConcurrentStarts int
+	IdleTimeout         time.Duration
+	DisableIdleTimeout  bool
+	GracefulStopWait    time.Duration
+	InitTimeout         time.Duration
+	MaxNDJSONLineBytes  int
+	OnStderr            func(profileKey, chunk string)
+	OnProtocolError     func(profileKey string, err error, rawLine string)
+	OnRetire            func(profileKey, reason string)
+}
+
+// SharedServerEntry 暴露已初始化共享 ACP 连接与底层进程句柄的只读视图。
+type SharedServerEntry struct {
+	ProfileKey string
+	ProcID     string
+	TempDir    string
+	Conn       *Connection
+	InitResult InitializeResult
+}

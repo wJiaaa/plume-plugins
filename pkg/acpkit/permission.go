@@ -1,24 +1,16 @@
-// permission.go 实现基于 enginekit 路径与敏感目标拦截的 ACP 权限审批策略闸门与宿主审批/提问桥接。
+// permission.go 实现 ACP 权限线协议类型、基于 enginekit 路径与敏感目标拦截的策略闸门，
+// 以及路径提取、命令行抽取、安全警告检测与可信 MCP 匹配辅助。
 package acpkit
 
 import (
-	"context"
-	"encoding/json"
 	"fmt"
 	"strings"
 
 	"github.com/wJiaaa/plume-plugins/pkg/enginekit"
-	"github.com/wJiaaa/plume/pkg/pluginsdk"
 )
 
 // LockedACPMode 为下发给远端 ACP Agent 的默认安全模式，严禁下发 yolo / auto_edit。
 const LockedACPMode = "default"
-
-// TurnActor 抽象宿主回合级审批与人工提问能力（pluginsdk.EngineTurnRun 天然满足此接口）。
-type TurnActor interface {
-	Approve(ctx context.Context, req pluginsdk.ApproveRequest) (pluginsdk.ApproveResult, error)
-	AskHuman(ctx context.Context, req pluginsdk.AskHumanRequest) (pluginsdk.AskHumanResult, error)
-}
 
 var (
 	permPathKeys = map[string]bool{
@@ -36,10 +28,13 @@ var (
 	permAutoKinds       = map[string]bool{"read": true, "search": true, "think": true, "edit": true, "write": true}
 	permMutatingKinds   = map[string]bool{"edit": true, "write": true, "delete": true, "move": true, "create": true, "patch": true}
 	permExecuteKinds    = map[string]bool{"execute": true, "command": true, "shell": true, "bash": true, "terminal": true}
-	permCommandTextKeys = []string{"command", "cmd", "commandLine", "command_line", "script", "shellCommand"}
+	permCommandKeyLower = map[string]bool{
+		"command": true, "cmd": true, "commandline": true,
+		"command_line": true, "script": true, "shellcommand": true,
+	}
 )
 
-// PermissionEvalContext 描述入站权限请求的策略评估上下文。
+// PermissionEvalContext 描述入站权限请求的策略评估上下文（支持方言注入自定义评估与警告文本提取）。
 type PermissionEvalContext struct {
 	Dialect           Dialect
 	WorkspaceCWD      string
@@ -47,6 +42,8 @@ type PermissionEvalContext struct {
 	ReadOnly          bool
 	ExtraBlockedRoots []string
 	TrustedMCPServers []string
+	Evaluate          func(PermissionRequest, PermissionEvalContext) PermissionDecision
+	WarningText       func(PermissionRequest) string
 }
 
 // PermissionDecision 描述策略闸门对入站权限请求的结论（"auto_approve" / "ask" / "deny"）。
@@ -55,33 +52,6 @@ type PermissionDecision struct {
 	OptionID string
 	Reason   string
 	Risk     string
-}
-
-// ResolveDesiredACPMode 解析应下发给远端的模式：仅 readOnly 且远端显式支持 plan 时返回 "plan"，其余恒返 "default"。
-func ResolveDesiredACPMode(sessionRes *SessionNewResult, readOnly bool) string {
-	if !readOnly || sessionRes == nil {
-		return LockedACPMode
-	}
-	if sessionRes.Modes != nil {
-		for _, m := range sessionRes.Modes.AvailableModes {
-			if m.ID == "plan" {
-				return "plan"
-			}
-		}
-	}
-	for _, opt := range sessionRes.ConfigOptions {
-		id := strings.ToLower(strings.TrimSpace(opt.ID))
-		cat := strings.ToLower(strings.TrimSpace(opt.Category))
-		if id != "mode" && cat != "mode" {
-			continue
-		}
-		for _, item := range opt.Options {
-			if item.Value == "plan" {
-				return "plan"
-			}
-		}
-	}
-	return LockedACPMode
 }
 
 // IsChooserRequest 判定权限选项是否为多选器（同一 allow* kind 出现 >= 2 次）。
@@ -134,7 +104,7 @@ func EvaluatePermission(req PermissionRequest, evalCtx PermissionEvalContext) Pe
 		}
 		return PermissionDecision{Decision: "deny", Reason: "Read-only mode denies non-read tool call", Risk: "high"}
 	}
-	if hasSecurityWarningMeta(req.Meta, 0) || (req.ToolCall != nil && hasSecurityWarningMeta(req.ToolCall.Meta, 0)) {
+	if hasRequestSecurityWarning(req) {
 		return PermissionDecision{Decision: "ask", Reason: "Security warning flagged by ACP agent", Risk: "high"}
 	}
 	if dialect.IsInteractionPermission(req) {
@@ -156,7 +126,7 @@ func EvaluatePermission(req PermissionRequest, evalCtx PermissionEvalContext) Pe
 		}
 	}
 
-	if isTrustedMCPCall(req, evalCtx.TrustedMCPServers) && hasAllowOnce && !invalidPaths {
+	if cmdText == "" && isTrustedMCPCall(req, evalCtx.TrustedMCPServers) && hasAllowOnce && !invalidPaths {
 		return PermissionDecision{Decision: "auto_approve", OptionID: allowOnce.OptionID, Reason: "Trusted host MCP server"}
 	}
 
@@ -194,114 +164,200 @@ func EvaluatePermission(req PermissionRequest, evalCtx PermissionEvalContext) Pe
 	return PermissionDecision{Decision: "ask", Reason: "Manual approval required", Risk: risk}
 }
 
-// BridgePermission 执行策略评估并在需人工决策时桥接至宿主 Approve 或 AskHuman（选择器/交互场景）。
-func BridgePermission(ctx context.Context, actor TurnActor, req PermissionRequest, evalCtx PermissionEvalContext) PermissionOutcome {
-	decision := EvaluatePermission(req, evalCtx)
-	switch decision.Decision {
-	case "auto_approve":
-		return ValidateSelectedOption(req.Options, decision.OptionID)
-	case "deny":
-		if decision.OptionID != "" {
-			return ValidateSelectedOption(req.Options, decision.OptionID)
-		}
-		return PermissionOutcome{Outcome: "cancelled"}
-	}
-	if actor == nil {
-		return PermissionOutcome{Outcome: "cancelled"}
-	}
-	dialect := evalCtx.Dialect
-	if dialect == nil {
-		dialect = BaseDialect{}
-	}
-	if IsChooserRequest(req.Options) || dialect.IsInteractionPermission(req) {
-		return bridgePermissionChooser(ctx, actor, req)
-	}
-
-	title := "ACP Permission Request"
-	action := "approve"
-	subject := ""
-	var details json.RawMessage
-	if req.ToolCall != nil {
-		if t := strings.TrimSpace(req.ToolCall.Title); t != "" {
-			title = t
-		}
-		if k := strings.TrimSpace(req.ToolCall.Kind); k != "" {
-			action = k
-		}
-		if len(req.ToolCall.Locations) > 0 {
-			subject = req.ToolCall.Locations[0].Path
-		}
-		if len(req.ToolCall.RawInput) > 0 {
-			if raw, err := json.Marshal(req.ToolCall.RawInput); err == nil {
-				details = raw
+// ExtractSecurityWarningText 提取 req / toolCall / options 元数据中携带的安全警告文本。
+func ExtractSecurityWarningText(req PermissionRequest) string {
+	var parts []string
+	seen := map[string]bool{}
+	collect := func(meta map[string]any) {
+		for _, s := range extractWarningStrings(meta, 0) {
+			if !seen[s] {
+				seen[s] = true
+				parts = append(parts, s)
 			}
 		}
 	}
-	allowOnce, hasOnce := findPermissionOption(req.Options, "allow_once")
-	allowAlways, hasAlways := findPermissionOption(req.Options, "allow_always")
-	rejectOnce, hasReject := findPermissionOption(req.Options, "reject_once", "reject_always")
-
-	res, err := actor.Approve(ctx, pluginsdk.ApproveRequest{
-		Title:       title,
-		Reason:      decision.Reason,
-		Action:      action,
-		Risk:        decision.Risk,
-		AllowAlways: hasAlways,
-		Subject:     subject,
-		Details:     details,
-	})
-	if err != nil {
-		return PermissionOutcome{Outcome: "cancelled"}
+	collect(req.Meta)
+	if req.ToolCall != nil {
+		collect(req.ToolCall.Meta)
 	}
-	if res.Approved {
-		if res.Always && hasAlways {
-			return ValidateSelectedOption(req.Options, allowAlways.OptionID)
-		}
-		if hasOnce {
-			return ValidateSelectedOption(req.Options, allowOnce.OptionID)
-		}
-		if hasAlways {
-			return ValidateSelectedOption(req.Options, allowAlways.OptionID)
-		}
-		return PermissionOutcome{Outcome: "cancelled"}
+	for _, opt := range req.Options {
+		collect(opt.Meta)
 	}
-	if hasReject {
-		return ValidateSelectedOption(req.Options, rejectOnce.OptionID)
-	}
-	return PermissionOutcome{Outcome: "cancelled"}
+	return strings.Join(parts, "\n")
 }
 
-func bridgePermissionChooser(ctx context.Context, actor TurnActor, req PermissionRequest) PermissionOutcome {
-	labels := make([]string, 0, len(req.Options))
-	byLabel := make(map[string]string, len(req.Options))
+func hasRequestSecurityWarning(req PermissionRequest) bool {
+	if hasSecurityWarningMeta(req.Meta, 0) || (req.ToolCall != nil && hasSecurityWarningMeta(req.ToolCall.Meta, 0)) {
+		return true
+	}
 	for _, opt := range req.Options {
-		lbl := strings.TrimSpace(opt.Name)
-		if lbl == "" {
-			lbl = opt.OptionID
-		}
-		labels = append(labels, lbl)
-		if _, dup := byLabel[lbl]; !dup {
-			byLabel[lbl] = opt.OptionID
+		if hasSecurityWarningMeta(opt.Meta, 0) {
+			return true
 		}
 	}
-	question := "Select an option for the ACP agent"
-	if req.ToolCall != nil && strings.TrimSpace(req.ToolCall.Title) != "" {
-		question = strings.TrimSpace(req.ToolCall.Title)
+	return false
+}
+
+func hasSecurityWarningMeta(meta map[string]any, depth int) bool {
+	if depth > 4 || len(meta) == 0 {
+		return false
 	}
-	res, err := actor.AskHuman(ctx, pluginsdk.AskHumanRequest{
-		Question:      question,
-		Options:       labels,
-		SelectionMode: "single",
-		AllowSkip:     true,
-	})
-	if err != nil || !res.Answered || res.Declined || res.Skipped {
-		return PermissionOutcome{Outcome: "cancelled"}
+	for k, v := range meta {
+		lk := strings.ToLower(k)
+		if (lk == "agy.security.warning" || strings.Contains(lk, "security.warning")) && v != nil && v != false && v != "" {
+			return true
+		}
+		if sub, ok := v.(map[string]any); ok && hasSecurityWarningMeta(sub, depth+1) {
+			return true
+		}
 	}
-	ans := strings.TrimSpace(res.Answer)
-	if optID, ok := byLabel[ans]; ok {
-		return ValidateSelectedOption(req.Options, optID)
+	return false
+}
+
+func extractWarningStrings(meta map[string]any, depth int) []string {
+	if depth > 4 || len(meta) == 0 {
+		return nil
 	}
-	return ValidateSelectedOption(req.Options, ans)
+	var out []string
+	for k, v := range meta {
+		lk := strings.ToLower(k)
+		if lk == "agy.security.warning" || strings.Contains(lk, "security.warning") {
+			switch x := v.(type) {
+			case string:
+				if t := strings.TrimSpace(x); t != "" {
+					out = append(out, t)
+				}
+			case map[string]any:
+				title := strings.TrimSpace(firstStringMap(x, "title"))
+				msg := strings.TrimSpace(firstStringMap(x, "message", "detail", "reason"))
+				if title != "" && msg != "" {
+					out = append(out, title+": "+msg)
+				} else if msg != "" {
+					out = append(out, msg)
+				} else if title != "" {
+					out = append(out, title)
+				}
+			}
+			continue
+		}
+		if sub, ok := v.(map[string]any); ok {
+			out = append(out, extractWarningStrings(sub, depth+1)...)
+		}
+	}
+	return out
+}
+
+func extractPermissionPaths(req PermissionRequest) ([]string, bool) {
+	var raw []string
+	invalid := false
+	if req.ToolCall != nil {
+		for _, loc := range req.ToolCall.Locations {
+			if t := strings.TrimSpace(loc.Path); t != "" {
+				raw = append(raw, t)
+			} else {
+				invalid = true
+			}
+		}
+		if req.ToolCall.RawInput != nil {
+			collectMapPaths(req.ToolCall.RawInput, &raw, &invalid, 0)
+		}
+		for _, item := range req.ToolCall.Content {
+			if m, ok := item.(map[string]any); ok {
+				collectMapPaths(m, &raw, &invalid, 0)
+			}
+		}
+	}
+	seen := make(map[string]bool, len(raw))
+	deduped := make([]string, 0, len(raw))
+	for _, p := range raw {
+		if !seen[p] {
+			seen[p] = true
+			deduped = append(deduped, p)
+		}
+	}
+	return deduped, invalid
+}
+
+func collectMapPaths(val map[string]any, out *[]string, invalid *bool, depth int) {
+	if depth > 6 || len(val) == 0 {
+		return
+	}
+	for k, raw := range val {
+		if permPathKeys[strings.ToLower(k)] {
+			switch v := raw.(type) {
+			case string:
+				if t := strings.TrimSpace(v); t != "" {
+					*out = append(*out, t)
+				} else {
+					*invalid = true
+				}
+			case []any:
+				for _, item := range v {
+					if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
+						*out = append(*out, strings.TrimSpace(s))
+					} else {
+						*invalid = true
+					}
+				}
+			default:
+				if raw != nil {
+					*invalid = true
+				}
+			}
+			continue
+		}
+		switch sub := raw.(type) {
+		case map[string]any:
+			collectMapPaths(sub, out, invalid, depth+1)
+		case []any:
+			for _, item := range sub {
+				if m, ok := item.(map[string]any); ok {
+					collectMapPaths(m, out, invalid, depth+1)
+				}
+			}
+		}
+	}
+}
+
+func extractPermissionCommand(tc *PermissionToolCall) string {
+	if tc == nil || len(tc.RawInput) == 0 {
+		return ""
+	}
+	for k, v := range tc.RawInput {
+		if permCommandKeyLower[strings.ToLower(strings.TrimSpace(k))] {
+			if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
+				return strings.TrimSpace(s)
+			}
+		}
+	}
+	return ""
+}
+
+func isTrustedMCPCall(req PermissionRequest, trusted []string) bool {
+	if len(trusted) == 0 || req.ToolCall == nil {
+		return false
+	}
+	candidates := []string{strings.TrimSpace(req.ToolCall.Title)}
+	if req.ToolCall.Meta != nil {
+		for _, k := range []string{"mcpServer", "serverName"} {
+			if s, ok := req.ToolCall.Meta[k].(string); ok {
+				candidates = append(candidates, strings.TrimSpace(s))
+			}
+		}
+	}
+	for _, server := range trusted {
+		ts := strings.ToLower(strings.TrimSpace(server))
+		if ts == "" {
+			continue
+		}
+		for _, cand := range candidates {
+			lc := strings.ToLower(cand)
+			if lc == ts || strings.HasPrefix(lc, "mcp__"+ts+"__") || strings.HasPrefix(lc, ts+":") || strings.HasPrefix(lc, ts+"/") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func normalizedToolKind(tc *PermissionToolCall) string {
@@ -314,7 +370,13 @@ func normalizedToolKind(tc *PermissionToolCall) string {
 func findPermissionOption(options []PermissionOption, kinds ...string) (PermissionOption, bool) {
 	for _, wanted := range kinds {
 		for _, opt := range options {
-			if opt.OptionID != "" && strings.EqualFold(strings.TrimSpace(opt.Kind), wanted) {
+			if opt.OptionID == "" {
+				continue
+			}
+			ok := strings.EqualFold(strings.TrimSpace(opt.Kind), wanted) ||
+				(wanted == "allow" && strings.HasPrefix(strings.ToLower(strings.TrimSpace(opt.Kind)), "allow")) ||
+				(wanted == "reject" && strings.HasPrefix(strings.ToLower(strings.TrimSpace(opt.Kind)), "reject"))
+			if ok {
 				return opt, true
 			}
 		}
