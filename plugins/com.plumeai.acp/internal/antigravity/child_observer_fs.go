@@ -19,13 +19,19 @@ type fileStatSig struct {
 
 type subagentMetaDoc struct {
 	SubagentDescriptor struct {
-		Role     string `json:"role"`
-		TypeName string `json:"typeName"`
+		Role        string `json:"role"`
+		TypeName    string `json:"typeName"`
+		Description string `json:"description"`
+		Prompt      string `json:"prompt"`
+		Model       string `json:"model"`
 	} `json:"subagentDescriptor"`
-	Role  string `json:"role"`
-	Label string `json:"label"`
-	State string `json:"state"`
-	Error string `json:"error"`
+	Role        string `json:"role"`
+	Label       string `json:"label"`
+	Description string `json:"description"`
+	Prompt      string `json:"prompt"`
+	Model       string `json:"model"`
+	State       string `json:"state"`
+	Error       string `json:"error"`
 }
 
 type swarmMembersFile struct {
@@ -282,6 +288,18 @@ func appendTranscriptChunkEvents(rootSessionID string, child *observedChild, chu
 		}
 		if child.label != "" {
 			ev["label"] = child.label
+		}
+		if child.agent != "" {
+			ev["agent"] = child.agent
+		}
+		if child.model != "" {
+			ev["model"] = child.model
+		}
+		if child.description != "" {
+			ev["description"] = child.description
+		}
+		if child.prompt != "" {
+			ev["prompt"] = child.prompt
 		}
 		return ev
 	}

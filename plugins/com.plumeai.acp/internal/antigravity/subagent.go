@@ -23,18 +23,25 @@ type SubagentEmitter struct {
 }
 
 type childTrackState struct {
-	childID    string
-	toolCallID string
-	label      string
-	lines      []string
-	linesBytes int
-	truncated  bool
-	pending    []string
-	status     string
-	tokens     int
-	finished   bool
-	isError    bool
-	flushTimer *time.Timer
+	childID     string
+	toolCallID  string
+	label       string
+	agent       string
+	description string
+	prompt      string
+	model       string
+	activity    string
+	toolCalls   int
+	seenTools   map[string]bool
+	lines       []string
+	linesBytes  int
+	truncated   bool
+	pending     []string
+	status      string
+	tokens      int
+	finished    bool
+	isError     bool
+	flushTimer  *time.Timer
 }
 
 // SubagentTracker 聚合当前回合内所有子代理的活动状态，映射为 `subagent-<childId>` 工具调用。
@@ -85,19 +92,30 @@ func (t *SubagentTracker) HandleChildUpdate(payload map[string]any) {
 	if !isSessionUpdate && label == "" && upd != nil {
 		label = strings.TrimSpace(firstString(upd, "label", "title", "name", "role"))
 	}
+	agent := strings.TrimSpace(firstString(payload, "agent", "role"))
+	description := strings.TrimSpace(firstString(payload, "description"))
+	prompt := strings.TrimSpace(firstString(payload, "prompt"))
+	model := strings.TrimSpace(firstString(payload, "model"))
 
 	if isSessionUpdate {
 		line := ""
+		isTool := false
+		toolKey := ""
 		if upd != nil {
 			sessUpd := strings.ToLower(strings.TrimSpace(firstString(upd, "sessionUpdate", "type")))
 			switch sessUpd {
 			case "tool_call", "tool_call_update":
 				line = formatSubagentToolLine(upd)
+				isTool = true
+				toolKey = strings.TrimSpace(firstString(upd, "toolCallId", "id"))
 			default:
 				line = extractChildUpdateText(upd)
 			}
 		}
-		t.recordActivity(childID, label, line, "", 0, false)
+		t.recordActivity(childActivityInput{
+			childID: childID, label: label, agent: agent, description: description, prompt: prompt, model: model,
+			line: line, toolCallKey: toolKey, isToolCall: isTool,
+		})
 		return
 	}
 
@@ -119,7 +137,10 @@ func (t *SubagentTracker) HandleChildUpdate(payload map[string]any) {
 	}
 	tokens := parsePositiveInt(payload["tokens"])
 	isErr := payload["isError"] == true || (upd != nil && upd["isError"] == true) || errText != ""
-	t.recordActivity(childID, label, line, status, tokens, isErr)
+	t.recordActivity(childActivityInput{
+		childID: childID, label: label, agent: agent, description: description, prompt: prompt, model: model,
+		line: line, status: status, tokens: tokens, isErr: isErr,
+	})
 }
 
 // HandleRelayedToolUpdate 吸收被父时间线过滤的 `<child-uuid>:<call-id>` 中继工具事件。
@@ -133,10 +154,13 @@ func (t *SubagentTracker) HandleRelayedToolUpdate(rawUpdate map[string]any) {
 	if childID == "" {
 		return
 	}
-	t.recordActivity(childID, "", formatSubagentToolLine(rawUpdate), "", 0, false)
+	t.recordActivity(childActivityInput{
+		childID: childID, line: formatSubagentToolLine(rawUpdate), toolCallKey: rawID, isToolCall: true,
+	})
 }
 
-func (t *SubagentTracker) recordActivity(childID, label, line, status string, tokens int, isErr bool) {
+func (t *SubagentTracker) recordActivity(in childActivityInput) {
+	childID, label, line, status, tokens, isErr := in.childID, in.label, in.line, in.status, in.tokens, in.isErr
 	t.mu.Lock()
 	if t.disposed {
 		t.mu.Unlock()
@@ -144,33 +168,27 @@ func (t *SubagentTracker) recordActivity(childID, label, line, status string, to
 	}
 	st, exists := t.children[childID]
 	var (
-		startInput  map[string]any
-		updateInput map[string]any
+		startInput       map[string]any
+		labelUpdateInput map[string]any
+		metaUpdateInput  map[string]any
 	)
 	if !exists {
 		if label == "" {
 			label = "Subagent " + shortChildID(childID)
 		}
-		st = &childTrackState{
-			childID:    childID,
-			toolCallID: "subagent-" + childID,
-			label:      label,
-		}
+		st = &childTrackState{childID: childID, toolCallID: "subagent-" + childID, label: label}
+		st.mergeMeta(in)
 		t.children[childID] = st
-		startInput = map[string]any{
-			"label":          st.label,
-			"childSessionId": childID,
-		}
-	} else if !st.finished && label != "" && label != st.label && (st.label == "Subagent" || strings.HasPrefix(st.label, "Subagent ")) {
-		st.label = label
-		updateInput = map[string]any{
-			"label":          st.label,
-			"childSessionId": childID,
-		}
-	}
-	if st.finished {
+	} else if st.finished {
 		t.mu.Unlock()
 		return
+	} else {
+		labelUpgraded, metaChanged := st.mergeMeta(in)
+		if labelUpgraded {
+			labelUpdateInput = st.buildToolInput()
+		} else if metaChanged {
+			metaUpdateInput = st.buildToolInput()
+		}
 	}
 	if tokens > st.tokens {
 		st.tokens = tokens
@@ -193,6 +211,9 @@ func (t *SubagentTracker) recordActivity(childID, label, line, status string, to
 		toolID   = st.toolCallID
 		flushNow string
 	)
+	if !exists {
+		startInput = st.buildToolInput()
+	}
 	if terminal {
 		st.finished = true
 		if st.flushTimer != nil {
@@ -208,6 +229,9 @@ func (t *SubagentTracker) recordActivity(childID, label, line, status string, to
 			flushNow = strings.Join(st.pending, "\n") + "\n"
 			st.pending = nil
 		}
+		if labelUpdateInput == nil {
+			metaUpdateInput = st.buildToolInput()
+		}
 		doneOut = st.joinedOutput()
 		doneErr = st.isError
 	} else if len(st.pending) > 0 && st.flushTimer == nil {
@@ -221,12 +245,14 @@ func (t *SubagentTracker) recordActivity(childID, label, line, status string, to
 	defer t.emitMu.Unlock()
 	if startInput != nil && t.emitter.OnStart != nil {
 		t.emitter.OnStart(toolID, "subagent", startInput)
-	} else if updateInput != nil {
+	} else if labelUpdateInput != nil {
 		if t.emitter.OnUpdateStart != nil {
-			t.emitter.OnUpdateStart(toolID, "subagent", updateInput)
+			t.emitter.OnUpdateStart(toolID, "subagent", labelUpdateInput)
 		} else if t.emitter.OnStart != nil {
-			t.emitter.OnStart(toolID, "subagent", updateInput)
+			t.emitter.OnStart(toolID, "subagent", labelUpdateInput)
 		}
+	} else if metaUpdateInput != nil && t.emitter.OnUpdateStart != nil {
+		t.emitter.OnUpdateStart(toolID, "subagent", metaUpdateInput)
 	}
 	if t.emittedDone[toolID] {
 		return
@@ -322,27 +348,6 @@ func (t *SubagentTracker) FinishAll() {
 	}
 }
 
-func (st *childTrackState) appendLine(line string) {
-	if len(line) > 8192 {
-		line = sliceUTF8ByBytes(line, 8192) + "…"
-	}
-	st.lines = append(st.lines, line)
-	st.linesBytes += len(line) + 1
-	for st.linesBytes > maxSubagentOutputBytes && len(st.lines) > 1 {
-		st.linesBytes -= len(st.lines[0]) + 1
-		st.lines = st.lines[1:]
-		st.truncated = true
-	}
-}
-
-func (st *childTrackState) joinedOutput() string {
-	body := strings.Join(st.lines, "\n")
-	if st.truncated {
-		return "[...早期子代理日志已截断]\n" + body
-	}
-	return body
-}
-
 // Dispose 停止全部合并定时器并禁止后续事件发射。
 func (t *SubagentTracker) Dispose() {
 	t.mu.Lock()
@@ -354,34 +359,4 @@ func (t *SubagentTracker) Dispose() {
 		}
 	}
 	t.mu.Unlock()
-}
-
-func formatChildTerminalStatus(status string, isErr bool) string {
-	switch strings.ToLower(strings.TrimSpace(status)) {
-	case "failed", "error":
-		return "状态：执行失败"
-	case "cancelled", "canceled", "aborted":
-		return "状态：已取消"
-	default:
-		if isErr {
-			return "状态：执行失败"
-		}
-		return "状态：已完成"
-	}
-}
-
-func isTerminalChildStatus(status string) bool {
-	switch status {
-	case "completed", "done", "finished", "failed", "error", "stopped", "cancelled", "canceled":
-		return true
-	default:
-		return false
-	}
-}
-
-func shortChildID(id string) string {
-	if len(id) <= 8 {
-		return id
-	}
-	return id[:8]
 }

@@ -334,3 +334,62 @@ func TestChildObserverParentDirectivesKillAndIdle(t *testing.T) {
 		t.Fatalf("expected parent directives idle(A)=%v stopped(B)=%v, events=%+v", sawAIdle, sawBStopped, events)
 	}
 }
+
+func TestSubagentTrackerEmitsRichNativeMetadataAndToolCount(t *testing.T) {
+	var (
+		mu         sync.Mutex
+		lastStart  map[string]any
+		lastUpdate map[string]any
+		doneCount  int
+	)
+	tracker := NewSubagentTracker(10*time.Millisecond, SubagentEmitter{
+		OnStart: func(_, _ string, in map[string]any) {
+			mu.Lock()
+			lastStart = in
+			mu.Unlock()
+		},
+		OnUpdateStart: func(_, _ string, in map[string]any) {
+			mu.Lock()
+			lastUpdate = in
+			mu.Unlock()
+		},
+		OnDone: func(_, _, _ string, _ bool) {
+			mu.Lock()
+			doneCount++
+			mu.Unlock()
+		},
+	})
+	defer tracker.Dispose()
+
+	tracker.HandleChildUpdate(map[string]any{
+		"type":           "update",
+		"childSessionId": "child-rich-1",
+		"label":          "worker-a (gemini-3-pro)",
+		"agent":          "worker-a",
+		"model":          "gemini-3-pro",
+		"description":    "Inspect MCP protocol",
+		"prompt":         "Read protocol.go and summarize",
+		"update": map[string]any{
+			"sessionUpdate": "tool_call",
+			"toolCallId":    "child-rich-1:s0:0",
+			"name":          "read_file",
+			"rawInput":      map[string]any{"path": "protocol.go"},
+		},
+	})
+	tracker.HandleChildUpdate(map[string]any{
+		"type":           "status",
+		"childSessionId": "child-rich-1",
+		"state":          "stopped",
+	})
+
+	mu.Lock()
+	defer mu.Unlock()
+	if lastStart["provider"] != "antigravity" || lastStart["agent"] != "worker-a" ||
+		lastStart["model"] != "gemini-3-pro" || lastStart["prompt"] != "Read protocol.go and summarize" ||
+		lastStart["toolCalls"] != 1 {
+		t.Fatalf("unexpected enriched start payload: %+v", lastStart)
+	}
+	if lastUpdate["status"] != "stopped" || doneCount != 1 {
+		t.Fatalf("expected stopped update before done, got update=%+v doneCount=%d", lastUpdate, doneCount)
+	}
+}

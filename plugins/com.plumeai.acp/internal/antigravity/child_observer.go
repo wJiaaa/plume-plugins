@@ -27,6 +27,10 @@ var safeConversationIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9-]{0,1
 type observedChild struct {
 	id             string
 	label          string
+	agent          string
+	description    string
+	prompt         string
+	model          string
 	state          string
 	emittedLabel   string
 	emittedState   string
@@ -261,6 +265,18 @@ func (o *ChildObserver) refreshSubagentMetaLocked(dir, childID string, seedOnly 
 	}
 	if label != "" {
 		child.label = label
+		if child.agent == "" {
+			child.agent = label
+		}
+	}
+	if desc := firstNonEmptyStr(doc.SubagentDescriptor.Description, doc.Description); desc != "" {
+		child.description = desc
+	}
+	if prompt := firstNonEmptyStr(doc.SubagentDescriptor.Prompt, doc.Prompt); prompt != "" {
+		child.prompt = prompt
+	}
+	if model := firstNonEmptyStr(doc.SubagentDescriptor.Model, doc.Model); model != "" {
+		child.model = model
 	}
 	state := mapSubagentMetaState(doc.State)
 	if state != "" {
@@ -312,6 +328,8 @@ func (o *ChildObserver) scanSwarmMembersLocked(membersPath string, seedOnly bool
 		if model == "" {
 			model = strings.TrimSpace(m.DesiredModel)
 		}
+		child.agent = name
+		child.model = model
 		if model != "" {
 			child.label = fmt.Sprintf("%s (%s)", name, model)
 		} else {
@@ -359,6 +377,18 @@ func (o *ChildObserver) maybeEmitStatusLocked(child *observedChild, events *[]ma
 	}
 	if child.label != "" {
 		ev["label"] = child.label
+	}
+	if child.agent != "" {
+		ev["agent"] = child.agent
+	}
+	if child.description != "" {
+		ev["description"] = child.description
+	}
+	if child.prompt != "" {
+		ev["prompt"] = child.prompt
+	}
+	if child.model != "" {
+		ev["model"] = child.model
 	}
 	if child.tokens > 0 {
 		ev["tokens"] = child.tokens
