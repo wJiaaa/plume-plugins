@@ -1,0 +1,373 @@
+// subagent.go 实现纯协议驱动的 ACP 子代理事件翻译器：
+// 将标准子代理通知与 <childId>:<callId> 中继工具更新聚合为 Plume 标准 subagent 工具卡片事件，
+// 具备 250ms 增量合并、192 KiB 输出封顶、终态串行锁与零定时器泄漏，严禁爬取任何第三方 CLI 磁盘目录。
+package acpkit
+
+import (
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/wJiaaa/plume-plugins/pkg/enginekit"
+)
+
+const (
+	// DefaultSubagentCoalesce 为子代理输出增量默认合并窗口（250ms）。
+	DefaultSubagentCoalesce = 250 * time.Millisecond
+	maxSubagentOutputBytes  = 192 * 1024
+)
+
+// SubagentEmitter 定义翻译器向外发射 Plume 标准 subagent 工具事件的回调集合。
+type SubagentEmitter struct {
+	OnStart       func(toolCallID, toolName string, toolInput map[string]any)
+	OnUpdateStart func(toolCallID, toolName string, toolInput map[string]any)
+	OnDelta       func(toolCallID, delta string)
+	OnDone        func(toolCallID, toolName, output string, isError bool)
+}
+
+type subagentTrackState struct {
+	childID     string
+	toolCallID  string
+	label       string
+	agent       string
+	description string
+	prompt      string
+	model       string
+	activity    string
+	toolCalls   int
+	seenTools   map[string]bool
+	lines       []string
+	linesBytes  int
+	truncated   bool
+	pending     []string
+	status      string
+	tokens      int
+	finished    bool
+	isError     bool
+	flushTimer  *time.Timer
+}
+
+// SubagentTranslator 将协议层子代理活动翻译为标准 `subagent-<childId>` 工具事件流。
+type SubagentTranslator struct {
+	provider    string
+	coalesce    time.Duration
+	emitter     SubagentEmitter
+	mu          sync.Mutex
+	emitMu      sync.Mutex
+	emittedDone map[string]bool
+	children    map[string]*subagentTrackState
+	disposed    bool
+}
+
+// NewSubagentTranslator 创建子代理事件翻译器。
+func NewSubagentTranslator(provider string, coalesce time.Duration, emitter SubagentEmitter) *SubagentTranslator {
+	if strings.TrimSpace(provider) == "" {
+		provider = "acp"
+	}
+	if coalesce <= 0 {
+		coalesce = DefaultSubagentCoalesce
+	}
+	return &SubagentTranslator{
+		provider:    strings.TrimSpace(provider),
+		coalesce:    coalesce,
+		emitter:     emitter,
+		emittedDone: make(map[string]bool),
+		children:    make(map[string]*subagentTrackState),
+	}
+}
+
+// HandleActivity 吸收单条标准 ChildActivity 并按需发射 start/delta/done 事件。
+func (t *SubagentTranslator) HandleActivity(act ChildActivity) {
+	childID := strings.TrimSpace(act.ChildID)
+	if childID == "" {
+		return
+	}
+	t.mu.Lock()
+	if t.disposed {
+		t.mu.Unlock()
+		return
+	}
+	st, exists := t.children[childID]
+	var startInput, updateInput map[string]any
+	if !exists {
+		lbl := strings.TrimSpace(act.Label)
+		if lbl == "" {
+			lbl = "Subagent " + shortSubagentID(childID)
+		}
+		st = &subagentTrackState{
+			childID:    childID,
+			toolCallID: buildSubagentToolCallID(childID),
+			label:      lbl,
+		}
+		st.mergeMeta(act)
+		t.children[childID] = st
+		startInput = t.buildToolInput(st)
+	} else if st.finished {
+		t.mu.Unlock()
+		return
+	} else {
+		if st.mergeMeta(act) {
+			updateInput = t.buildToolInput(st)
+		}
+	}
+
+	if act.IsToolCall {
+		if act.ToolCallKey != "" {
+			if st.seenTools == nil {
+				st.seenTools = make(map[string]bool)
+			}
+			if !st.seenTools[act.ToolCallKey] {
+				st.seenTools[act.ToolCallKey] = true
+				st.toolCalls++
+				updateInput = t.buildToolInput(st)
+			}
+		} else {
+			st.toolCalls++
+			updateInput = t.buildToolInput(st)
+		}
+	}
+	if act.Tokens > st.tokens {
+		st.tokens = act.Tokens
+	}
+	if line := strings.TrimSpace(enginekit.SanitizeUTF8(act.Line)); line != "" {
+		st.appendLine(line)
+		st.activity = line
+		if st.flushTimer == nil {
+			cid := childID
+			st.flushTimer = time.AfterFunc(t.coalesce, func() { t.flushChild(cid) })
+		}
+	}
+	if act.IsError {
+		st.isError = true
+	}
+	if act.Status != "" {
+		st.status = act.Status
+	}
+
+	var doneCallID, doneOut string
+	doneErr := false
+	emitDone := false
+	if isTerminalSubagentStatus(act.Status) {
+		if st.flushTimer != nil {
+			st.flushTimer.Stop()
+			st.flushTimer = nil
+		}
+		st.pending = nil
+		st.finished = true
+		if isErrorSubagentStatus(act.Status) {
+			st.isError = true
+		}
+		doneCallID = st.toolCallID
+		doneOut = st.finalOutput()
+		doneErr = st.isError
+		emitDone = true
+	}
+	t.mu.Unlock()
+
+	if startInput != nil && t.emitter.OnStart != nil {
+		t.emitMu.Lock()
+		t.emitter.OnStart(st.toolCallID, "subagent", startInput)
+		t.emitMu.Unlock()
+	}
+	if updateInput != nil && t.emitter.OnUpdateStart != nil {
+		t.emitMu.Lock()
+		if !t.emittedDone[st.toolCallID] {
+			t.emitter.OnUpdateStart(st.toolCallID, "subagent", updateInput)
+		}
+		t.emitMu.Unlock()
+	}
+	if emitDone {
+		t.emitDoneOnce(doneCallID, doneOut, doneErr)
+	}
+}
+
+// HandleRelayedToolUpdate 吸收被父时间线剥离的 `<childId>:<callId>` 中继工具更新事件。
+func (t *SubagentTranslator) HandleRelayedToolUpdate(dialect Dialect, rawUpdate map[string]any) bool {
+	if len(rawUpdate) == 0 {
+		return false
+	}
+	if dialect == nil {
+		dialect = BaseDialect{}
+	}
+	rawID := strings.TrimSpace(firstStringMap(rawUpdate, "toolCallId", "id"))
+	childID, ok := dialect.IsSubagentToolCall(rawID)
+	if !ok {
+		return false
+	}
+	t.HandleActivity(ChildActivity{
+		ChildID:     childID,
+		Line:        formatRelayedToolLine(rawUpdate),
+		ToolCallKey: rawID,
+		IsToolCall:  true,
+	})
+	return true
+}
+
+// ActiveCount 返回当前已追踪的子代理数量。
+func (t *SubagentTranslator) ActiveCount() int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return len(t.children)
+}
+
+// FinishAll 在父回合结束时统一刷出并收尾所有未终结子代理。
+func (t *SubagentTranslator) FinishAll(isError bool, reason string) {
+	type pendingDone struct {
+		callID string
+		out    string
+		isErr  bool
+	}
+	var toEmit []pendingDone
+	t.mu.Lock()
+	for _, st := range t.children {
+		if st.flushTimer != nil {
+			st.flushTimer.Stop()
+			st.flushTimer = nil
+		}
+		if st.finished {
+			continue
+		}
+		st.pending = nil
+		st.finished = true
+		if isError {
+			st.isError = true
+		}
+		if r := strings.TrimSpace(reason); r != "" && len(st.lines) == 0 {
+			st.appendLine(r)
+		}
+		toEmit = append(toEmit, pendingDone{
+			callID: st.toolCallID,
+			out:    st.finalOutput(),
+			isErr:  st.isError,
+		})
+	}
+	t.mu.Unlock()
+	for _, item := range toEmit {
+		t.emitDoneOnce(item.callID, item.out, item.isErr)
+	}
+}
+
+// Dispose 停止所有待触发的合并定时器并标记翻译器已销毁。
+func (t *SubagentTranslator) Dispose() {
+	t.mu.Lock()
+	t.disposed = true
+	for _, st := range t.children {
+		if st.flushTimer != nil {
+			st.flushTimer.Stop()
+			st.flushTimer = nil
+		}
+		st.pending = nil
+	}
+	t.mu.Unlock()
+}
+
+func (t *SubagentTranslator) flushChild(childID string) {
+	t.mu.Lock()
+	if t.disposed {
+		t.mu.Unlock()
+		return
+	}
+	st := t.children[childID]
+	if st == nil || st.finished || len(st.pending) == 0 {
+		if st != nil {
+			st.flushTimer = nil
+		}
+		t.mu.Unlock()
+		return
+	}
+	delta := strings.Join(st.pending, "\n") + "\n"
+	st.pending = nil
+	st.flushTimer = nil
+	callID := st.toolCallID
+	t.mu.Unlock()
+
+	if t.emitter.OnDelta != nil {
+		t.emitMu.Lock()
+		if !t.emittedDone[callID] {
+			t.emitter.OnDelta(callID, delta)
+		}
+		t.emitMu.Unlock()
+	}
+}
+
+func (t *SubagentTranslator) emitDoneOnce(callID, out string, isErr bool) {
+	t.emitMu.Lock()
+	defer t.emitMu.Unlock()
+	if t.emittedDone[callID] {
+		return
+	}
+	t.emittedDone[callID] = true
+	if t.emitter.OnDone != nil {
+		t.emitter.OnDone(callID, "subagent", out, isErr)
+	}
+}
+
+func (t *SubagentTranslator) buildToolInput(st *subagentTrackState) map[string]any {
+	in := map[string]any{
+		"childId":  st.childID,
+		"label":    st.label,
+		"provider": t.provider,
+	}
+	if st.agent != "" {
+		in["agent"] = st.agent
+	}
+	if st.description != "" {
+		in["description"] = st.description
+	}
+	if st.prompt != "" {
+		in["prompt"] = st.prompt
+	}
+	if st.model != "" {
+		in["model"] = st.model
+	}
+	if st.toolCalls > 0 {
+		in["toolCalls"] = st.toolCalls
+	}
+	return in
+}
+
+func (st *subagentTrackState) mergeMeta(act ChildActivity) bool {
+	changed := false
+	if lbl := strings.TrimSpace(act.Label); lbl != "" && lbl != st.label {
+		st.label = lbl
+		changed = true
+	}
+	if a := strings.TrimSpace(act.Agent); a != "" && a != st.agent {
+		st.agent = a
+		changed = true
+	}
+	if d := strings.TrimSpace(act.Description); d != "" && d != st.description {
+		st.description = d
+		changed = true
+	}
+	if p := strings.TrimSpace(act.Prompt); p != "" && p != st.prompt {
+		st.prompt = p
+		changed = true
+	}
+	if m := strings.TrimSpace(act.Model); m != "" && m != st.model {
+		st.model = m
+		changed = true
+	}
+	return changed
+}
+
+func (st *subagentTrackState) appendLine(line string) {
+	if st.linesBytes+len(line)+1 > maxSubagentOutputBytes {
+		st.truncated = true
+		return
+	}
+	st.lines = append(st.lines, line)
+	st.linesBytes += len(line) + 1
+	st.pending = append(st.pending, line)
+}
+
+func (st *subagentTrackState) finalOutput() string {
+	out := strings.Join(st.lines, "\n")
+	if st.truncated {
+		if out != "" {
+			out += "\n"
+		}
+		out += "...[output truncated]"
+	}
+	return out
+}

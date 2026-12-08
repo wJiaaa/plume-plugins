@@ -157,3 +157,149 @@ func TestCheckPluginI18n(t *testing.T) {
 		t.Fatalf("unexpected i18n violations: %+v", vs)
 	}
 }
+
+func TestValidateV22ManifestAndPkgModule(t *testing.T) {
+	root := t.TempDir()
+	sha := strings.Repeat("a", 64)
+	catRaw := `{
+  "registryVersion": 2,
+  "name": "test-market",
+  "description": "test",
+  "owner": {"name": "test", "url": "https://example.com"},
+  "entries": [
+    {"id": "com.example.eng22", "kind": "plugin", "source": "./plugins/com.example.eng22"}
+  ]
+}`
+	if err := os.WriteFile(filepath.Join(root, "catalog.json"), []byte(catRaw), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	plugDir := filepath.Join(root, "plugins", "com.example.eng22")
+	if err := os.MkdirAll(plugDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	v22Manifest := `{
+  "manifestVersion": 2,
+  "id": "com.example.eng22",
+  "version": "1.0.0",
+  "displayName": "Engine v2.2",
+  "description": "v2.2 engine test",
+  "api": {"major": 2, "minMinor": 0, "maxMinor": 2},
+  "runtime": "native-bin",
+  "artifacts": {
+    "darwin-arm64": {"path": "bin/darwin-arm64/plugin", "sha256": "` + sha + `"}
+  },
+  "engines": [
+    {
+      "id": "ext-eng",
+      "displayName": "External Engine",
+      "description": "v2.2 capabilities",
+      "icon": "terminal",
+      "modelMode": "own_models",
+      "capabilities": {
+        "compact": true,
+        "autoTitle": true,
+        "oneshotText": true,
+        "revert": true,
+        "fork": true,
+        "steer": true,
+        "cwdCommands": true,
+        "mcpBridge": true,
+        "nativeSubagents": true,
+        "contextEstimate": true,
+        "approvalGranularity": "step"
+      },
+      "nativeTools": ["fs", "shell", "search"]
+    }
+  ],
+  "capabilities": [
+    {
+      "name": "process.stdio",
+      "binaries": ["demo-cli"],
+      "searchHints": [
+        {"root": "HOME", "subpath": ".demo/bin"},
+        {"root": "PATH"}
+      ]
+    }
+  ]
+}`
+	if err := os.WriteFile(filepath.Join(plugDir, "manifest.json"), []byte(v22Manifest), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(plugDir, "README.md"), []byte("# demo\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(plugDir, "go.mod"), []byte("module example.com/eng22\n\ngo 1.22.0\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	pkgDir := filepath.Join(root, "pkg")
+	if err := os.MkdirAll(pkgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pkgDir, "go.mod"), []byte("module github.com/wJiaaa/plume-plugins/pkg\n\ngo 1.22.0\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	problems, _, count, err := validateRepository(root, false)
+	if err != nil {
+		t.Fatalf("validateRepository err: %v", err)
+	}
+	if len(problems) != 0 || count != 1 {
+		t.Fatalf("expected clean v2.2 repo, got count=%d problems=%v", count, problems)
+	}
+
+	// 验证 collectTestTargets 自动覆盖 pkg 模块。
+	cat, err := loadSourceCatalog(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	targets := collectTestTargets(root, cat)
+	var names []string
+	for _, tgt := range targets {
+		names = append(names, tgt.name)
+	}
+	if len(names) != 3 || names[0] != "tools/market" || names[1] != "pkg" || names[2] != "plugins/com.example.eng22" {
+		t.Fatalf("unexpected test targets: %v", names)
+	}
+
+	// pkg/go.mod 包含本地 replace 时必须被校验拦截。
+	badPkgMod := "module github.com/wJiaaa/plume-plugins/pkg\n\ngo 1.22.0\n\nreplace github.com/wJiaaa/plume/pkg => ../../plume/pkg\n"
+	if err := os.WriteFile(filepath.Join(pkgDir, "go.mod"), []byte(badPkgMod), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	problems, _, _, err = validateRepository(root, false)
+	if err != nil {
+		t.Fatalf("validateRepository err: %v", err)
+	}
+	if len(problems) == 0 || !strings.Contains(strings.Join(problems, "\n"), "replace") {
+		t.Fatalf("expected pkg local replace rejected, got %v", problems)
+	}
+
+	// 恢复 pkg/go.mod 并验证非法 v2.2 SearchHints 被拦截。
+	if err := os.WriteFile(filepath.Join(pkgDir, "go.mod"), []byte("module github.com/wJiaaa/plume-plugins/pkg\n\ngo 1.22.0\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	badHintManifest := strings.Replace(v22Manifest, `".demo/bin"`, `"../etc"`, 1)
+	if err := os.WriteFile(filepath.Join(plugDir, "manifest.json"), []byte(badHintManifest), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	problems, _, _, err = validateRepository(root, false)
+	if err != nil {
+		t.Fatalf("validateRepository err: %v", err)
+	}
+	if len(problems) == 0 {
+		t.Fatal("expected invalid v2.2 searchHints traversal rejected")
+	}
+
+	// 验证仓库真实的 pkg/ 目录完全通过 i18n 与零本地 replace 校验。
+	realPkgDir := filepath.Join("..", "..", "pkg")
+	if _, statErr := os.Stat(filepath.Join(realPkgDir, "go.mod")); statErr == nil {
+		if vio, ierr := checkPluginI18n(realPkgDir); ierr != nil || len(vio) > 0 {
+			t.Fatalf("real pkg/ failed i18n check: err=%v violations=%+v", ierr, vio)
+		}
+		if err := checkNoLocalReplace(filepath.Join(realPkgDir, "go.mod")); err != nil {
+			t.Fatalf("real pkg/go.mod failed replace check: %v", err)
+		}
+	}
+}

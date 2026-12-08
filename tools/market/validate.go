@@ -132,7 +132,39 @@ func validateRepository(root string, strictI18n bool) ([]string, []string, int, 
 		}
 	}
 
+	// 校验仓库根禁止提交 go.work，且 tools/market 与 pkg 模块均不含本地 replace。
+	if fileExists(filepath.Join(root, "go.work")) {
+		report("go.work", "仓库禁止提交 go.work（所有 Go 命令必须显式使用 GOWORK=off）")
+	}
+	if marketMod := filepath.Join(root, "tools", "market", "go.mod"); fileExists(marketMod) {
+		if err := checkNoLocalReplace(marketMod); err != nil {
+			report("tools/market", err.Error())
+		}
+	}
+	validateSharedPkgModule(root, strictI18n, report, warn)
+
 	return problems, warnings, len(cat.Entries), nil
+}
+
+func validateSharedPkgModule(root string, strictI18n bool, report, warn func(where, msg string)) {
+	pkgDir := filepath.Join(root, "pkg")
+	pkgMod := filepath.Join(pkgDir, "go.mod")
+	if !fileExists(pkgMod) {
+		return
+	}
+	if err := checkNoLocalReplace(pkgMod); err != nil {
+		report("pkg", err.Error())
+	}
+	if violations, err := checkPluginI18n(pkgDir); err != nil {
+		report("pkg", fmt.Sprintf("i18n 扫描失败：%v", err))
+	} else if len(violations) > 0 {
+		emit := warn
+		if strictI18n {
+			emit = report
+		}
+		emit("pkg", fmt.Sprintf("发现 %d 处未走词表的硬编码中文（例如 %s:%d: %q；传 --strict-i18n 可设为硬门禁）",
+			len(violations), violations[0].File, violations[0].Line, violations[0].Snippet))
+	}
 }
 
 func validatePluginEntry(dir, expectedID string, strictI18n bool, report, warn func(where, msg string)) {

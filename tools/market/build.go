@@ -26,6 +26,29 @@ type buildMetaFile struct {
 	Runtime    string `json:"runtime"`
 }
 
+type testTarget struct {
+	name string
+	dir  string
+}
+
+func collectTestTargets(root string, cat SourceCatalog) []testTarget {
+	targets := []testTarget{{name: "tools/market", dir: filepath.Join(root, "tools", "market")}}
+	pkgDir := filepath.Join(root, "pkg")
+	if fileExists(filepath.Join(pkgDir, "go.mod")) {
+		targets = append(targets, testTarget{name: "pkg", dir: pkgDir})
+	}
+	for _, e := range cat.Entries {
+		if e.Kind != "plugin" {
+			continue
+		}
+		dir := filepath.Join(root, "plugins", e.ID)
+		if fileExists(filepath.Join(dir, "go.mod")) {
+			targets = append(targets, testTarget{name: "plugins/" + e.ID, dir: dir})
+		}
+	}
+	return targets
+}
+
 func cmdTest(args []string) error {
 	fs := flag.NewFlagSet("test", flag.ContinueOnError)
 	rootFlag := fs.String("root", "", "市场仓库根目录")
@@ -42,20 +65,7 @@ func cmdTest(args []string) error {
 		return err
 	}
 
-	type testTarget struct {
-		name string
-		dir  string
-	}
-	targets := []testTarget{{name: "tools/market", dir: filepath.Join(root, "tools", "market")}}
-	for _, e := range cat.Entries {
-		if e.Kind != "plugin" {
-			continue
-		}
-		dir := filepath.Join(root, "plugins", e.ID)
-		if fileExists(filepath.Join(dir, "go.mod")) {
-			targets = append(targets, testTarget{name: "plugins/" + e.ID, dir: dir})
-		}
-	}
+	targets := collectTestTargets(root, cat)
 
 	type testResult struct {
 		name string

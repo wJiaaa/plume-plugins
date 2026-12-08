@@ -10,21 +10,21 @@ MARKET_PUBLISHED_URL ?= https://wjiaaa.github.io/plume-plugins/registry-v2.json
 help: ## 显示全部可用命令
 	@grep -E '^[a-zA-Z0-9_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-14s\033[0m %s\n", $$1, $$2}'
 
-fmt: ## 使用 gofmt 格式化 tools/market 与全部 Go 插件源码
-	gofmt -s -w tools/market plugins
+fmt: ## 使用 gofmt 格式化 pkg、tools/market 与全部 Go 插件源码
+	gofmt -s -w pkg tools/market plugins
 
 fmt-check: ## 检查 Go 源码是否已通过 gofmt 格式化
-	@u="$$(gofmt -l tools/market plugins)"; \
+	@u="$$(gofmt -s -l pkg tools/market plugins)"; \
 	if [ -n "$$u" ]; then echo "FAIL: 以下文件未通过 gofmt 检查（请执行 make fmt）：" >&2; echo "$$u" >&2; exit 1; fi; \
 	echo "OK  gofmt 通过"
 
-validate: ## 校验 catalog.json、全部 v2 插件清单/无本地 replace、技能合集、连接器与 PNG 图标
+validate: ## 校验 catalog.json、pkg、全部 v2 插件清单/无本地 replace、技能合集、连接器与 PNG 图标
 	(cd tools/market && go run . validate --root "$(CURDIR)")
 
-test: ## 并发运行 tools/market 与全部 Go 插件的 go vet 与单元测试
+test: ## 并发运行 pkg、tools/market 与全部 Go 插件的 go vet 与单元测试
 	(cd tools/market && go run . test --root "$(CURDIR)")
 
-race: ## 并发运行 tools/market 与全部 Go 插件的 go vet 与 -race 竞态测试
+race: ## 并发运行 pkg、tools/market 与全部 Go 插件的 go vet 与 -race 竞态测试
 	(cd tools/market && go run . test --root "$(CURDIR)" --race)
 
 check: fmt-check validate race ## 本地提交前全量门禁（格式 + 市场校验 + 全模块 -race 测试）

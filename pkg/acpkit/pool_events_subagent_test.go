@@ -1,0 +1,287 @@
+// pool_events_subagent_test.go 覆盖 SharedServerPool 早期事件 FIFO 回放、5 态前像文件事件构造与子代理翻译器。
+package acpkit
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/wJiaaa/plume/pkg/pluginapi"
+)
+
+func TestSharedServerPoolEarlyReplayAndIdleRetirement(t *testing.T) {
+	bridge := newMockACPBridge()
+	bridge.onLine = func(procID string, line []byte) {
+		var req struct {
+			ID     int64  `json:"id"`
+			Method string `json:"method"`
+		}
+		if json.Unmarshal(line, &req) != nil || req.ID == 0 {
+			return
+		}
+		if req.Method == "initialize" {
+			resp := fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"result":{"protocolVersion":2,"info":{"name":"srv"}}}`, req.ID)
+			go bridge.emitStdout(procID, []byte(resp+"\n"))
+		}
+	}
+
+	retiredCh := make(chan string, 1)
+	pool, err := NewSharedServerPool(PoolOptions{
+		Bridge:      bridge,
+		IdleTimeout: 70 * time.Millisecond,
+		OnRetire:    func(_, reason string) { retiredCh <- reason },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.DisposeAll()
+
+	entry, err := pool.Acquire(context.Background(), "prof-1", LaunchSpec{
+		Binary: "agy",
+		Args:   []string{"--yolo", "--acp"},
+	})
+	if err != nil {
+		t.Fatalf("Acquire failed: %v", err)
+	}
+	bridge.mu.Lock()
+	req := bridge.lastSpawnReq
+	bridge.mu.Unlock()
+	if req.CWDMode != "isolated-empty" || fmt.Sprint(req.Args) != "[--acp]" {
+		t.Fatalf("unexpected spawn req: cwdMode=%q args=%v", req.CWDMode, req.Args)
+	}
+
+	// 在 RegisterSession 之前先到达 2 条早期 session/update。
+	bridge.emitStdout(entry.ProcID, []byte(
+		`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-early","update":{"seq":1,"sessionUpdate":"available_commands_update"}}}`+"\n"+
+			`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-early","update":{"seq":2,"sessionUpdate":"usage_update"}}}`+"\n",
+	))
+
+	var mu sync.Mutex
+	var received []int
+	unreg, err := pool.RegisterSession("prof-1", "s-early", SessionHandlers{
+		OnSessionUpdate: func(upd RawSessionUpdate) {
+			mu.Lock()
+			received = append(received, intFromAny(upd["seq"]))
+			mu.Unlock()
+		},
+	})
+	if err != nil {
+		t.Fatalf("RegisterSession failed: %v", err)
+	}
+	bridge.emitStdout(entry.ProcID, []byte(
+		`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-early","update":{"seq":3,"sessionUpdate":"agent_message_chunk"}}}`+"\n",
+	))
+
+	waitCond(t, time.Second, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(received) == 3
+	}, "all 3 updates delivered in FIFO order")
+	mu.Lock()
+	gotSeq := append([]int(nil), received...)
+	mu.Unlock()
+	if fmt.Sprint(gotSeq) != "[1 2 3]" {
+		t.Fatalf("early replay order broken: got %v, want [1 2 3]", gotSeq)
+	}
+
+	// 活跃会话期间不触发空闲回收；注销后回收。
+	select {
+	case r := <-retiredCh:
+		t.Fatalf("retired while session active: %s", r)
+	case <-time.After(100 * time.Millisecond):
+	}
+	unreg()
+	select {
+	case r := <-retiredCh:
+		if r != "idle_timeout" {
+			t.Fatalf("expected idle_timeout, got %q", r)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatalf("expected idle retirement after unregistering session")
+	}
+}
+
+func TestFileEventsAllFivePreImageStatesAndDiffTruncation(t *testing.T) {
+	states := []struct {
+		name  string
+		diff  FileDiff
+		want  pluginapi.EngineFilePreImageState
+		wantN string
+	}{
+		{
+			name:  "present",
+			diff:  FileDiff{Path: "a.go", OldText: "old", HasOld: true, NewText: "new", HasNew: true},
+			want:  pluginapi.EngineFilePreImagePresent,
+			wantN: "new",
+		},
+		{
+			name:  "missing",
+			diff:  FileDiff{Path: "new.go", NewText: "hello", HasNew: true, PreImageState: pluginapi.EngineFilePreImageMissing},
+			want:  pluginapi.EngineFilePreImageMissing,
+			wantN: "hello",
+		},
+		{
+			name:  "empty",
+			diff:  FileDiff{Path: "empty.go", OldText: "", HasOld: true, NewText: "filled", HasNew: true},
+			want:  pluginapi.EngineFilePreImageEmpty,
+			wantN: "filled",
+		},
+		{
+			name:  "deleted",
+			diff:  FileDiff{Path: "gone.go", OldText: "bye", HasOld: true, NewText: "ignored", Deleted: true},
+			want:  pluginapi.EngineFilePreImageDeleted,
+			wantN: "",
+		},
+		{
+			name:  "unknown",
+			diff:  FileDiff{Path: "opaque.go", NewText: "after", HasNew: true},
+			want:  pluginapi.EngineFilePreImageUnknown,
+			wantN: "after",
+		},
+	}
+
+	for _, tc := range states {
+		t.Run(tc.name, func(t *testing.T) {
+			willEv, err := BuildFileWillWriteEvent("turn-1", "sess-1", tc.diff.Path, tc.want)
+			if err != nil {
+				t.Fatalf("BuildFileWillWriteEvent: %v", err)
+			}
+			rawWill, err := json.Marshal(willEv)
+			if err != nil {
+				t.Fatal(err)
+			}
+			decodedWill, err := pluginapi.DecodeEngineTurnEvent(rawWill)
+			if err != nil || decodedWill.PreImageState != tc.want {
+				t.Fatalf("DecodeEngineTurnEvent(file_will_write) got (%+v, %v)", decodedWill, err)
+			}
+
+			chgEv, err := BuildFileChangedEvent("turn-1", "sess-1", tc.diff)
+			if err != nil {
+				t.Fatalf("BuildFileChangedEvent: %v", err)
+			}
+			rawChg, err := json.Marshal(chgEv)
+			if err != nil {
+				t.Fatal(err)
+			}
+			decodedChg, err := pluginapi.DecodeEngineTurnEvent(rawChg)
+			if err != nil || decodedChg.PreImageState != tc.want || decodedChg.DiffNew != tc.wantN {
+				t.Fatalf("DecodeEngineTurnEvent(file_changed) got (%+v, %v)", decodedChg, err)
+			}
+		})
+	}
+
+	// 验证 ExtractToolDiffs 识别 oldText:null 为 missing，且 MergeToolDiffs 保留最早前像与最新写后。
+	d1 := ExtractToolDiffs(map[string]any{
+		"content": []any{
+			map[string]any{"type": "diff", "path": "x.go", "oldText": nil, "newText": "v1"},
+		},
+	})
+	d2 := ExtractToolDiffs(map[string]any{
+		"content": []any{
+			map[string]any{"type": "diff", "path": "x.go", "oldText": "v1", "newText": "v2"},
+		},
+	})
+	merged := MergeToolDiffs(d1, d2)
+	if len(merged) != 1 || merged[0].PreImageState != pluginapi.EngineFilePreImageMissing || merged[0].NewText != "v2" {
+		t.Fatalf("unexpected merged diff: %+v", merged)
+	}
+
+	// 验证 256 KiB UTF-8/JSON 双预算截断。
+	huge := strings.Repeat("\n\"", 150*1024)
+	trunc := TruncateDiffText(huge, MaxTurnEventDiffBytes)
+	if len(trunc) > MaxTurnEventDiffBytes || jsonEncodedStringBytes(trunc) > MaxTurnEventDiffBytes {
+		t.Fatalf("TruncateDiffText exceeded 256 KiB budget: raw=%d json=%d", len(trunc), jsonEncodedStringBytes(trunc))
+	}
+}
+
+func TestSubagentTranslatorCoalescingRelayedAndTerminalOrder(t *testing.T) {
+	var mu sync.Mutex
+	var events []string
+	var startCalls int
+	deltaAfterDone := false
+	doneSeen := false
+
+	tr := NewSubagentTranslator("acp", 20*time.Millisecond, SubagentEmitter{
+		OnStart: func(id, name string, input map[string]any) {
+			mu.Lock()
+			startCalls++
+			events = append(events, "start:"+id+":"+name)
+			mu.Unlock()
+		},
+		OnDelta: func(id, delta string) {
+			mu.Lock()
+			if doneSeen {
+				deltaAfterDone = true
+			}
+			events = append(events, "delta:"+strings.TrimSpace(delta))
+			mu.Unlock()
+		},
+		OnDone: func(id, name, out string, isErr bool) {
+			mu.Lock()
+			doneSeen = true
+			events = append(events, fmt.Sprintf("done:%s:%v:%s", id, isErr, out))
+			mu.Unlock()
+		},
+	})
+	defer tr.Dispose()
+
+	// 1. 嵌套 SessionUpdate 内部工具 completed 绝不可把子代理误判为终态。
+	act, ok := ParseChildActivityPayload(map[string]any{
+		"childSessionId": "child-1",
+		"type":           "update",
+		"update": map[string]any{
+			"sessionUpdate": "tool_call_update",
+			"toolCallId":    "t1",
+			"title":         "Read file",
+			"status":        "completed",
+		},
+	})
+	if !ok || act.Status != "" || !act.IsToolCall {
+		t.Fatalf("nested tool completed must not produce terminal subagent status: %+v", act)
+	}
+	tr.HandleActivity(act)
+
+	// 2. 中继 `<childId>:<callId>` 工具事件被正确吸收。
+	if !tr.HandleRelayedToolUpdate(BaseDialect{}, map[string]any{
+		"toolCallId": "child-1:call-2",
+		"title":      "Search symbols",
+		"status":     "running",
+	}) {
+		t.Fatalf("expected relayed tool update to be absorbed")
+	}
+
+	// 等待 20ms 合并窗口刷出 delta。
+	waitCond(t, time.Second, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, e := range events {
+			if strings.HasPrefix(e, "delta:") {
+				return true
+			}
+		}
+		return false
+	}, "coalesced delta emitted")
+
+	// 3. 并发发送状态终结与额外输出，绝不允许 done 之后再出 delta。
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			tr.HandleActivity(ChildActivity{ChildID: "child-1", Line: fmt.Sprintf("extra-%d", idx)})
+		}(i)
+	}
+	tr.HandleActivity(ChildActivity{ChildID: "child-1", Status: "completed", Line: "All done"})
+	tr.FinishAll(false, "")
+	wg.Wait()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if startCalls != 1 || !doneSeen || deltaAfterDone {
+		t.Fatalf("invalid subagent lifecycle: starts=%d done=%v deltaAfterDone=%v events=%v", startCalls, doneSeen, deltaAfterDone, events)
+	}
+}
