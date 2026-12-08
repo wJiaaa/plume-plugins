@@ -138,7 +138,7 @@ func isBlockedConfigOverrideExpr(expr string) bool {
 		key = s[:eq]
 	}
 	key = strings.ToLower(strings.Trim(strings.TrimSpace(key), `"'`))
-	for _, prefix := range []string{"approval_policy", "sandbox_mode", "sandbox_workspace_write"} {
+	for _, prefix := range []string{"approval_policy", "approvals_reviewer", "sandbox_mode", "sandbox_workspace_write"} {
 		if key == prefix || strings.HasPrefix(key, prefix+".") {
 			return true
 		}

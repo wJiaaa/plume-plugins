@@ -13,7 +13,7 @@ import (
 )
 
 const (
-	defaultClientVersion       = "0.1.0"
+	defaultClientVersion       = "0.3.0"
 	defaultIdleTimeout         = 10 * time.Minute
 	defaultMaxStartAttempts    = 3
 	defaultRequestTimeout      = 30 * time.Second
@@ -37,6 +37,8 @@ type Options struct {
 	LineageWaitTimeout time.Duration
 	Logger             protocol.Logger
 	OnRateLimitsUpdate func(snapshot *protocol.AccountRateLimitSnapshot)
+	OnSkillsChanged    func()
+	OnMCPStartupStatus func(status protocol.MCPStartupStatus)
 }
 
 // Status 描述共享 codex app-server 宿主池的实时运行状态。
@@ -93,6 +95,8 @@ type AppServerHost struct {
 	lineageWaitTimeout time.Duration
 	logger             protocol.Logger
 	onRateLimitsUpdate func(*protocol.AccountRateLimitSnapshot)
+	onSkillsChanged    func()
+	onMCPStartupStatus func(protocol.MCPStartupStatus)
 
 	mu                  sync.Mutex
 	session             *activeSession
@@ -111,6 +115,9 @@ type AppServerHost struct {
 	threadClosedWaiters map[string]map[uint64]chan bool
 	nextWaiterID        uint64
 	latestRateLimits    *protocol.AccountRateLimitSnapshot
+	cachedConfig        *protocol.EffectiveConfigSummary
+	mcpStartupStatuses  map[string]protocol.MCPStartupStatus
+	threadStatuses      map[string]string
 }
 
 // New 创建单进程共享 codex app-server 宿主池。
@@ -159,6 +166,8 @@ func New(opts Options) *AppServerHost {
 		lineageWaitTimeout:  lineageWait,
 		logger:              opts.Logger,
 		onRateLimitsUpdate:  opts.OnRateLimitsUpdate,
+		onSkillsChanged:     opts.OnSkillsChanged,
+		onMCPStartupStatus:  opts.OnMCPStartupStatus,
 		shutdownCtx:         sctx,
 		shutdownCancel:      scancel,
 		subscriptions:       make(map[string]*threadSubscription),
@@ -167,6 +176,8 @@ func New(opts Options) *AppServerHost {
 		lineageWaiters:      make(map[string]map[uint64]chan struct{}),
 		loadedThreads:       make(map[string]bool),
 		threadClosedWaiters: make(map[string]map[uint64]chan bool),
+		mcpStartupStatuses:  make(map[string]protocol.MCPStartupStatus),
+		threadStatuses:      make(map[string]string),
 	}
 }
 

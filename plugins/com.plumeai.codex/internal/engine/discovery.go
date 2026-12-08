@@ -59,6 +59,7 @@ type RateLimitsResult struct {
 	Snapshot     *protocol.AccountRateLimitSnapshot `json:"snapshot"`
 	FetchedAtMs  int64                              `json:"fetchedAtMs"`
 	AuthRequired bool                               `json:"authRequired"`
+	IsThirdParty bool                               `json:"isThirdParty"`
 	Error        string                             `json:"error,omitempty"`
 }
 
@@ -79,6 +80,9 @@ type DiscoveryService struct {
 	cachedCommands     []pluginapi.EngineSlashCommand
 	commandsCachedAt   time.Time
 	commandsCached     bool
+	cwdCommands        map[string]cwdSkillsCacheEntry
+	skillsCacheGen     uint64
+	forceReloadSkills  bool
 }
 
 // NewDiscoveryService 创建新的 Codex 环境探测与发现服务。
@@ -227,6 +231,13 @@ func (d *DiscoveryService) ReadRateLimits(ctx context.Context) RateLimitsResult 
 	if _, err := d.host.EnsureStarted(ctx, ver); err != nil {
 		return d.handleRateLimitsError(ctx, err)
 	}
+	if cfg, ok := d.readEffectiveConfig(ctx, ver); ok && cfg.IsThirdPartyProvider() {
+		fetchedAt := time.Now().UnixMilli()
+		if d.store != nil {
+			_ = d.store.Set(ctx, RateLimitsStoreKey, StoredRateLimitsSnapshot{FetchedAtMs: fetchedAt, IsThirdParty: true})
+		}
+		return RateLimitsResult{FetchedAtMs: fetchedAt, IsThirdParty: true}
+	}
 
 	raw, err := d.host.Request(ctx, protocol.MethodAccountRateLimitsRead, nil, rateLimitsTimeout, ver)
 	if err != nil && isRetryableTokenExpiredError(err) {
@@ -236,6 +247,13 @@ func (d *DiscoveryService) ReadRateLimits(ctx context.Context) RateLimitsResult 
 		raw, err = d.host.Request(ctx, protocol.MethodAccountRateLimitsRead, nil, rateLimitsTimeout, ver)
 	}
 	if err != nil {
+		if d.isAPIKeyAccount(ctx, ver) {
+			fetchedAt := time.Now().UnixMilli()
+			if d.store != nil {
+				_ = d.store.Set(ctx, RateLimitsStoreKey, StoredRateLimitsSnapshot{FetchedAtMs: fetchedAt, IsThirdParty: true})
+			}
+			return RateLimitsResult{FetchedAtMs: fetchedAt, IsThirdParty: true}
+		}
 		return d.handleRateLimitsError(ctx, err)
 	}
 

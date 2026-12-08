@@ -59,7 +59,12 @@ func formatAgentMessageQuestions(raw any) string {
 			continue
 		}
 		header := strings.TrimSpace(asString(rec["header"]))
-		question := strings.TrimSpace(firstNonEmptyStr(asString(rec["question"]), asString(rec["text"]), asString(rec["prompt"])))
+		question := strings.TrimSpace(firstNonEmptyStr(
+			asString(rec["question"]),
+			asString(rec["title"]),
+			asString(rec["text"]),
+			asString(rec["prompt"]),
+		))
 		title := question
 		if header != "" && question != "" && header != question {
 			title = header + "：" + question

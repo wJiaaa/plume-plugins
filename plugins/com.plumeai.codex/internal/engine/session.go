@@ -64,6 +64,11 @@ func (s SDKTurnRun) AskHuman(ctx context.Context, req pluginsdk.AskHumanRequest)
 // SessionStore 返回当前会话级 KV 客户端。
 func (s SDKTurnRun) SessionStore() KVStore { return s.Run.SessionStore() }
 
+// SessionStoreFor 返回面向指定会话 ID 的 KV 客户端（用于 action="fork" 读取源会话绑定）。
+func (s SDKTurnRun) SessionStoreFor(sessionID string) KVStore {
+	return s.Run.SessionStoreFor(sessionID)
+}
+
 // ReadMedia 通过宿主受控 media.rw 分块读取只读媒体附件字节。
 func (s SDKTurnRun) ReadMedia(ctx context.Context, uri string) ([]byte, string, bool, error) {
 	return readMediaChunkedViaHost(ctx, s.Run.Host, uri)
@@ -95,6 +100,7 @@ type SessionOptions struct {
 	OnObservedContextWindow func(ctx context.Context, modelID string, windowTokens int)
 	Logger                  protocol.Logger
 	SteerReadyWait          time.Duration
+	OverloadRetryBaseDelay  time.Duration
 }
 
 type activeTurnEntry struct {
@@ -109,18 +115,15 @@ type activeTurnEntry struct {
 	interruptReq     bool
 	interruptSentFor string
 	readyCh          chan struct{}
-	readyOnce        sync.Once
+	readyClosed      bool
 	triggerInterrupt func()
 }
 
-func (e *activeTurnEntry) markReady() {
-	e.readyOnce.Do(func() { close(e.readyCh) })
-}
-
 type turnTerminalState struct {
-	kind     string // "completed" | "aborted" | "transport_error"
-	status   string
-	errorMsg string
+	kind           string // "completed" | "aborted" | "transport_error"
+	status         string
+	errorMsg       string
+	codexErrorInfo any
 }
 
 // SessionCoordinator 协调 Plume 会话线程绑定与单个回合的完整生命周期。
@@ -131,11 +134,15 @@ type SessionCoordinator struct {
 	onObservedContextWindow func(ctx context.Context, modelID string, windowTokens int)
 	logger                  protocol.Logger
 	steerReadyWait          time.Duration
+	overloadRetryBaseDelay  time.Duration
 
-	mu                   sync.Mutex
-	activeTurns          map[string]*activeTurnEntry
-	completedTurnsByThr  map[string][]string
-	lastServiceTierByThr map[string]string
+	mu                       sync.Mutex
+	activeTurns              map[string]*activeTurnEntry
+	completedTurnsByThr      map[string][]string
+	lastServiceTierByThr     map[string]string
+	threadModelByThr         map[string]string
+	additionalCtxUnsupported map[string]bool
+	summaryUnsupported       map[string]bool
 }
 
 // NewSessionCoordinator 创建新的 Codex 会话协调器。
@@ -144,16 +151,22 @@ func NewSessionCoordinator(opts SessionOptions) *SessionCoordinator {
 	if wait <= 0 {
 		wait = defaultSteerReadyWait
 	}
+	overloadBase := opts.OverloadRetryBaseDelay
+	if overloadBase <= 0 {
+		overloadBase = time.Second
+	}
 	return &SessionCoordinator{
-		host:                    opts.Host,
-		discovery:               opts.Discovery,
-		getSettings:             opts.GetSettings,
-		onObservedContextWindow: opts.OnObservedContextWindow,
-		logger:                  opts.Logger,
-		steerReadyWait:          wait,
-		activeTurns:             make(map[string]*activeTurnEntry),
-		completedTurnsByThr:     make(map[string][]string),
-		lastServiceTierByThr:    make(map[string]string),
+		host:                     opts.Host,
+		discovery:                opts.Discovery,
+		getSettings:              opts.GetSettings,
+		onObservedContextWindow:  opts.OnObservedContextWindow,
+		logger:                   opts.Logger,
+		steerReadyWait:           wait,
+		overloadRetryBaseDelay:   overloadBase,
+		activeTurns:              make(map[string]*activeTurnEntry),
+		completedTurnsByThr:      make(map[string][]string),
+		lastServiceTierByThr:     make(map[string]string),
+		additionalCtxUnsupported: make(map[string]bool),
 	}
 }
 
@@ -173,10 +186,7 @@ func (c *SessionCoordinator) RunTurn(ctx context.Context, run TurnRun) pluginapi
 
 	cli, err := c.discovery.ProbeCLI(ctx, false)
 	if err != nil {
-		if isAbortErr(ctx, err) {
-			return pluginapi.EngineTurnResult{StopReason: "aborted"}
-		}
-		return pluginapi.EngineTurnResult{StopReason: "error", ErrorMessage: translator.FormatErrorMessage(err)}
+		return abortOrErrorTurnResult(ctx, err)
 	}
 	if !cli.Found {
 		msg := cli.Error
@@ -185,14 +195,16 @@ func (c *SessionCoordinator) RunTurn(ctx context.Context, run TurnRun) pluginapi
 		}
 		return pluginapi.EngineTurnResult{StopReason: "error", ErrorMessage: msg}
 	}
-
 	switch strings.TrimSpace(req.Action) {
 	case "compact":
 		return c.runCompactTurn(ctx, run, cli)
 	case "title":
 		return c.runTitleTurn(ctx, run, cli)
+	case "revert":
+		return c.runRevertTurn(ctx, run)
+	case "fork":
+		return c.runForkTurn(ctx, run)
 	}
-
 	ver := derefStr(cli.Version)
 	if _, err := c.host.EnsureStarted(ctx, ver); err != nil {
 		if isAbortErr(ctx, err) {
@@ -231,6 +243,7 @@ func (c *SessionCoordinator) RunTurn(ctx context.Context, run TurnRun) pluginapi
 		ReadOnly:                 req.ReadOnly,
 		Model:                    reqModel,
 		DeveloperInstructions:    devInstr,
+		ExtraWritableRoots:       req.ExtraRoots,
 		SupportsGranularApproval: &supportsGranular,
 	})
 
@@ -238,10 +251,12 @@ func (c *SessionCoordinator) RunTurn(ctx context.Context, run TurnRun) pluginapi
 	if reqMeta != nil {
 		reqSupportsFast = reqMeta.SupportsFast
 	}
+	reqEffort := resolveValidatedEffort(req.ThinkingEffort, settings.DefaultEffort, reqMeta)
 	ensured, err := c.ensureThread(ctx, ensureThreadParams{
 		run:                   run,
 		cwd:                   cwd,
 		model:                 reqModel,
+		effort:                reqEffort,
 		settings:              settings,
 		requestedSupportsFast: reqSupportsFast,
 		turnPolicy:            basePolicy,
@@ -255,10 +270,7 @@ func (c *SessionCoordinator) RunTurn(ctx context.Context, run TurnRun) pluginapi
 		mcpServerNames:        mcpNames,
 	})
 	if err != nil {
-		if isAbortErr(ctx, err) {
-			return pluginapi.EngineTurnResult{StopReason: "aborted"}
-		}
-		return pluginapi.EngineTurnResult{StopReason: "error", ErrorMessage: translator.FormatErrorMessage(err)}
+		return abortOrErrorTurnResult(ctx, err)
 	}
 
 	threadID := ensured.threadID
@@ -285,6 +297,7 @@ func (c *SessionCoordinator) RunTurn(ctx context.Context, run TurnRun) pluginapi
 		Model:                    effectiveModel,
 		Effort:                   effort,
 		DeveloperInstructions:    devInstr,
+		ExtraWritableRoots:       req.ExtraRoots,
 		SupportsGranularApproval: &supportsGranular,
 	})
 
@@ -294,14 +307,6 @@ func (c *SessionCoordinator) RunTurn(ctx context.Context, run TurnRun) pluginapi
 	}
 	tierVal, hasTier, tierNull := c.resolveTurnServiceTier(threadID, settings, effSupportsFast)
 	return c.executeTurnOnThread(ctx, run, ensured, cwd, effectiveModel, effort, ver, turnPolicy, tierVal, hasTier, tierNull, mcpFP, mcpNames, devInstrHash)
-}
-
-func normalizeSteerPermissionMode(mode string) string {
-	norm := strings.ToLower(strings.TrimSpace(mode))
-	if norm == "" {
-		return "auto"
-	}
-	return norm
 }
 
 // SteerTurn 向运行中的 Codex 回合发送 turn/steer 追问。
@@ -326,11 +331,12 @@ func (c *SessionCoordinator) SteerTurn(ctx context.Context, req pluginapi.Engine
 	}
 	expectedID := entry.codexTurnID
 	codexVer := entry.codexVersion
+	readyCh := entry.readyCh
 	entry.mu.Unlock()
-	if expectedID == "" && c.steerReadyWait > 0 {
+	if expectedID == "" && c.steerReadyWait > 0 && readyCh != nil {
 		timer := time.NewTimer(c.steerReadyWait)
 		select {
-		case <-entry.readyCh:
+		case <-readyCh:
 			timer.Stop()
 		case <-timer.C:
 		case <-ctx.Done():

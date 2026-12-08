@@ -182,6 +182,8 @@ func (p *Plugin) rpcSaveSettings(ctx context.Context, rawParams json.RawMessage,
 		} else {
 			p.hostPool.Shutdown("settings_updated")
 		}
+	} else if prev.FastMode != next.FastMode || prev.DefaultEffort != next.DefaultEffort {
+		p.syncLiveThreadSettingsAsync(prev, next)
 	}
 
 	draft := DraftFromSettings(next)

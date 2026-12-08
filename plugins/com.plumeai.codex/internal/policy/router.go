@@ -20,10 +20,11 @@ type TurnActor interface {
 
 // ServerRequestContext 保存单次反向请求路由所需的回合交互器与权限上下文。
 type ServerRequestContext struct {
-	Actor          TurnActor
-	PermissionMode string
-	ReadOnly       bool
-	CWD            string
+	Actor             TurnActor
+	PermissionMode    string
+	ReadOnly          bool
+	CWD               string
+	LookupFileChanges func(threadID, itemID string) FileChangeLookupResult
 }
 
 var supportedServerRequestMethods = map[string]bool{
@@ -244,14 +245,27 @@ func (r *ServerRequestRouter) handleFileChangeApproval(ctx context.Context, para
 	if ctx.Err() != nil {
 		return map[string]any{"decision": "cancel"}
 	}
+	threadID := nonEmptyStr(params["threadId"])
+	itemID := nonEmptyStr(params["itemId"])
 	grantRoot := nonEmptyStr(params["grantRoot"])
 	reason := nonEmptyStr(params["reason"])
-	candidates, extraPaths := extractFileChangeApprovalCandidates(params, grantRoot)
+	var lookup FileChangeLookupResult
+	if rc.LookupFileChanges != nil && itemID != "" {
+		lookup = rc.LookupFileChanges(threadID, itemID)
+	}
+	candidates, extraPaths, diffPreview := extractFileChangeApprovalCandidates(params, grantRoot, lookup.Items)
 
 	sens := IsSensitiveTarget("", candidates, rc.CWD)
+	unknownTargets := len(candidates) == 0 && grantRoot == ""
 	var lines []string
 	if sens.Sensitive {
 		lines = append(lines, fmt.Sprintf("⚠️ 高风险警示：该文件变更涉及敏感目录或文件（%s），请仔细核实。", strings.Join(sens.Reasons, "、")))
+	}
+	if lookup.Truncated > 0 {
+		lines = append(lines, fmt.Sprintf("⚠️ 高风险警示：本次变更超出展示上限，另有 %d 个文件路径未展示，请谨慎确认。", lookup.Truncated))
+	}
+	if unknownTargets {
+		lines = append(lines, "⚠️ 高风险警示：未能获取本次文件变更的具体路径列表，请谨慎确认。")
 	}
 	if grantRoot != "" {
 		lines = append(lines, "授权根目录："+grantRoot)
@@ -262,6 +276,9 @@ func (r *ServerRequestRouter) handleFileChangeApproval(ctx context.Context, para
 			shown = shown[:8]
 		}
 		lines = append(lines, "涉及路径："+strings.Join(shown, "、"))
+	}
+	if diffPreview != "" {
+		lines = append(lines, "变更预览：\n"+diffPreview)
 	}
 	if reason != "" {
 		lines = append(lines, "原因："+reason)
@@ -275,6 +292,9 @@ func (r *ServerRequestRouter) handleFileChangeApproval(ctx context.Context, para
 	if sens.Sensitive {
 		title = "高风险文件修改审批（涉及敏感路径）"
 		risk = "high"
+	} else if lookup.Truncated > 0 || unknownTargets {
+		title = "高风险文件修改审批（路径不完整）"
+		risk = "high"
 	}
 	desc := strings.Join(lines, "\n")
 	if desc == "" {
@@ -282,6 +302,7 @@ func (r *ServerRequestRouter) handleFileChangeApproval(ctx context.Context, para
 	}
 	details, _ := json.Marshal(map[string]any{
 		"method":           protocol.MethodFileChangeRequestApproval,
+		"itemId":           itemID,
 		"grantRoot":        grantRoot,
 		"paths":            extraPaths,
 		"reason":           reason,

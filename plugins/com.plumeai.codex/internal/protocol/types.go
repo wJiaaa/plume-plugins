@@ -5,34 +5,81 @@ import (
 	"context"
 	"encoding/json"
 	"math"
+	"sort"
 	"strconv"
+	"strings"
 )
 
 // Codex app-server JSON-RPC 方法名常量（对齐 codex-cli 0.174.0 并保留旧版兼容方法）。
 const (
-	MethodInitialize                      = "initialize"
-	MethodInitialized                     = "initialized"
-	MethodModelList                       = "model/list"
-	MethodThreadStart                     = "thread/start"
-	MethodThreadResume                    = "thread/resume"
-	MethodThreadUnarchive                 = "thread/unarchive"
-	MethodThreadUnsubscribe               = "thread/unsubscribe"
-	MethodThreadCompactStart              = "thread/compact/start"
-	MethodThreadClosed                    = "thread/closed"
-	MethodSkillsList                      = "skills/list"
-	MethodTurnStart                       = "turn/start"
-	MethodTurnSteer                       = "turn/steer"
-	MethodTurnInterrupt                   = "turn/interrupt"
-	MethodAccountRead                     = "account/read"
-	MethodAccountRateLimitsRead           = "account/rateLimits/read"
-	MethodCommandExecutionRequestApproval = "item/commandExecution/requestApproval"
-	MethodFileChangeRequestApproval       = "item/fileChange/requestApproval"
-	MethodPermissionsRequestApproval      = "item/permissions/requestApproval"
-	MethodToolRequestUserInput            = "item/tool/requestUserInput"
-	MethodLegacyToolRequestUserInput      = "tool/requestUserInput"
-	MethodMcpServerElicitationRequest     = "mcpServer/elicitation/request"
-	MethodServerRequestResolved           = "serverRequest/resolved"
+	MethodInitialize                         = "initialize"
+	MethodInitialized                        = "initialized"
+	MethodConfigRead                         = "config/read"
+	MethodModelList                          = "model/list"
+	MethodThreadStart                        = "thread/start"
+	MethodThreadResume                       = "thread/resume"
+	MethodThreadFork                         = "thread/fork"
+	MethodThreadRevert                       = "thread/revert"
+	MethodThreadTurnsList                    = "thread/turns/list"
+	MethodThreadUnarchive                    = "thread/unarchive"
+	MethodThreadUnsubscribe                  = "thread/unsubscribe"
+	MethodThreadCompactStart                 = "thread/compact/start"
+	MethodThreadSettingsUpdate               = "thread/settings/update"
+	MethodThreadNameSet                      = "thread/name/set"
+	MethodThreadBackgroundTerminalsList      = "thread/backgroundTerminals/list"
+	MethodThreadBackgroundTerminalsTerminate = "thread/backgroundTerminals/terminate"
+	MethodThreadBackgroundTerminalsClean     = "thread/backgroundTerminals/clean"
+	MethodThreadClosed                       = "thread/closed"
+	MethodSkillsList                         = "skills/list"
+	MethodTurnStart                          = "turn/start"
+	MethodTurnSteer                          = "turn/steer"
+	MethodTurnInterrupt                      = "turn/interrupt"
+	MethodAccountRead                        = "account/read"
+	MethodAccountRateLimitsRead              = "account/rateLimits/read"
+	MethodCommandExecutionRequestApproval    = "item/commandExecution/requestApproval"
+	MethodFileChangeRequestApproval          = "item/fileChange/requestApproval"
+	MethodPermissionsRequestApproval         = "item/permissions/requestApproval"
+	MethodToolRequestUserInput               = "item/tool/requestUserInput"
+	MethodLegacyToolRequestUserInput         = "tool/requestUserInput"
+	MethodMcpServerElicitationRequest        = "mcpServer/elicitation/request"
+	MethodServerRequestResolved              = "serverRequest/resolved"
 )
+
+// EffectiveConfigSummary 保存 config/read 返回的关键生效配置摘要。
+type EffectiveConfigSummary struct {
+	ModelProvider     string `json:"modelProvider,omitempty"`
+	ReasoningSummary  string `json:"reasoningSummary,omitempty"`
+	ServiceTier       string `json:"serviceTier,omitempty"`
+	ApprovalsReviewer string `json:"approvalsReviewer,omitempty"`
+	OpenAIBaseURL     string `json:"openaiBaseUrl,omitempty"`
+}
+
+// IsThirdPartyProvider 报告当前配置是否显式指向非 OpenAI 的第三方模型提供方（如 Bedrock/Ollama/Azure）。
+func (c EffectiveConfigSummary) IsThirdPartyProvider() bool {
+	mp := strings.ToLower(strings.TrimSpace(c.ModelProvider))
+	return mp != "" && mp != "openai"
+}
+
+// ThreadTurnSummary 描述 thread/turns/list 返回的单条回合摘要。
+type ThreadTurnSummary struct {
+	ID     string `json:"id"`
+	Status string `json:"status,omitempty"`
+}
+
+// BackgroundTerminal 描述 Codex 线程内仍在运行的统一执行后台终端。
+type BackgroundTerminal struct {
+	ItemID    string `json:"itemId"`
+	ProcessID string `json:"processId"`
+	Command   string `json:"command"`
+	CWD       string `json:"cwd"`
+}
+
+// MCPStartupStatus 描述单个 MCP 服务在 app-server 侧的启动状态通知。
+type MCPStartupStatus struct {
+	Server string `json:"server"`
+	Status string `json:"status"`
+	Error  string `json:"error,omitempty"`
+}
 
 // RPCID 表示 jsonrpc_lite 合法请求标识符（整数或字符串），保留原始 JSON 编码以便精准回包。
 type RPCID struct {
@@ -162,9 +209,10 @@ type PluginSettings struct {
 	ExtraArgs     []string `json:"extraArgs"`
 }
 
-// ThreadSubscriptionHandlers 定义单个 Codex 线程订阅者接收通知、超限通知、反向请求与传输错误的回调。
+// ThreadSubscriptionHandlers 定义单个 Codex 线程订阅者接收通知、超限通知、子代理文件变更、反向请求与传输错误的回调。
 type ThreadSubscriptionHandlers struct {
 	OnNotification          func(method string, params map[string]any)
+	OnChildFileChange       func(method string, params map[string]any)
 	OnOversizedNotification func(ev OversizedNotification)
 	OnServerRequest         func(ctx context.Context, method string, params map[string]any, reqID RPCID) (any, error)
 	OnTransportError        func(err error)
@@ -264,6 +312,73 @@ func pickFloatPtr(rec map[string]any, keys ...string) *float64 {
 		}
 	}
 	return nil
+}
+
+// SelectRateLimitEntry 确定性地从配额响应或推送中挑选主配额桶（优先 "codex"）。
+// ignoreForeignUpdate 为 true（用于 account/rateLimits/updated 增量推送）时，非 "codex" 模型专属桶会被忽略而不覆写主配额。
+func SelectRateLimitEntry(payload map[string]any, ignoreForeignUpdate bool) (map[string]any, bool) {
+	if payload == nil {
+		return nil, false
+	}
+	byID, _ := payload["rateLimitsByLimitId"].(map[string]any)
+	if byID == nil {
+		byID, _ = payload["rate_limits_by_limit_id"].(map[string]any)
+	}
+	if len(byID) > 0 {
+		if codexEntry, ok := byID["codex"].(map[string]any); ok && codexEntry != nil {
+			return codexEntry, true
+		}
+		if ignoreForeignUpdate {
+			return nil, false
+		}
+	}
+
+	top, _ := payload["rateLimits"].(map[string]any)
+	if top == nil {
+		top, _ = payload["rate_limits"].(map[string]any)
+	}
+	if top != nil {
+		lid := strings.ToLower(strings.TrimSpace(derefStringPtr(pickStringPtr(top, "limitId", "limit_id"))))
+		if lid == "" || lid == "codex" {
+			return top, true
+		}
+		if ignoreForeignUpdate {
+			return nil, false
+		}
+	}
+
+	if len(byID) > 0 {
+		keys := make([]string, 0, len(byID))
+		for k := range byID {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			if m, ok := byID[k].(map[string]any); ok && m != nil {
+				return m, true
+			}
+		}
+	}
+	if top != nil {
+		return top, true
+	}
+	if ignoreForeignUpdate {
+		lid := strings.ToLower(strings.TrimSpace(derefStringPtr(pickStringPtr(payload, "limitId", "limit_id"))))
+		if lid != "" && lid != "codex" {
+			return nil, false
+		}
+		if payload["primary"] != nil || payload["secondary"] != nil || payload["credits"] != nil || payload["planType"] != nil || payload["plan_type"] != nil {
+			return payload, true
+		}
+	}
+	return nil, false
+}
+
+func derefStringPtr(p *string) string {
+	if p == nil {
+		return ""
+	}
+	return *p
 }
 
 func asBool(v any) bool {

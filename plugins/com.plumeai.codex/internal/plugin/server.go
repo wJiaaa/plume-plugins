@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"sync"
 	"time"
 
@@ -14,14 +13,13 @@ import (
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.codex/internal/protocol"
 	"github.com/wJiaaa/plume/pkg/pluginapi"
 	"github.com/wJiaaa/plume/pkg/pluginsdk"
-	"github.com/wJiaaa/plume/pkg/uischema"
 )
 
 const (
 	// PluginID 是本插件的唯一反向域名标识。
 	PluginID = "com.plumeai.codex"
 	// PluginVersion 是本插件编译期语义版本。
-	PluginVersion = "0.1.0"
+	PluginVersion = "0.3.0"
 	// EngineID 是 manifest.json 中声明的外部引擎 ID。
 	EngineID = "codex"
 	// defaultHostRequestTimeout 为共享 app-server 的默认单次 RPC 超时，防止零超时永久挂起。
@@ -164,27 +162,28 @@ type Plugin struct {
 	sessions  *engine.SessionCoordinator
 	logger    protocol.Logger
 
-	mu                 sync.Mutex
-	settingsRev        uint64
-	railMeterRev       uint64
-	settingsMounted    bool
-	railMeterMounted   bool
-	lastCLI            engine.CLIInfo
-	lastModels         []pluginapi.EngineModel
-	lastModelsCache    bool
-	lastModelsCachedAt int64
-	lastModelsErr      string
-	lastRateLimits     *protocol.AccountRateLimitSnapshot
-	lastRateLimitsAt   int64
-	lastRateAuthReq    bool
-	lastRateErr        string
-	lastRuntimeErr     string
-	draft              *SettingsFormDraft
-	refreshingModels   bool
-	readingQuota       bool
-	restartingServer   bool
-	ratePushRunning    bool
-	ratePushPending    bool
+	mu                   sync.Mutex
+	settingsRev          uint64
+	railMeterRev         uint64
+	settingsMounted      bool
+	railMeterMounted     bool
+	lastCLI              engine.CLIInfo
+	lastModels           []pluginapi.EngineModel
+	lastModelsCache      bool
+	lastModelsCachedAt   int64
+	lastModelsErr        string
+	lastRateLimits       *protocol.AccountRateLimitSnapshot
+	lastRateLimitsAt     int64
+	lastRateAuthReq      bool
+	lastRateIsThirdParty bool
+	lastRateErr          string
+	lastRuntimeErr       string
+	draft                *SettingsFormDraft
+	refreshingModels     bool
+	readingQuota         bool
+	restartingServer     bool
+	ratePushRunning      bool
+	ratePushPending      bool
 }
 
 // New 构造并注册 Codex 原生插件服务端。
@@ -209,6 +208,7 @@ func New(opts Options) (*Plugin, error) {
 		RequestTimeout:     defaultHostRequestTimeout,
 		Logger:             logger,
 		OnRateLimitsUpdate: p.onRateLimitsPush,
+		OnSkillsChanged:    p.onSkillsChanged,
 	})
 	p.discovery = engine.NewDiscoveryService(engine.DiscoveryOptions{
 		ProcessStdio: bridge,
@@ -232,11 +232,12 @@ func New(opts Options) (*Plugin, error) {
 		API:     pluginapi.VersionRange{Major: 2, MinMinor: 1, MaxMinor: 1},
 	})
 	if err := srv.Engine(EngineID, pluginsdk.EngineHandler{
-		ListModels:   p.handleListModels,
-		ListCommands: p.handleListCommands,
-		RunTurn:      p.handleRunTurn,
-		SteerTurn:    p.handleSteerTurn,
-		CancelTurn:   p.handleCancelTurn,
+		ListModels:         p.handleListModels,
+		ListCommands:       p.handleListCommands,
+		ListCommandsForCWD: p.handleListCommandsForCWD,
+		RunTurn:            p.handleRunTurn,
+		SteerTurn:          p.handleSteerTurn,
+		CancelTurn:         p.handleCancelTurn,
 	}); err != nil {
 		return nil, err
 	}
@@ -290,6 +291,11 @@ func (p *Plugin) handleListCommands(ctx context.Context, h *pluginsdk.Host) ([]p
 	return p.discovery.ListCommands(ctx), nil
 }
 
+func (p *Plugin) handleListCommandsForCWD(ctx context.Context, cwd string, h *pluginsdk.Host) ([]pluginapi.EngineSlashCommand, error) {
+	p.bridge.bind(h)
+	return p.discovery.ListCommandsForCWD(ctx, cwd), nil
+}
+
 func (p *Plugin) handleRunTurn(ctx context.Context, run pluginsdk.EngineTurnRun) (pluginapi.EngineTurnResult, error) {
 	p.bridge.bind(run.Host)
 	return p.sessions.RunTurn(ctx, engine.SDKTurnRun{Run: run}), nil
@@ -311,6 +317,7 @@ func (p *Plugin) onRateLimitsPush(snap *protocol.AccountRateLimitSnapshot) {
 	p.lastRateLimits = snap.Clone()
 	p.lastRateLimitsAt = time.Now().UnixMilli()
 	p.lastRateAuthReq = false
+	p.lastRateIsThirdParty = false
 	p.lastRateErr = ""
 	p.ratePushPending = true
 	shouldStart := !p.ratePushRunning
@@ -371,27 +378,4 @@ func (p *Plugin) readSettings(ctx context.Context) (protocol.PluginSettings, err
 		}
 	}
 	return out, nil
-}
-
-func (p *Plugin) publishDocumentExplicit(h *pluginsdk.Host, surfaceID, slotID string, rev uint64, doc uischema.Document) error {
-	if h == nil {
-		return nil
-	}
-	if err := doc.Validate(); err != nil {
-		return fmt.Errorf("validate ui document %s: %w", doc.ID, err)
-	}
-	rawDoc, err := json.Marshal(doc)
-	if err != nil {
-		return err
-	}
-	if len(rawDoc) > uischema.MaxDocumentBytes {
-		return fmt.Errorf("ui document %s exceeds 64 KiB limit (%d bytes)", doc.ID, len(rawDoc))
-	}
-	// 使用无 callScope 的 Background 上下文，防止跨槽位发布时被当前请求 surfaceId/slotId 覆盖。
-	return h.PublishUI(context.Background(), pluginapi.UIPublishBody{
-		SurfaceID: surfaceID,
-		SlotID:    slotID,
-		Revision:  rev,
-		Document:  rawDoc,
-	})
 }

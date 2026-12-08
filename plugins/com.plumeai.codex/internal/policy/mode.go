@@ -3,7 +3,24 @@
 // mode.go 负责将 Plume 回合权限档位精确映射为 Codex thread/turn 策略与 collaborationMode。
 package policy
 
-import "strings"
+import (
+	"fmt"
+	"strings"
+	"unicode/utf8"
+)
+
+// MaxAdditionalContextChunkBytes 是单条 turn/start additionalContext 文本分片的 UTF-8 字节上限。
+const MaxAdditionalContextChunkBytes = 4000
+
+// DefaultApprovalsReviewer 显式将审批路由锁定给用户，防止本地 config.toml 的 auto_review 静默绕过宿主审批。
+const DefaultApprovalsReviewer = "user"
+
+// AdditionalContextEntry 描述 Codex turn/start.additionalContext 映射中的单条应用级上下文分片。
+type AdditionalContextEntry struct {
+	Key   string `json:"-"`
+	Kind  string `json:"kind"`
+	Value string `json:"value"`
+}
 
 // TurnPolicyInput 描述单回合权限映射所需的全部上下文参数。
 type TurnPolicyInput struct {
@@ -23,20 +40,18 @@ type TurnPolicy struct {
 	TurnApprovalPolicy   any
 	TurnSandboxPolicy    map[string]any
 	CollaborationMode    map[string]any
+	ApprovalsReviewer    string
 	EffectiveMode        string // "read_only" | "ask" | "auto" | "full"
 }
 
 // ResolveTurnPolicy 将 Plume 权限档位映射为 Codex 原生沙箱与审批策略。
-// 仅当 model 非空时下发 collaborationMode（非只读显式传 "default" 以清除上轮 plan 残留）。
+// collaborationMode.settings.developer_instructions 始终为 nil，确保保留 Codex 内置 plan/default 模式指令；
+// Plume 追加指令通过 turn/start.additionalContext 单独下发。
 func ResolveTurnPolicy(in TurnPolicyInput) TurnPolicy {
 	trimmedModel := strings.TrimSpace(in.Model)
 	var effortVal any
 	if strings.TrimSpace(in.Effort) != "" {
 		effortVal = strings.TrimSpace(in.Effort)
-	}
-	var devInstrVal any
-	if strings.TrimSpace(in.DeveloperInstructions) != "" {
-		devInstrVal = strings.TrimSpace(in.DeveloperInstructions)
 	}
 	buildCollab := func(mode string) map[string]any {
 		if trimmedModel == "" {
@@ -47,7 +62,7 @@ func ResolveTurnPolicy(in TurnPolicyInput) TurnPolicy {
 			"settings": map[string]any{
 				"model":                  trimmedModel,
 				"reasoning_effort":       effortVal,
-				"developer_instructions": devInstrVal,
+				"developer_instructions": nil,
 			},
 		}
 	}
@@ -59,6 +74,7 @@ func ResolveTurnPolicy(in TurnPolicyInput) TurnPolicy {
 			TurnApprovalPolicy:   "on-request",
 			TurnSandboxPolicy:    map[string]any{"type": "readOnly"},
 			CollaborationMode:    buildCollab("plan"),
+			ApprovalsReviewer:    DefaultApprovalsReviewer,
 			EffectiveMode:        "read_only",
 		}
 	}
@@ -73,6 +89,7 @@ func ResolveTurnPolicy(in TurnPolicyInput) TurnPolicy {
 			TurnApprovalPolicy:   "untrusted",
 			TurnSandboxPolicy:    map[string]any{"type": "readOnly"},
 			CollaborationMode:    defaultCollab,
+			ApprovalsReviewer:    DefaultApprovalsReviewer,
 			EffectiveMode:        "ask",
 		}
 	}
@@ -100,6 +117,7 @@ func ResolveTurnPolicy(in TurnPolicyInput) TurnPolicy {
 			TurnApprovalPolicy:   turnApproval,
 			TurnSandboxPolicy:    map[string]any{"type": "dangerFullAccess"},
 			CollaborationMode:    defaultCollab,
+			ApprovalsReviewer:    DefaultApprovalsReviewer,
 			EffectiveMode:        "full",
 		}
 	}
@@ -115,8 +133,70 @@ func ResolveTurnPolicy(in TurnPolicyInput) TurnPolicy {
 		TurnApprovalPolicy:   "on-request",
 		TurnSandboxPolicy:    sandboxPolicy,
 		CollaborationMode:    defaultCollab,
+		ApprovalsReviewer:    DefaultApprovalsReviewer,
 		EffectiveMode:        "auto",
 	}
+}
+
+// BuildAdditionalContext 将宿主追加指令按 UTF-8 边界切分为 <= MaxAdditionalContextChunkBytes 的有序应用级分片。
+func BuildAdditionalContext(text string) []AdditionalContextEntry {
+	trimmed := strings.ToValidUTF8(strings.TrimSpace(text), "\uFFFD")
+	if trimmed == "" {
+		return nil
+	}
+	chunks := splitUTF8ByMaxBytes(trimmed, MaxAdditionalContextChunkBytes)
+	out := make([]AdditionalContextEntry, 0, len(chunks))
+	for i, chunk := range chunks {
+		out = append(out, AdditionalContextEntry{
+			Key:   fmt.Sprintf("plume_instructions_%02d", i+1),
+			Kind:  "application",
+			Value: chunk,
+		})
+	}
+	return out
+}
+
+// AdditionalContextAsMap 将 AdditionalContextEntry 切片转换为 turn/start.additionalContext 要求的 JSON 对象映射。
+func AdditionalContextAsMap(entries []AdditionalContextEntry) map[string]any {
+	if len(entries) == 0 {
+		return nil
+	}
+	out := make(map[string]any, len(entries))
+	for _, e := range entries {
+		out[e.Key] = map[string]any{
+			"kind":  e.Kind,
+			"value": e.Value,
+		}
+	}
+	return out
+}
+
+func splitUTF8ByMaxBytes(s string, maxBytes int) []string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return []string{s}
+	}
+	var chunks []string
+	start := 0
+	for start < len(s) {
+		end := start + maxBytes
+		if end >= len(s) {
+			chunks = append(chunks, s[start:])
+			break
+		}
+		for end > start && !utf8.RuneStart(s[end]) {
+			end--
+		}
+		if end == start {
+			_, size := utf8.DecodeRuneInString(s[start:])
+			if size <= 0 {
+				size = 1
+			}
+			end = start + size
+		}
+		chunks = append(chunks, s[start:end])
+		start = end
+	}
+	return chunks
 }
 
 func dedupeNonEmptyStrings(items []string) []string {

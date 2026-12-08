@@ -2,6 +2,7 @@
 package policy
 
 import (
+	"path"
 	"strings"
 	"unicode"
 )
@@ -54,8 +55,15 @@ func IsSensitiveTarget(command string, paths []string, cwd string) SensitivityRe
 			continue
 		}
 		candidates = append(candidates, norm)
+		if cleaned := path.Clean(norm); cleaned != norm && cleaned != "." {
+			candidates = append(candidates, cleaned)
+		}
 		if normCwd != "" && !isAbsoluteLike(norm) {
-			candidates = append(candidates, strings.TrimRight(normCwd, "/")+"/"+norm)
+			joined := strings.TrimRight(normCwd, "/") + "/" + norm
+			candidates = append(candidates, joined)
+			if cleaned := path.Clean(joined); cleaned != joined && cleaned != "." {
+				candidates = append(candidates, cleaned)
+			}
 		}
 	}
 

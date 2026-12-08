@@ -24,9 +24,10 @@ func (p *Plugin) handleUIMount(ctx context.Context, req pluginapi.UIMountRequest
 		p.railMeterMounted = true
 		snap := p.lastRateLimits.Clone()
 		authReq := p.lastRateAuthReq
+		isThirdParty := p.lastRateIsThirdParty
 		errMsg := p.lastRateErr
 		p.mu.Unlock()
-		p.publishRailMeter(h, snap, authReq, errMsg)
+		p.publishRailMeter(h, snap, authReq, isThirdParty, errMsg)
 		return nil
 	}
 
@@ -35,12 +36,13 @@ func (p *Plugin) handleUIMount(ctx context.Context, req pluginapi.UIMountRequest
 		p.settingsMounted = true
 		snap := p.lastRateLimits.Clone()
 		authReq := p.lastRateAuthReq
+		isThirdParty := p.lastRateIsThirdParty
 		errMsg := p.lastRateErr
 		p.mu.Unlock()
 
 		p.publishNativeSettings(ctx, h)
 		if snap != nil {
-			p.publishRailMeter(h, snap, authReq, errMsg)
+			p.publishRailMeter(h, snap, authReq, isThirdParty, errMsg)
 		}
 		go func() {
 			probeCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -235,6 +237,8 @@ func (p *Plugin) performSaveSettings(ctx context.Context, h *pluginsdk.Host, val
 			_ = h.NotifyProviderChanged(bgCtx, "settings_restarted")
 			p.publishNativeSettings(bgCtx, h)
 		}(savedDraft)
+	} else if prev.FastMode != next.FastMode || prev.DefaultEffort != next.DefaultEffort {
+		p.syncLiveThreadSettingsAsync(prev, next)
 	}
 }
 
@@ -348,11 +352,12 @@ func (p *Plugin) performReadQuota(ctx context.Context, h *pluginsdk.Host) engine
 	p.lastRateLimits = res.Snapshot.Clone()
 	p.lastRateLimitsAt = res.FetchedAtMs
 	p.lastRateAuthReq = res.AuthRequired
+	p.lastRateIsThirdParty = res.IsThirdParty
 	p.lastRateErr = res.Error
 	settingsMounted := p.settingsMounted
 	p.mu.Unlock()
 
-	p.publishRailMeter(h, res.Snapshot, res.AuthRequired, res.Error)
+	p.publishRailMeter(h, res.Snapshot, res.AuthRequired, res.IsThirdParty, res.Error)
 	if settingsMounted {
 		p.publishNativeSettings(ctx, h)
 	}

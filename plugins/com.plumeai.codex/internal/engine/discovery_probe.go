@@ -302,20 +302,53 @@ func collectErrorCorpus(err error) string {
 }
 
 func extractRawRateLimitEntry(raw map[string]any) map[string]any {
-	if raw == nil {
-		return nil
+	entry, _ := protocol.SelectRateLimitEntry(raw, false)
+	return entry
+}
+
+type hostConfigReader interface {
+	ReadEffectiveConfig(ctx context.Context, cwd, codexVersion string) (protocol.EffectiveConfigSummary, error)
+}
+
+func (d *DiscoveryService) readEffectiveConfig(ctx context.Context, codexVersion string) (protocol.EffectiveConfigSummary, bool) {
+	if cr, ok := d.host.(hostConfigReader); ok {
+		cfg, err := cr.ReadEffectiveConfig(ctx, "", codexVersion)
+		return cfg, err == nil
 	}
-	if rl, ok := raw["rateLimits"].(map[string]any); ok && rl != nil {
-		return rl
+	raw, err := d.host.Request(ctx, protocol.MethodConfigRead, map[string]any{"includeLayers": false}, 5*time.Second, codexVersion)
+	if err != nil {
+		return protocol.EffectiveConfigSummary{}, false
 	}
-	if byID, ok := raw["rateLimitsByLimitId"].(map[string]any); ok {
-		for _, v := range byID {
-			if m, ok := v.(map[string]any); ok && m != nil {
-				return m
-			}
-		}
+	var parsed struct {
+		Config map[string]any `json:"config"`
 	}
-	return nil
+	if json.Unmarshal(raw, &parsed) != nil || parsed.Config == nil {
+		return protocol.EffectiveConfigSummary{}, false
+	}
+	return protocol.EffectiveConfigSummary{
+		ModelProvider:    strings.TrimSpace(strVal(parsed.Config["model_provider"])),
+		ReasoningSummary: strings.TrimSpace(strVal(parsed.Config["model_reasoning_summary"])),
+		ServiceTier:      strings.TrimSpace(strVal(parsed.Config["service_tier"])),
+		OpenAIBaseURL:    strings.TrimSpace(strVal(parsed.Config["openai_base_url"])),
+	}, true
+}
+
+func (d *DiscoveryService) isAPIKeyAccount(ctx context.Context, codexVersion string) bool {
+	actx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	raw, err := d.host.Request(actx, protocol.MethodAccountRead, map[string]any{"refreshToken": false}, 3*time.Second, codexVersion)
+	if err != nil {
+		return false
+	}
+	var parsed struct {
+		Account struct {
+			Type string `json:"type"`
+		} `json:"account"`
+	}
+	if json.Unmarshal(raw, &parsed) != nil {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(parsed.Account.Type), "apiKey")
 }
 
 func decodeStdioText(ev pluginapi.ProcessStdioEvent) string {

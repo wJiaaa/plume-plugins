@@ -71,7 +71,15 @@ func (t *TurnTranslator) handleCommandExecutionItem(phase, itemID string, item m
 		toolInput["cwd"] = cwd
 	}
 	if phase == "started" || phase == "updated" {
-		return t.ensureToolStarted(itemID, "bash", toolInput)
+		if err := t.ensureToolStarted(itemID, "bash", toolInput); err != nil {
+			return err
+		}
+		if pid := asString(item["processId"]); pid != "" {
+			if st := t.toolStates[itemID]; st != nil {
+				st.processID = pid
+			}
+		}
+		return nil
 	}
 	if err := t.ensureToolStarted(itemID, "bash", toolInput); err != nil {
 		return err

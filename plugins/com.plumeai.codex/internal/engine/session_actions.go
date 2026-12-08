@@ -58,10 +58,11 @@ func (c *SessionCoordinator) runCompactTurn(ctx context.Context, run TurnRun, cl
 	coldResumed := false
 	if !c.host.IsThreadLoaded(threadID) {
 		resumeParams := map[string]any{
-			"threadId":       threadID,
-			"cwd":            cwd,
-			"approvalPolicy": "on-request",
-			"sandbox":        "read-only",
+			"threadId":          threadID,
+			"cwd":               cwd,
+			"approvalPolicy":    "on-request",
+			"approvalsReviewer": policy.DefaultApprovalsReviewer,
+			"sandbox":           "read-only",
 		}
 		resumed, ok, err := c.tryResumeThread(ctx, threadID, resumeParams, ver)
 		if err != nil {
@@ -80,7 +81,7 @@ func (c *SessionCoordinator) runCompactTurn(ctx context.Context, run TurnRun, cl
 		coldResumed = true
 		// 压缩冷恢复未携带正常回合的 MCP/developerInstructions，严禁标记为可热复用，并清空上下文指纹迫使下轮完整重载。
 		if stored.MCPFingerprint != "" || stored.DevInstrHash != "" || len(stored.MCPServerNames) > 0 {
-			c.persistThreadState(ctx, store, threadID, cwd, stored.Model, "", nil, "", stored.BriefingDelivered)
+			c.persistThreadState(ctx, store, threadID, cwd, stored.Model, "", "", nil, "", stored.BriefingDelivered)
 		}
 	}
 	_ = coldResumed
@@ -235,15 +236,16 @@ func (c *SessionCoordinator) runTitleTurn(ctx context.Context, run TurnRun, cli 
 		cwd, _ = os.Getwd()
 	}
 	startParams := map[string]any{
-		"cwd":            cwd,
-		"approvalPolicy": "on-request",
-		"sandbox":        "read-only",
-		"ephemeral":      true,
+		"cwd":               cwd,
+		"approvalPolicy":    "on-request",
+		"approvalsReviewer": policy.DefaultApprovalsReviewer,
+		"sandbox":           "read-only",
+		"ephemeral":         true,
 	}
 	if m := strings.TrimSpace(req.ModelID); m != "" {
 		startParams["model"] = m
 	}
-	rawStart, err := c.host.Request(tctx, protocol.MethodThreadStart, startParams, threadRPCTimeout, ver)
+	rawStart, err := c.requestThreadWithConfigFallback(tctx, protocol.MethodThreadStart, startParams, ver)
 	if err != nil {
 		return pluginapi.EngineTurnResult{StopReason: "done"}
 	}
@@ -285,17 +287,20 @@ func (c *SessionCoordinator) runTitleTurn(ctx context.Context, run TurnRun, cli 
 	defer disposeSub()
 
 	turnParams := map[string]any{
-		"threadId":       thr.threadID,
-		"input":          []map[string]any{{"type": "text", "text": buildCodexTitlePrompt(userMsg, assistantMsg)}},
-		"cwd":            cwd,
-		"summary":        "auto",
-		"approvalPolicy": "on-request",
-		"sandboxPolicy":  policy.ResolveTurnPolicy(policy.TurnPolicyInput{ReadOnly: true}).TurnSandboxPolicy,
+		"threadId":          thr.threadID,
+		"input":             []map[string]any{{"type": "text", "text": buildCodexTitlePrompt(userMsg, assistantMsg)}},
+		"cwd":               cwd,
+		"approvalPolicy":    "on-request",
+		"approvalsReviewer": policy.DefaultApprovalsReviewer,
+		"sandboxPolicy":     policy.ResolveTurnPolicy(policy.TurnPolicyInput{ReadOnly: true}).TurnSandboxPolicy,
+	}
+	if sumVal, ok := c.resolveSummaryForTurn(ver); ok {
+		turnParams["summary"] = sumVal
 	}
 	if m := strings.TrimSpace(req.ModelID); m != "" {
 		turnParams["model"] = m
 	}
-	if _, err := c.host.Request(tctx, protocol.MethodTurnStart, turnParams, turnStartTimeout, ver); err != nil {
+	if err := c.requestTitleTurnWithFallback(tctx, turnParams, ver); err != nil {
 		return pluginapi.EngineTurnResult{StopReason: "done"}
 	}
 
@@ -311,8 +316,33 @@ func (c *SessionCoordinator) runTitleTurn(ctx context.Context, run TurnRun, cli 
 	title := cleanCodexSessionTitle(res.Text)
 	if title != "" {
 		_ = run.Emit(ctx, pluginapi.EngineTurnEvent{Kind: "session_title", Text: title})
+		c.syncBoundThreadName(ctx, run.SessionStore(), title, ver)
 	}
 	return pluginapi.EngineTurnResult{StopReason: "done", Text: title}
+}
+
+func (c *SessionCoordinator) syncBoundThreadName(ctx context.Context, store KVStore, title, codexVersion string) {
+	if store == nil || title == "" {
+		return
+	}
+	raw, found, err := store.Get(ctx, SessionThreadStateKey)
+	if err != nil || !found || len(raw) == 0 {
+		return
+	}
+	var st StoredThreadState
+	if json.Unmarshal(raw, &st) != nil || strings.TrimSpace(st.ThreadID) == "" {
+		return
+	}
+	nctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	defer cancel()
+	if ext, ok := c.host.(hostExtendedOps); ok {
+		_ = ext.SetThreadName(nctx, strings.TrimSpace(st.ThreadID), title, codexVersion)
+		return
+	}
+	_, _ = c.host.Request(nctx, protocol.MethodThreadNameSet, map[string]any{
+		"threadId": strings.TrimSpace(st.ThreadID),
+		"name":     title,
+	}, 3*time.Second, codexVersion)
 }
 
 func extractCompactTokenEstimate(params map[string]any) (used, window int) {

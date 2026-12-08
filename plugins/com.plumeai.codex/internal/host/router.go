@@ -152,8 +152,18 @@ func (h *AppServerHost) UnsubscribeThread(ctx context.Context, threadID string) 
 
 func (h *AppServerHost) routeNotification(method string, params map[string]any) {
 	if method == "account/rateLimits/updated" {
-		// 0.174.0 rolling update 为稀疏更新，空字段不得覆盖既有快照。
+		// 0.174.0 rolling update 为稀疏更新，空字段不得覆盖既有快照，且忽略非 codex 模型专属桶。
 		h.captureRateLimitsPayload(params, true)
+		return
+	}
+	if method == "skills/changed" {
+		if cb := h.onSkillsChanged; cb != nil {
+			go cb()
+		}
+		return
+	}
+	if method == "mcpServer/startupStatus/updated" {
+		h.captureMCPStartupStatus(params)
 		return
 	}
 	if method == "thread/started" {
@@ -176,6 +186,7 @@ func (h *AppServerHost) routeNotification(method string, params map[string]any) 
 		}
 		h.mu.Lock()
 		delete(h.loadedThreads, tid)
+		delete(h.threadStatuses, tid)
 		h.notifyThreadClosedLocked(tid)
 		_, isChild := h.childToRoot[tid]
 		sub := h.subscriptions[tid]
@@ -186,6 +197,9 @@ func (h *AppServerHost) routeNotification(method string, params map[string]any) 
 			sub.deliverMu.Unlock()
 		}
 		return
+	}
+	if method == "thread/status/changed" {
+		h.captureThreadStatusChanged(params)
 	}
 	if method == "item/started" || method == "item/updated" || method == "item/completed" {
 		parentID, children := extractSubagentChildrenFromItemNotification(params)
@@ -200,8 +214,11 @@ func (h *AppServerHost) routeNotification(method string, params map[string]any) 
 
 	tid := extractThreadIDFromParams(params)
 	if tid == "" {
-		if method == "turn/plan/updated" {
+		switch method {
+		case "turn/plan/updated":
 			h.deliverIfSingleSubscription(method, params)
+		case "configWarning", "deprecationNotice", "guardianWarning", "warning":
+			h.deliverWarningOrLog(method, params)
 		}
 		return
 	}
@@ -217,6 +234,8 @@ func (h *AppServerHost) routeNotification(method string, params map[string]any) 
 	if isChild {
 		if method == protocol.MethodServerRequestResolved {
 			h.deliverOrBufferNotification(rootID, method, params)
+		} else if isFileChangeNotification(method, params) {
+			h.deliverChildFileChange(rootID, method, params)
 		}
 		return
 	}

@@ -84,8 +84,9 @@ func (h *AppServerHost) startOnce(sctx context.Context, gen uint64, codexVersion
 		CWDMode:      "isolated-empty",
 		SandboxMode:  "none",
 		Env: map[string]string{
-			"PYTHONUTF8":       "1",
-			"PYTHONIOENCODING": "utf-8",
+			"PYTHONUTF8":                         "1",
+			"PYTHONIOENCODING":                   "utf-8",
+			"CODEX_INTERNAL_ORIGINATOR_OVERRIDE": "Plume Codex",
 		},
 	}
 	spawned, err := h.stdio.Spawn(sctx, spawnReq)
@@ -159,6 +160,7 @@ func (h *AppServerHost) startOnce(sctx context.Context, gen uint64, codexVersion
 		},
 		"capabilities": map[string]any{
 			"experimentalApi":           true,
+			"requiredHumanApproval":     true,
 			"optOutNotificationMethods": append([]string(nil), optOutNotificationMethods...),
 			"extensions": map[string]any{
 				"openai/standard-form-input": map[string]any{},

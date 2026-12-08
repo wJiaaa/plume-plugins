@@ -1,9 +1,10 @@
-// discovery_commands.go 通过 Codex app-server 的 skills/list 探测可用斜杠技能，并转换为 EngineSlashCommand 列表。
+// discovery_commands.go 通过 Codex app-server 的 skills/list 探测全局与按工作目录项目级斜杠技能，并转换为 EngineSlashCommand 列表。
 package engine
 
 import (
 	"context"
 	"encoding/json"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -13,24 +14,60 @@ import (
 )
 
 const (
-	skillsStartTimeout = 8 * time.Second
-	skillsListTimeout  = 2500 * time.Millisecond
-	skillsCacheTTL     = 60 * time.Second
-	maxCommandDescRune = 240
+	skillsStartTimeout  = 8 * time.Second
+	skillsListTimeout   = 2500 * time.Millisecond
+	skillsCacheTTL      = 60 * time.Second
+	maxCWDSkillsBuckets = 32
+	maxCommandDescRune  = 240
 )
 
-// ListCommands 查询 Codex 已启用的技能列表并映射为 Plume 斜杠命令。
+type cwdSkillsCacheEntry struct {
+	cmds      []pluginapi.EngineSlashCommand
+	fetchedAt time.Time
+}
+
+// InvalidateCommandsCache 在收到 skills/changed 后失效全局与全部目录分桶技能缓存，下次查询触发 forceReload。
+func (d *DiscoveryService) InvalidateCommandsCache() {
+	d.mu.Lock()
+	d.skillsCacheGen++
+	d.commandsCached = false
+	clear(d.cwdCommands)
+	d.forceReloadSkills = true
+	d.mu.Unlock()
+}
+
+// ListCommands 查询 Codex 全局已启用的技能列表并映射为 Plume 斜杠命令。
 // 若 CLI 不可用或旧版 Codex 不支持 skills/list，安全降级返回空列表而不阻断模型目录刷新。
 func (d *DiscoveryService) ListCommands(ctx context.Context) []pluginapi.EngineSlashCommand {
+	return d.ListCommandsForCWD(ctx, "")
+}
+
+// ListCommandsForCWD 按目标工作目录查询 Codex 项目级 + 全局已启用技能（skills/list({cwds:[cwd]})），带 60s 按目录分桶缓存。
+func (d *DiscoveryService) ListCommandsForCWD(ctx context.Context, cwd string) []pluginapi.EngineSlashCommand {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	d.mu.Lock()
-	if d.commandsCached && time.Since(d.commandsCachedAt) < skillsCacheTTL {
-		cached := append([]pluginapi.EngineSlashCommand(nil), d.cachedCommands...)
-		d.mu.Unlock()
-		return cached
+	cleanCWD := strings.TrimSpace(cwd)
+	if cleanCWD != "" {
+		cleanCWD = filepath.Clean(cleanCWD)
 	}
+
+	d.mu.Lock()
+	if cleanCWD == "" {
+		if d.commandsCached && time.Since(d.commandsCachedAt) < skillsCacheTTL {
+			cached := append([]pluginapi.EngineSlashCommand(nil), d.cachedCommands...)
+			d.mu.Unlock()
+			return cached
+		}
+	} else if d.cwdCommands != nil {
+		if entry, ok := d.cwdCommands[cleanCWD]; ok && time.Since(entry.fetchedAt) < skillsCacheTTL {
+			cached := append([]pluginapi.EngineSlashCommand(nil), entry.cmds...)
+			d.mu.Unlock()
+			return cached
+		}
+	}
+	startGen := d.skillsCacheGen
+	forceReload := d.forceReloadSkills
 	d.mu.Unlock()
 
 	cli, err := d.ProbeCLI(ctx, false)
@@ -45,19 +82,72 @@ func (d *DiscoveryService) ListCommands(ctx context.Context) []pluginapi.EngineS
 	if startErr != nil {
 		return nil
 	}
+
+	params := map[string]any{}
+	if cleanCWD != "" {
+		params["cwds"] = []string{cleanCWD}
+	}
+	if forceReload {
+		params["forceReload"] = true
+	}
 	reqCtx, reqCancel := context.WithTimeout(ctx, skillsListTimeout)
-	defer reqCancel()
-	raw, err := d.host.Request(reqCtx, protocol.MethodSkillsList, map[string]any{}, skillsListTimeout, ver)
+	raw, err := d.host.Request(reqCtx, protocol.MethodSkillsList, params, skillsListTimeout, ver)
+	reqCancel()
+	if err != nil && cleanCWD != "" && reInvalidParamsError.MatchString(collectErrorCorpus(err)) {
+		// 旧版 Codex 不支持 cwds 字段时回退无 cwds 的全局 skills/list。
+		fallbackParams := map[string]any{}
+		if forceReload {
+			fallbackParams["forceReload"] = true
+		}
+		fctx, fcancel := context.WithTimeout(ctx, skillsListTimeout)
+		raw, err = d.host.Request(fctx, protocol.MethodSkillsList, fallbackParams, skillsListTimeout, ver)
+		fcancel()
+	}
 	if err != nil {
 		return nil
 	}
+
 	cmds := parseCodexSkillsToCommands(raw)
+	now := time.Now()
 	d.mu.Lock()
-	d.cachedCommands = append([]pluginapi.EngineSlashCommand(nil), cmds...)
-	d.commandsCachedAt = time.Now()
-	d.commandsCached = true
+	if d.skillsCacheGen == startGen {
+		if cleanCWD == "" {
+			d.cachedCommands = append([]pluginapi.EngineSlashCommand(nil), cmds...)
+			d.commandsCachedAt = now
+			d.commandsCached = true
+		} else {
+			if d.cwdCommands == nil {
+				d.cwdCommands = make(map[string]cwdSkillsCacheEntry)
+			}
+			evictOldestSkillsBucketLocked(d.cwdCommands, cleanCWD)
+			d.cwdCommands[cleanCWD] = cwdSkillsCacheEntry{
+				cmds:      append([]pluginapi.EngineSlashCommand(nil), cmds...),
+				fetchedAt: now,
+			}
+		}
+		d.forceReloadSkills = false
+	}
 	d.mu.Unlock()
 	return cmds
+}
+
+func evictOldestSkillsBucketLocked(buckets map[string]cwdSkillsCacheEntry, keepKey string) {
+	if len(buckets) < maxCWDSkillsBuckets {
+		return
+	}
+	if _, exists := buckets[keepKey]; exists {
+		return
+	}
+	oldestKey := ""
+	var oldestAt time.Time
+	for k, v := range buckets {
+		if oldestKey == "" || v.fetchedAt.Before(oldestAt) {
+			oldestKey, oldestAt = k, v.fetchedAt
+		}
+	}
+	if oldestKey != "" {
+		delete(buckets, oldestKey)
+	}
 }
 
 func parseCodexSkillsToCommands(raw json.RawMessage) []pluginapi.EngineSlashCommand {

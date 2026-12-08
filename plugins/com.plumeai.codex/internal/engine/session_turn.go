@@ -3,7 +3,6 @@ package engine
 
 import (
 	"context"
-	"encoding/json"
 	"strings"
 	"sync"
 	"time"
@@ -29,32 +28,58 @@ func (c *SessionCoordinator) executeTurnOnThread(
 	threadID := ensured.threadID
 	req := run.Request()
 	ignoredTurnIDs := c.snapshotCompletedTurnIDs(threadID)
-
+	if ignoredTurnIDs == nil {
+		ignoredTurnIDs = make(map[string]bool)
+	}
 	var transMu sync.Mutex
-	lastObservedWin := 0
+	observedModel, lastObservedWin := effectiveModel, 0
 	trans := translator.New(translator.Options{
 		Emit: func(ev pluginapi.EngineTurnEvent) error {
-			if ev.Kind == "context_estimate" && ev.WindowTokens > 0 && effectiveModel != "" && ev.WindowTokens != lastObservedWin {
+			if ev.Kind == "context_estimate" && ev.WindowTokens > 0 && observedModel != "" && ev.WindowTokens != lastObservedWin {
 				lastObservedWin = ev.WindowTokens
 				if c.onObservedContextWindow != nil {
-					win := ev.WindowTokens
+					mdl, win := observedModel, ev.WindowTokens
 					go func() {
 						wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 						defer cancel()
-						c.onObservedContextWindow(wctx, effectiveModel, win)
+						c.onObservedContextWindow(wctx, mdl, win)
 					}()
 				}
 			}
 			return run.Emit(ctx, ev)
 		},
-		IgnoredTurnIDs: ignoredTurnIDs,
+		OnModelRerouted: func(_, toModel, _ string) {
+			if m := strings.TrimSpace(toModel); m != "" {
+				observedModel = m
+			}
+		},
+		OnWarning: func(msg string, _ map[string]any) {
+			if msg != "" {
+				if c.logger != nil {
+					c.logger.Warn("Codex turn warning", "threadId", threadID, "turnId", req.TurnID, "warning", msg)
+				}
+				_ = run.Emit(ctx, pluginapi.EngineTurnEvent{Kind: "warning", Text: msg})
+			}
+		},
+		IgnoredTurnIDs: cloneBoolMap(ignoredTurnIDs),
 	})
 	router := policy.NewServerRequestRouter()
+	fileChanges := policy.NewFileChangeCache()
 
-	terminalCh := make(chan turnTerminalState, 1)
-	var settleOnce sync.Once
+	terminalCh := make(chan turnTerminalState, 4)
+	transportErrCh := make(chan struct{})
+	var transportErrOnce sync.Once
+	var attemptMu sync.Mutex
+	attemptSettled := false
 	settle := func(st turnTerminalState) {
-		settleOnce.Do(func() { terminalCh <- st })
+		attemptMu.Lock()
+		if attemptSettled {
+			attemptMu.Unlock()
+			return
+		}
+		attemptSettled = true
+		attemptMu.Unlock()
+		terminalCh <- st
 	}
 
 	sendInterrupt := func(targetTurnID string) {
@@ -69,6 +94,7 @@ func (c *SessionCoordinator) executeTurnOnThread(
 		}, turnInterruptTimeout, codexVersion); err != nil && c.logger != nil {
 			c.logger.Warn("Codex turn/interrupt failed", "threadId", threadID, "turnId", targetTurnID, "error", err.Error())
 		}
+		terminateThreadBackgroundTerminals(c.host, ictx, threadID, codexVersion)
 	}
 
 	entry := &activeTurnEntry{
@@ -97,7 +123,13 @@ func (c *SessionCoordinator) executeTurnOnThread(
 
 	bindCodexTurnID := func(candidate string) {
 		norm := strings.TrimSpace(candidate)
-		if norm == "" || ignoredTurnIDs[norm] {
+		if norm == "" {
+			return
+		}
+		attemptMu.Lock()
+		ignored := ignoredTurnIDs[norm]
+		attemptMu.Unlock()
+		if ignored {
 			return
 		}
 		entry.mu.Lock()
@@ -122,7 +154,10 @@ func (c *SessionCoordinator) executeTurnOnThread(
 		if tid == "" {
 			return false
 		}
-		if ignoredTurnIDs[tid] {
+		attemptMu.Lock()
+		ignored := ignoredTurnIDs[tid]
+		attemptMu.Unlock()
+		if ignored {
 			return true
 		}
 		entry.mu.Lock()
@@ -137,6 +172,7 @@ func (c *SessionCoordinator) executeTurnOnThread(
 	drainWork := workQueue.Drain
 
 	disposeSub := c.host.SubscribeThread(threadID, protocol.ThreadSubscriptionHandlers{
+		OnChildFileChange: fileChanges.RecordFromNotification,
 		OnNotification: func(method string, params map[string]any) {
 			if method == protocol.MethodServerRequestResolved {
 				if rid, ok := extractResolvedRequestID(params); ok {
@@ -151,6 +187,7 @@ func (c *SessionCoordinator) executeTurnOnThread(
 			if method == "turn/started" && notifTID != "" {
 				bindCodexTurnID(notifTID)
 			}
+			fileChanges.RecordFromNotification(method, params)
 			enqueueWork(func() {
 				if isForeignOrStale(notifTID) {
 					return
@@ -170,7 +207,7 @@ func (c *SessionCoordinator) executeTurnOnThread(
 						bindCodexTurnID(info.turnID)
 						c.recordCompletedTurnID(threadID, info.turnID)
 					}
-					settle(turnTerminalState{kind: "completed", status: info.status, errorMsg: info.errorMsg})
+					settle(turnTerminalState{kind: "completed", status: info.status, errorMsg: info.errorMsg, codexErrorInfo: info.codexErrorInfo})
 				}
 			})
 		},
@@ -190,33 +227,26 @@ func (c *SessionCoordinator) executeTurnOnThread(
 				_ = trans.HandleOversizedNotification(notice)
 				transMu.Unlock()
 				if notice.Method == "turn/completed" {
-					status := "completed"
-					errMsg := ""
-					if notice.Turn != nil {
-						if s := strVal(notice.Turn["status"]); s != "" {
-							status = s
-						}
-						if notice.Turn["error"] != nil {
-							errMsg = formatRawTurnError(notice.Turn["error"])
-						}
-					}
+					info := extractTurnCompletedInfo(map[string]any{"turnId": noticeTID, "turn": notice.Turn})
 					if noticeTID != "" {
 						bindCodexTurnID(noticeTID)
 						c.recordCompletedTurnID(threadID, noticeTID)
 					}
-					settle(turnTerminalState{kind: "completed", status: status, errorMsg: errMsg})
+					settle(turnTerminalState{kind: "completed", status: info.status, errorMsg: info.errorMsg, codexErrorInfo: info.codexErrorInfo})
 				}
 			})
 		},
 		OnServerRequest: func(_ context.Context, method string, params map[string]any, reqID protocol.RPCID) (any, error) {
 			return router.HandleRequest(ctx, method, params, reqID, policy.ServerRequestContext{
-				Actor:          run,
-				PermissionMode: req.PermissionMode,
-				ReadOnly:       req.ReadOnly,
-				CWD:            cwd,
+				Actor:             run,
+				PermissionMode:    req.PermissionMode,
+				ReadOnly:          req.ReadOnly,
+				CWD:               cwd,
+				LookupFileChanges: fileChanges.LookupWithThread,
 			})
 		},
 		OnTransportError: func(err error) {
+			transportErrOnce.Do(func() { close(transportErrCh) })
 			settle(turnTerminalState{kind: "transport_error", errorMsg: translator.FormatErrorMessage(err)})
 		},
 	})
@@ -242,17 +272,16 @@ func (c *SessionCoordinator) executeTurnOnThread(
 	}()
 
 	userText, deliveredBriefing := PrependBriefingToUserText(req.Text, req.Briefing, !ensured.briefingDelivered)
-	var mediaReader MediaReader
-	if mr, ok := run.(MediaReader); ok {
-		mediaReader = mr
-	}
+	mediaReader, _ := run.(MediaReader)
 	turnStartParams := map[string]any{
 		"threadId":       threadID,
 		"input":          BuildCodexUserInputWithMedia(ctx, userText, req.Attachments, mediaReader),
 		"cwd":            cwd,
-		"summary":        "auto",
 		"approvalPolicy": turnPolicy.TurnApprovalPolicy,
 		"sandboxPolicy":  turnPolicy.TurnSandboxPolicy,
+	}
+	if sumVal, ok := c.resolveSummaryForTurn(codexVersion); ok {
+		turnStartParams["summary"] = sumVal
 	}
 	if effectiveModel != "" {
 		turnStartParams["model"] = effectiveModel
@@ -260,8 +289,18 @@ func (c *SessionCoordinator) executeTurnOnThread(
 	if effort != "" {
 		turnStartParams["effort"] = effort
 	}
+	if turnPolicy.ApprovalsReviewer != "" {
+		turnStartParams["approvalsReviewer"] = turnPolicy.ApprovalsReviewer
+	}
 	if turnPolicy.CollaborationMode != nil {
-		turnStartParams["collaborationMode"] = turnPolicy.CollaborationMode
+		if c.isAdditionalContextUnsupported(codexVersion) {
+			applyAdditionalContextFallback(turnStartParams, turnPolicy.EffectiveMode, req.SystemPromptAppend)
+		} else {
+			turnStartParams["collaborationMode"] = turnPolicy.CollaborationMode
+			if entries := policy.AdditionalContextAsMap(policy.BuildAdditionalContext(req.SystemPromptAppend)); len(entries) > 0 {
+				turnStartParams["additionalContext"] = entries
+			}
+		}
 	}
 	if hasTier {
 		if tierNull {
@@ -271,109 +310,90 @@ func (c *SessionCoordinator) executeTurnOnThread(
 		}
 	}
 
-	rawStart, startErr := c.dispatchTurnStart(ctx, turnStartParams, turnPolicy.EffectiveMode, threadID, codexVersion, entry, sendInterrupt)
-	if startErr != nil {
-		if isAbortErr(ctx, startErr) {
-			entry.triggerInterrupt()
-			var st turnTerminalState
-			select {
-			case st = <-terminalCh:
-			default:
-				st = turnTerminalState{kind: "aborted"}
-			}
+	var terminal turnTerminalState
+	for overloadAttempt := 0; ; overloadAttempt++ {
+		rawStart, startErr := c.dispatchTurnStart(ctx, turnStartParams, turnPolicy.EffectiveMode, req.SystemPromptAppend, threadID, codexVersion, entry, sendInterrupt)
+		if startErr != nil {
 			disposeSub()
 			drainWork()
-			return finalizeTurnResult(&transMu, trans, st, true)
+			return c.handleTurnStartFailure(ctx, run, &transMu, trans, entry, terminalCh, threadID, cwd, effectiveModel, mcpFP, devInstrHash, startErr)
 		}
-		if translator.IsPoisonedThreadError(collectErrorCorpus(startErr)) {
-			c.markThreadPoisoned(ctx, run.SessionStore(), threadID, cwd, effectiveModel, mcpFP, devInstrHash)
+
+		if overloadAttempt == 0 {
+			c.recordAppliedServiceTier(threadID, tierVal, hasTier, tierNull)
+			if deliveredBriefing || (!ensured.briefingDelivered && !strings.HasPrefix(strings.TrimSpace(req.Text), "/")) {
+				c.persistThreadState(ctx, run.SessionStore(), threadID, cwd, effectiveModel, effort, mcpFP, mcpNames, devInstrHash, true)
+			}
 		}
-		disposeSub()
-		drainWork()
-		return finalizeTurnResult(&transMu, trans, turnTerminalState{
-			kind:     "transport_error",
-			errorMsg: translator.FormatErrorMessage(startErr),
-		}, false)
-	}
 
-	c.recordAppliedServiceTier(threadID, tierVal, hasTier, tierNull)
-	if deliveredBriefing || (!ensured.briefingDelivered && !strings.HasPrefix(strings.TrimSpace(req.Text), "/")) {
-		c.persistThreadState(ctx, run.SessionStore(), threadID, cwd, effectiveModel, mcpFP, mcpNames, devInstrHash, true)
-	}
+		if tid := extractTurnIDFromStartResp(rawStart); tid != "" {
+			bindCodexTurnID(tid)
+		}
 
-	var startResp struct {
-		Turn struct {
-			ID string `json:"id"`
-		} `json:"turn"`
-	}
-	_ = json.Unmarshal(rawStart, &startResp)
-	if startResp.Turn.ID != "" {
-		bindCodexTurnID(startResp.Turn.ID)
-	}
-
-	var terminal turnTerminalState
-	select {
-	case terminal = <-terminalCh:
-	case <-ctx.Done():
-		router.AbortAll()
-		entry.triggerInterrupt()
-		abortTimer := time.NewTimer(abortSettleTimeout)
 		select {
 		case terminal = <-terminalCh:
-			abortTimer.Stop()
-		case <-abortTimer.C:
+		case <-ctx.Done():
 			router.AbortAll()
-			terminal = turnTerminalState{kind: "aborted"}
+			entry.triggerInterrupt()
+			abortTimer := time.NewTimer(abortSettleTimeout)
+			select {
+			case terminal = <-terminalCh:
+				abortTimer.Stop()
+			case <-abortTimer.C:
+				router.AbortAll()
+				terminal = turnTerminalState{kind: "aborted"}
+			}
 		}
+
+		entry.mu.Lock()
+		abortedNow := ctx.Err() != nil || entry.interruptReq
+		prevTurnID := entry.codexTurnID
+		entry.mu.Unlock()
+		if abortedNow || overloadAttempt >= maxServerOverloadRetries || !isServerOverloadedTurn(terminal) {
+			break
+		}
+
+		delay := c.overloadRetryBaseDelay << overloadAttempt
+		_ = run.Emit(ctx, pluginapi.EngineTurnEvent{
+			Kind:         "retry",
+			Text:         terminal.errorMsg,
+			Attempt:      overloadAttempt + 1,
+			MaxAttempts:  maxServerOverloadRetries,
+			RetryAfterMs: int(delay.Milliseconds()),
+		})
+		if !waitRetryDelay(ctx, transportErrCh, delay) {
+			terminal = resolveBackoffCancelState(transportErrCh)
+			break
+		}
+
+		attemptMu.Lock()
+		if prevTurnID != "" {
+			ignoredTurnIDs[prevTurnID] = true
+		}
+		attemptSettled = false
+		attemptMu.Unlock()
+		entry.resetForContinuation()
+		fileChanges.Clear()
+		transMu.Lock()
+		trans.ResetForContinuation(prevTurnID)
+		transMu.Unlock()
+		turnStartParams = stripParamKey(turnStartParams, "input")
+		turnStartParams["input"] = []map[string]any{}
 	}
 
 	disposeSub()
 	drainWork()
 	entry.mu.Lock()
 	aborted := ctx.Err() != nil || entry.interruptReq
+	finalTurnID := entry.codexTurnID
 	entry.mu.Unlock()
-	res := finalizeTurnResult(&transMu, trans, terminal, aborted)
+	activeBG := queryActiveBackgroundItemIDs(ctx, c.host, &transMu, trans, terminal, aborted, threadID, codexVersion)
+	res := finalizeTurnResult(&transMu, trans, terminal, aborted, activeBG)
+	if res.StopReason == "done" && finalTurnID != "" {
+		c.appendPersistedTurnID(ctx, run.SessionStore(), threadID, finalTurnID)
+	}
 	if res.StopReason == "error" && isTurnPoisoned(trans, &transMu, terminal.errorMsg, res.ErrorMessage) {
 		c.markThreadPoisoned(ctx, run.SessionStore(), threadID, cwd, effectiveModel, mcpFP, devInstrHash)
 	}
 	return res
-}
-
-func isTurnPoisoned(trans *translator.TurnTranslator, mu *sync.Mutex, msgs ...string) bool {
-	for _, m := range msgs {
-		if translator.IsPoisonedThreadError(m) {
-			return true
-		}
-	}
-	mu.Lock()
-	defer mu.Unlock()
-	for _, te := range []*translator.TurnError{trans.CompletionError, trans.LastError} {
-		if te != nil && (translator.IsPoisonedThreadError(te.Message) || translator.IsPoisonedThreadError(te.AdditionalDetails)) {
-			return true
-		}
-	}
-	return false
-}
-
-func (c *SessionCoordinator) markThreadPoisoned(ctx context.Context, store KVStore, threadID, cwd, model, mcpFP, devInstrHash string) {
-	if store == nil || threadID == "" {
-		return
-	}
-	baseCtx := context.Background()
-	if ctx != nil {
-		baseCtx = context.WithoutCancel(ctx)
-	}
-	pctx, cancel := context.WithTimeout(baseCtx, 5*time.Second)
-	defer cancel()
-	if err := store.Set(pctx, SessionThreadStateKey, StoredThreadState{
-		ThreadID:       threadID,
-		CWD:            cwd,
-		Model:          model,
-		MCPFingerprint: mcpFP,
-		DevInstrHash:   devInstrHash,
-		Poisoned:       true,
-		UpdatedAtMs:    time.Now().UnixMilli(),
-	}); err != nil && c.logger != nil {
-		c.logger.Warn("Failed to persist poisoned codex thread state", "threadId", threadID, "error", err.Error())
-	}
 }

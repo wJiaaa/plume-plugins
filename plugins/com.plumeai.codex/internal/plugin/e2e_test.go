@@ -30,6 +30,7 @@ type fakeCodexRuntime struct {
 	steerCh    chan string
 	turnReady  chan string
 	holdTurn   bool
+	onFrame    func(procID, method string, id any, params map[string]any) bool
 }
 
 func newFakeCodexRuntime() *fakeCodexRuntime {
@@ -83,6 +84,9 @@ func (f *fakeCodexRuntime) Write(_ context.Context, procID string, data []byte) 
 }
 
 func (f *fakeCodexRuntime) handleFrame(procID, method string, id any, params map[string]any) {
+	if f.onFrame != nil && f.onFrame(procID, method, id, params) {
+		return
+	}
 	switch method {
 	case protocol.MethodInitialize:
 		f.emitJSON(procID, map[string]any{

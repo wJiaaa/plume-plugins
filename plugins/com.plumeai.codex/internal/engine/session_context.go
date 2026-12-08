@@ -10,7 +10,9 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
+	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.codex/internal/protocol"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.codex/internal/translator"
 	"github.com/wJiaaa/plume/pkg/pluginapi"
 	"github.com/wJiaaa/plume/pkg/pluginsdk"
@@ -328,4 +330,68 @@ func normalizeEffortSetting(raw string) string {
 		return norm
 	}
 	return ""
+}
+
+const maxServerOverloadRetries = 3
+
+type hostExtendedOps interface {
+	GetCachedConfig() (protocol.EffectiveConfigSummary, bool)
+	ListBackgroundTerminals(ctx context.Context, threadID, codexVersion string) ([]protocol.BackgroundTerminal, error)
+	TerminateBackgroundTerminals(ctx context.Context, threadID, codexVersion string) int
+	CleanBackgroundTerminals(ctx context.Context, threadID, codexVersion string)
+	UpdateThreadSettings(ctx context.Context, threadID string, patch map[string]any, codexVersion string) error
+	SetThreadName(ctx context.Context, threadID, name, codexVersion string) error
+}
+
+func resolveTurnSummaryParam(h SessionHost) (string, bool) {
+	if ext, ok := h.(hostExtendedOps); ok {
+		if cfg, has := ext.GetCachedConfig(); has && cfg.IsThirdPartyProvider() {
+			if cfg.ReasoningSummary != "" {
+				return cfg.ReasoningSummary, true
+			}
+			return "", false
+		}
+	}
+	return "auto", true
+}
+
+func isServerOverloadedTurn(st turnTerminalState) bool {
+	if st.kind != "completed" || st.status != "failed" {
+		return false
+	}
+	tag := strings.ToLower(strings.TrimSpace(protocol.CodexErrorInfoTag(st.codexErrorInfo)))
+	if tag == "serveroverloaded" || tag == "server_overloaded" {
+		return true
+	}
+	lower := strings.ToLower(st.errorMsg)
+	return strings.Contains(lower, "serveroverloaded") || strings.Contains(lower, "server_overloaded")
+}
+
+func waitRetryDelay(ctx context.Context, transportErrCh <-chan struct{}, delay time.Duration) bool {
+	if delay <= 0 {
+		select {
+		case <-transportErrCh:
+			return false
+		default:
+			return ctx == nil || ctx.Err() == nil
+		}
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	if ctx == nil {
+		select {
+		case <-timer.C:
+			return true
+		case <-transportErrCh:
+			return false
+		}
+	}
+	select {
+	case <-timer.C:
+		return true
+	case <-transportErrCh:
+		return false
+	case <-ctx.Done():
+		return false
+	}
 }

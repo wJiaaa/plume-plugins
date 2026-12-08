@@ -160,8 +160,13 @@ func TestCodexHostContextMCPBriefingResetAndMediaRW(t *testing.T) {
 	}
 	collab, _ := turnStarts[0]["collaborationMode"].(map[string]any)
 	settingsMap, _ := collab["settings"].(map[string]any)
-	if settingsMap["developer_instructions"] != "Always respond concisely." {
-		t.Fatalf("expected collaborationMode.settings.developer_instructions set, got %+v", collab)
+	if settingsMap["developer_instructions"] != nil {
+		t.Fatalf("expected collaborationMode.settings.developer_instructions nil to preserve built-in prompt, got %+v", collab)
+	}
+	addCtx, _ := turnStarts[0]["additionalContext"].(map[string]any)
+	firstCtx, _ := addCtx["plume_instructions_01"].(map[string]any)
+	if len(addCtx) != 1 || firstCtx["kind"] != "application" || firstCtx["value"] != "Always respond concisely." {
+		t.Fatalf("expected SystemPromptAppend passed via additionalContext map, got %+v", turnStarts[0]["additionalContext"])
 	}
 	mu.Unlock()
 

@@ -240,7 +240,7 @@ func normalizeFormScalarValue(v any, propType string) any {
 	return v
 }
 
-func extractFileChangeApprovalCandidates(params map[string]any, grantRoot string) ([]string, []string) {
+func extractFileChangeApprovalCandidates(params map[string]any, grantRoot string, cached []FileChangeSummary) ([]string, []string, string) {
 	var candidates []string
 	if grantRoot != "" {
 		candidates = append(candidates, grantRoot)
@@ -258,14 +258,39 @@ func extractFileChangeApprovalCandidates(params map[string]any, grantRoot string
 				if p := nonEmptyStr(rec["path"]); p != "" {
 					candidates = append(candidates, p)
 				}
+				_, movePath := extractPatchChangeKind(rec["kind"])
+				if movePath == "" {
+					movePath = firstNonEmpty(nonEmptyStr(rec["move_path"]), nonEmptyStr(rec["movePath"]))
+				}
+				if movePath != "" {
+					candidates = append(candidates, movePath)
+				}
 			}
 		}
 	}
+	var previewLines []string
+	for _, entry := range cached {
+		if entry.Path != "" {
+			candidates = append(candidates, entry.Path)
+		}
+		if entry.MovePath != "" {
+			candidates = append(candidates, entry.MovePath)
+		}
+		if entry.Diff != "" && len(previewLines) < maxApprovalDiffPreviewLines {
+			for _, ln := range strings.Split(entry.Diff, "\n") {
+				if len(previewLines) >= maxApprovalDiffPreviewLines {
+					break
+				}
+				previewLines = append(previewLines, ln)
+			}
+		}
+	}
+	candidates = dedupeNonEmptyStrings(candidates)
 	var extraPaths []string
 	for _, p := range candidates {
 		if p != "" && p != grantRoot {
 			extraPaths = append(extraPaths, p)
 		}
 	}
-	return candidates, extraPaths
+	return candidates, extraPaths, strings.Join(previewLines, "\n")
 }

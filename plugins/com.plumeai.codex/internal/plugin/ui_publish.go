@@ -4,6 +4,7 @@ package plugin
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"time"
 
@@ -65,7 +66,11 @@ func (p *Plugin) hydrateCachesFromStore(ctx context.Context, h *pluginsdk.Host) 
 		var cached engine.StoredRateLimitsSnapshot
 		if json.Unmarshal(raw, &cached) == nil {
 			p.mu.Lock()
-			if p.lastRateLimits == nil && cached.Snapshot != nil {
+			if cached.IsThirdParty {
+				p.lastRateIsThirdParty = true
+				p.lastRateLimits = nil
+				p.lastRateLimitsAt = cached.FetchedAtMs
+			} else if p.lastRateLimits == nil && cached.Snapshot != nil {
 				p.lastRateLimits = cached.Snapshot.Clone()
 				p.lastRateLimitsAt = cached.FetchedAtMs
 			}
@@ -149,6 +154,7 @@ func (p *Plugin) drainRateLimitsPush() {
 		p.ratePushPending = false
 		snap := p.lastRateLimits.Clone()
 		authReq := p.lastRateAuthReq
+		isThirdParty := p.lastRateIsThirdParty
 		rateErr := p.lastRateErr
 		settingsMounted := p.settingsMounted
 		p.mu.Unlock()
@@ -157,7 +163,7 @@ func (p *Plugin) drainRateLimitsPush() {
 		if h == nil {
 			continue
 		}
-		p.publishRailMeter(h, snap, authReq, rateErr)
+		p.publishRailMeter(h, snap, authReq, isThirdParty, rateErr)
 		if settingsMounted {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			p.publishNativeSettings(ctx, h)
@@ -166,7 +172,7 @@ func (p *Plugin) drainRateLimitsPush() {
 	}
 }
 
-func (p *Plugin) publishRailMeter(h *pluginsdk.Host, snap *protocol.AccountRateLimitSnapshot, authRequired bool, errMsg string) {
+func (p *Plugin) publishRailMeter(h *pluginsdk.Host, snap *protocol.AccountRateLimitSnapshot, authRequired, isThirdParty bool, errMsg string) {
 	if h == nil {
 		return
 	}
@@ -179,12 +185,35 @@ func (p *Plugin) publishRailMeter(h *pluginsdk.Host, snap *protocol.AccountRateL
 		Locale:       h.Locale(),
 		Snapshot:     snap,
 		AuthRequired: authRequired,
+		IsThirdParty: isThirdParty,
 		Error:        errMsg,
 		NowMs:        time.Now().UnixMilli(),
 	})
 	if err := p.publishDocumentExplicit(h, RailMeterID, string(uischema.SlotRailMeter), rev, doc); err != nil && p.logger != nil {
 		p.logger.Warn("Failed to publish rail_meter document", "error", err.Error())
 	}
+}
+
+func (p *Plugin) onSkillsChanged() {
+	p.discovery.InvalidateCommandsCache()
+	h := p.bridge.currentHost()
+	if h == nil {
+		return
+	}
+	nctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = h.NotifyProviderChanged(nctx, "codex_skills_changed")
+}
+
+func (p *Plugin) syncLiveThreadSettingsAsync(prev, next protocol.PluginSettings) {
+	if p.sessions == nil {
+		return
+	}
+	go func() {
+		sctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		p.sessions.SyncLiveThreadSettings(sctx, prev, next)
+	}()
 }
 
 func (p *Plugin) handleLocaleChanged(ctx context.Context, _ string, h *pluginsdk.Host) error {
@@ -194,13 +223,14 @@ func (p *Plugin) handleLocaleChanged(ctx context.Context, _ string, h *pluginsdk
 	railMounted := p.railMeterMounted
 	snap := p.lastRateLimits.Clone()
 	authReq := p.lastRateAuthReq
+	isThirdParty := p.lastRateIsThirdParty
 	rateErr := p.lastRateErr
 	p.mu.Unlock()
 	if settingsMounted {
 		p.publishNativeSettings(ctx, h)
 	}
 	if railMounted {
-		p.publishRailMeter(h, snap, authReq, rateErr)
+		p.publishRailMeter(h, snap, authReq, isThirdParty, rateErr)
 	}
 	return nil
 }
@@ -215,4 +245,27 @@ func equalStringSlice(a, b []string) bool {
 		}
 	}
 	return true
+}
+
+func (p *Plugin) publishDocumentExplicit(h *pluginsdk.Host, surfaceID, slotID string, rev uint64, doc uischema.Document) error {
+	if h == nil {
+		return nil
+	}
+	if err := doc.Validate(); err != nil {
+		return fmt.Errorf("validate ui document %s: %w", doc.ID, err)
+	}
+	rawDoc, err := json.Marshal(doc)
+	if err != nil {
+		return err
+	}
+	if len(rawDoc) > uischema.MaxDocumentBytes {
+		return fmt.Errorf("ui document %s exceeds 64 KiB limit (%d bytes)", doc.ID, len(rawDoc))
+	}
+	// 使用无 callScope 的 Background 上下文，防止跨槽位发布时被当前请求 surfaceId/slotId 覆盖。
+	return h.PublishUI(context.Background(), pluginapi.UIPublishBody{
+		SurfaceID: surfaceID,
+		SlotID:    slotID,
+		Revision:  rev,
+		Document:  rawDoc,
+	})
 }

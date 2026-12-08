@@ -5,12 +5,14 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"path"
 	"regexp"
 	"strings"
 
+	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.codex/internal/protocol"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.codex/internal/translator"
 	"github.com/wJiaaa/plume/pkg/pluginapi"
 )
@@ -305,4 +307,91 @@ func truncateTitleRunes(s string, max int) string {
 		return s
 	}
 	return string(r[:max])
+}
+
+type turnCompletedInfo struct {
+	turnID         string
+	status         string
+	errorMsg       string
+	codexErrorInfo any
+}
+
+func extractTurnIDFromParams(params map[string]any) string {
+	if params == nil {
+		return ""
+	}
+	if s := strings.TrimSpace(strVal(params["turnId"])); s != "" {
+		return s
+	}
+	if turn, ok := params["turn"].(map[string]any); ok {
+		if s := strings.TrimSpace(strVal(turn["id"])); s != "" {
+			return s
+		}
+	}
+	return ""
+}
+
+func extractTurnCompletedInfo(params map[string]any) turnCompletedInfo {
+	info := turnCompletedInfo{status: "completed"}
+	if params == nil {
+		return info
+	}
+	info.turnID = extractTurnIDFromParams(params)
+	src := params
+	if turn, ok := params["turn"].(map[string]any); ok {
+		src = turn
+	}
+	if s := strings.TrimSpace(strVal(src["status"])); s != "" {
+		info.status = s
+	}
+	if rawErr := src["error"]; rawErr != nil {
+		info.errorMsg = formatRawTurnError(rawErr)
+		if rec, ok := rawErr.(map[string]any); ok {
+			info.codexErrorInfo = rec["codexErrorInfo"]
+		}
+	}
+	return info
+}
+
+func extractResolvedRequestID(params map[string]any) (protocol.RPCID, bool) {
+	if params == nil {
+		return protocol.RPCID{}, false
+	}
+	rawVal, ok := params["requestId"]
+	if !ok {
+		rawVal, ok = params["id"]
+	}
+	if !ok || rawVal == nil {
+		return protocol.RPCID{}, false
+	}
+	b, err := json.Marshal(rawVal)
+	if err != nil {
+		return protocol.RPCID{}, false
+	}
+	return protocol.ParseRPCID(b)
+}
+
+func formatRawTurnError(raw any) string {
+	if raw == nil {
+		return ""
+	}
+	if s, ok := raw.(string); ok {
+		return translator.FormatCodexError(&translator.TurnError{Message: s}).Message
+	}
+	if rec, ok := raw.(map[string]any); ok {
+		te := &translator.TurnError{
+			Message:           strVal(rec["message"]),
+			CodexErrorInfo:    rec["codexErrorInfo"],
+			AdditionalDetails: strVal(rec["additionalDetails"]),
+		}
+		return translator.FormatCodexError(te).Message
+	}
+	return ""
+}
+
+func isAbortErr(ctx context.Context, err error) bool {
+	if ctx != nil && ctx.Err() != nil {
+		return true
+	}
+	return errors.Is(err, context.Canceled)
 }

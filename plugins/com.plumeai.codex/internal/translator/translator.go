@@ -11,6 +11,7 @@ import (
 type toolCallState struct {
 	toolCallID string
 	toolName   string
+	processID  string
 	started    bool
 	completed  bool
 }
@@ -26,27 +27,32 @@ type parsedTokenBreakdown struct {
 
 // Options 配置单回合 TurnTranslator 的事件输出与忽略回合集合。
 type Options struct {
-	Emit           func(ev pluginapi.EngineTurnEvent) error
-	IgnoredTurnIDs map[string]bool
-	OnWarning      func(message string, raw map[string]any)
+	Emit            func(ev pluginapi.EngineTurnEvent) error
+	IgnoredTurnIDs  map[string]bool
+	OnWarning       func(message string, raw map[string]any)
+	OnModelRerouted func(fromModel, toModel, reason string)
 }
 
 // TurnTranslator 负责把单回合的 Codex app-server 通知流翻译为 Plume EngineTurnEvent 与 EngineTurnResult。
 type TurnTranslator struct {
-	emitFn         func(ev pluginapi.EngineTurnEvent) error
-	ignoredTurnIDs map[string]bool
-	onWarningFn    func(message string, raw map[string]any)
+	emitFn            func(ev pluginapi.EngineTurnEvent) error
+	ignoredTurnIDs    map[string]bool
+	onWarningFn       func(message string, raw map[string]any)
+	onModelReroutedFn func(fromModel, toModel, reason string)
 
 	CodexTurnID      string
+	ReroutedModel    string
 	IsCompleted      bool
 	CompletionStatus string
 	CompletionError  *TurnError
 	LastError        *TurnError
 	Warnings         []string
+	notices          []NoticeEntry
 
 	expectedTurnID         string
 	textBuffer             string
 	thinkingBuffer         string
+	lastFinalAnswerText    string
 	agentMessageEmitted    map[string]string
 	reasoningEmittedLen    map[string]int
 	currentReasoningItemID string
@@ -71,6 +77,7 @@ func New(opts Options) *TurnTranslator {
 		emitFn:              opts.Emit,
 		ignoredTurnIDs:      opts.IgnoredTurnIDs,
 		onWarningFn:         opts.OnWarning,
+		onModelReroutedFn:   opts.OnModelRerouted,
 		agentMessageEmitted: make(map[string]string),
 		reasoningEmittedLen: make(map[string]int),
 		toolStates:          make(map[string]*toolCallState),
@@ -107,6 +114,8 @@ func (t *TurnTranslator) HandleNotification(method string, params map[string]any
 		return t.handleCommandOutputDelta(params)
 	case "item/fileChange/outputDelta":
 		return t.handleFileChangeOutputDelta(params)
+	case "item/fileChange/patchUpdated":
+		return t.handleFileChangePatchUpdated(params)
 	case "item/mcpToolCall/progress":
 		return t.handleMcpToolCallProgress(params)
 	case "item/autoApprovalReview/completed":
@@ -125,10 +134,20 @@ func (t *TurnTranslator) HandleNotification(method string, params map[string]any
 		return t.handleThreadCompacted(params)
 	case "thread/tokenUsage/updated":
 		return t.handleTokenUsageUpdated(params)
+	case "model/rerouted":
+		return t.handleModelRerouted(params)
+	case "hook/completed":
+		return t.handleHookCompleted(params)
 	case "error":
 		return t.handleErrorNotification(params)
 	case "warning":
-		t.handleWarningNotification(params)
+		t.handleTypedWarningNotification("warning", params)
+	case "configWarning":
+		t.handleTypedWarningNotification("config_warning", params)
+	case "deprecationNotice":
+		t.handleTypedWarningNotification("deprecation_notice", params)
+	case "guardianWarning":
+		t.handleTypedWarningNotification("guardian_warning", params)
 	}
 	return nil
 }
@@ -144,9 +163,6 @@ func (t *TurnTranslator) HandleOversizedNotification(ev protocol.OversizedNotifi
 	}
 
 	if ev.Method == "turn/completed" {
-		if err := t.closeOpenContextCompactions(); err != nil {
-			return err
-		}
 		t.IsCompleted = true
 		if turnID != "" && t.CodexTurnID == "" {
 			t.CodexTurnID = turnID
@@ -156,6 +172,9 @@ func (t *TurnTranslator) HandleOversizedNotification(ev protocol.OversizedNotifi
 		}
 		if ev.Turn != nil {
 			t.CompletionError = toTurnError(ev.Turn["error"])
+		}
+		if err := t.CloseUnfinishedTools(t.CompletionStatus == "interrupted", nil); err != nil {
+			return err
 		}
 		return nil
 	}

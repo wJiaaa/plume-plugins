@@ -87,8 +87,9 @@ type StoredModelCatalogCache struct {
 
 // StoredRateLimitsSnapshot 是持久化在插件 KV store 中的账号配额快照结构。
 type StoredRateLimitsSnapshot struct {
-	Snapshot    *protocol.AccountRateLimitSnapshot `json:"snapshot"`
-	FetchedAtMs int64                              `json:"fetchedAtMs"`
+	Snapshot     *protocol.AccountRateLimitSnapshot `json:"snapshot"`
+	FetchedAtMs  int64                              `json:"fetchedAtMs"`
+	IsThirdParty bool                               `json:"isThirdParty,omitempty"`
 }
 
 // ParseCodexVersion 从 `codex --version` 输出中提取 semver 版本号。

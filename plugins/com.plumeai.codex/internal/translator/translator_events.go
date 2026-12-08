@@ -15,9 +15,6 @@ func (t *TurnTranslator) handleTurnStarted(rec map[string]any) {
 }
 
 func (t *TurnTranslator) handleTurnCompleted(rec map[string]any) error {
-	if err := t.closeOpenContextCompactions(); err != nil {
-		return err
-	}
 	t.IsCompleted = true
 	if tid := extractNotificationTurnID(rec); tid != "" && t.CodexTurnID == "" {
 		t.CodexTurnID = tid
@@ -31,16 +28,8 @@ func (t *TurnTranslator) handleTurnCompleted(rec map[string]any) error {
 	} else {
 		t.CompletionError = toTurnError(rec["error"])
 	}
-	return nil
-}
-
-func (t *TurnTranslator) closeOpenContextCompactions() error {
-	for _, st := range t.toolStates {
-		if st.toolName == "context_compaction" && st.started && !st.completed {
-			if err := t.finishTool(st.toolCallID, "context_compaction", "Context compacted.", false, nil); err != nil {
-				return err
-			}
-		}
+	if t.CompletionStatus == "interrupted" || t.CompletionStatus == "failed" || !t.HasOpenCommandTools() {
+		return t.CloseUnfinishedTools(t.CompletionStatus == "interrupted", nil)
 	}
 	return nil
 }
@@ -103,7 +92,11 @@ func (t *TurnTranslator) handleAgentMessageCompleted(itemID string, item map[str
 	if fullText == "" {
 		return nil
 	}
+	isFinalAnswer := strings.EqualFold(strings.TrimSpace(asString(item["phase"])), "final_answer")
 	emitted := t.agentMessageEmitted[itemID]
+	if emitted == "" && isFinalAnswer && t.lastFinalAnswerText != "" && t.lastFinalAnswerText == fullText {
+		return nil
+	}
 	var tail string
 	switch {
 	case emitted == "":
@@ -118,6 +111,9 @@ func (t *TurnTranslator) handleAgentMessageCompleted(itemID string, item map[str
 		if len(fullRunes) > len(emittedRunes) {
 			tail = string(fullRunes[len(emittedRunes):])
 		}
+	}
+	if isFinalAnswer {
+		t.lastFinalAnswerText = fullText
 	}
 	if tail == "" {
 		return nil
@@ -364,29 +360,4 @@ func (t *TurnTranslator) handleErrorNotification(rec map[string]any) error {
 	}
 	t.LastError = errPayload
 	return nil
-}
-
-func (t *TurnTranslator) handleWarningNotification(rec map[string]any) {
-	if rec == nil {
-		return
-	}
-	warnRec, _ := rec["warning"].(map[string]any)
-	rawMsg := strings.TrimSpace(firstNonEmptyStr(asString(rec["message"]), asString(warnRec["message"]), asString(rec["text"])))
-	details := strings.TrimSpace(firstNonEmptyStr(asString(rec["details"]), asString(rec["additionalDetails"])))
-	combined := rawMsg
-	if details != "" {
-		if rawMsg != "" && !strings.Contains(rawMsg, details) {
-			combined = fmt.Sprintf("%s (%s)", rawMsg, details)
-		} else if rawMsg == "" {
-			combined = details
-		}
-	}
-	if combined == "" {
-		return
-	}
-	sanitized := TruncateUTF8Bytes(SanitizeUTF8(combined), 4*1024, "...")
-	t.Warnings = append(t.Warnings, sanitized)
-	if t.onWarningFn != nil {
-		t.onWarningFn(sanitized, rec)
-	}
 }

@@ -13,6 +13,9 @@ func (h *AppServerHost) clearSessionScopedStateLocked() {
 	h.unclaimedOrder = nil
 	clear(h.childToRoot)
 	clear(h.loadedThreads)
+	h.cachedConfig = nil
+	clear(h.mcpStartupStatuses)
+	clear(h.threadStatuses)
 	for tid, bucket := range h.lineageWaiters {
 		for _, ch := range bucket {
 			select {
@@ -34,27 +37,9 @@ func (h *AppServerHost) clearSessionScopedStateLocked() {
 }
 
 func (h *AppServerHost) captureRateLimitsPayload(payload map[string]any, mergeWithExisting bool) {
-	if payload == nil {
+	target, ok := protocol.SelectRateLimitEntry(payload, mergeWithExisting)
+	if !ok || target == nil {
 		return
-	}
-	target, _ := payload["rateLimits"].(map[string]any)
-	if target == nil {
-		target, _ = payload["rate_limits"].(map[string]any)
-	}
-	if target == nil {
-		byID, _ := payload["rateLimitsByLimitId"].(map[string]any)
-		if byID == nil {
-			byID, _ = payload["rate_limits_by_limit_id"].(map[string]any)
-		}
-		for _, v := range byID {
-			if m, ok := v.(map[string]any); ok && m != nil {
-				target = m
-				break
-			}
-		}
-	}
-	if target == nil {
-		target = payload
 	}
 	normalized := protocol.NormalizeAccountRateLimitSnapshot(target)
 	h.mu.Lock()
@@ -70,6 +55,55 @@ func (h *AppServerHost) captureRateLimitsPayload(payload map[string]any, mergeWi
 	if cb != nil {
 		cb(snap)
 	}
+}
+
+func (h *AppServerHost) captureMCPStartupStatus(params map[string]any) {
+	if params == nil {
+		return
+	}
+	name := nonEmptyString(params["name"])
+	if name == "" {
+		name = nonEmptyString(params["server"])
+	}
+	if name == "" {
+		return
+	}
+	st := protocol.MCPStartupStatus{
+		Server: name,
+		Status: nonEmptyString(params["status"]),
+		Error:  nonEmptyString(params["error"]),
+	}
+	h.mu.Lock()
+	h.mcpStartupStatuses[name] = st
+	cb := h.onMCPStartupStatus
+	h.mu.Unlock()
+	if st.Status == "failed" || st.Error != "" {
+		if h.logger != nil {
+			h.logger.Warn("Codex MCP server startup failed", "server", st.Server, "status", st.Status, "error", st.Error)
+		}
+	}
+	if cb != nil {
+		go cb(st)
+	}
+}
+
+func (h *AppServerHost) captureThreadStatusChanged(params map[string]any) {
+	tid := extractThreadIDFromParams(params)
+	if tid == "" {
+		return
+	}
+	stStr := nonEmptyString(params["status"])
+	if stStr == "" {
+		if stMap, ok := params["status"].(map[string]any); ok {
+			stStr = nonEmptyString(stMap["type"])
+		}
+	}
+	if stStr == "" {
+		return
+	}
+	h.mu.Lock()
+	h.threadStatuses[tid] = stStr
+	h.mu.Unlock()
 }
 
 func (h *AppServerHost) registerChildLineageLocked(childID, parentID string) {
@@ -202,6 +236,49 @@ func (h *AppServerHost) deliverIfSingleSubscription(method string, params map[st
 		sole.deliverMu.Lock()
 		sole.handlers.OnNotification(method, params)
 		sole.deliverMu.Unlock()
+	}
+}
+
+func (h *AppServerHost) deliverWarningOrLog(method string, params map[string]any) {
+	h.mu.Lock()
+	subCount := len(h.subscriptions)
+	var sole *threadSubscription
+	if subCount == 1 {
+		for _, sub := range h.subscriptions {
+			sole = sub
+		}
+	}
+	h.mu.Unlock()
+	if sole != nil && sole.handlers.OnNotification != nil {
+		sole.deliverMu.Lock()
+		sole.handlers.OnNotification(method, params)
+		sole.deliverMu.Unlock()
+		return
+	}
+	if h.logger != nil {
+		h.logger.Warn("Codex global warning notification", "method", method, "subscriptions", subCount)
+	}
+}
+
+func isFileChangeNotification(method string, params map[string]any) bool {
+	if method == "item/fileChange/patchUpdated" {
+		return true
+	}
+	if method != "item/started" && method != "item/updated" {
+		return false
+	}
+	item, _ := params["item"].(map[string]any)
+	return item != nil && nonEmptyString(item["type"]) == "fileChange"
+}
+
+func (h *AppServerHost) deliverChildFileChange(rootID, method string, params map[string]any) {
+	h.mu.Lock()
+	sub := h.subscriptions[rootID]
+	h.mu.Unlock()
+	if sub != nil && sub.handlers.OnChildFileChange != nil {
+		sub.deliverMu.Lock()
+		sub.handlers.OnChildFileChange(method, params)
+		sub.deliverMu.Unlock()
 	}
 }
 
