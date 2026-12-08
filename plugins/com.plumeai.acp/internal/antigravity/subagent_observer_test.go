@@ -275,3 +275,62 @@ func BenchmarkChildObserverPollIdle16Children(b *testing.B) {
 		obs.PollOnce()
 	}
 }
+
+func TestChildObserverParentDirectivesKillAndIdle(t *testing.T) {
+	geminiDir := t.TempDir()
+	rootID := "root-dir-1111"
+	childA := "11111111-2222-3333-4444-555555555551"
+	childB := "11111111-2222-3333-4444-555555555552"
+
+	brainDir := filepath.Join(geminiDir, "antigravity-cli", "brain")
+	subDir := filepath.Join(brainDir, rootID, ".system_generated", "subagents")
+	parentLogDir := filepath.Join(brainDir, rootID, ".system_generated", "logs")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(parentLogDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(subDir, childA+".json"), []byte(`{"conversationId":"11111111-2222-3333-4444-555555555551","subagentDescriptor":{"role":"Worker A"},"state":"SUBAGENT_STATE_ALIVE"}`), 0o644)
+	_ = os.WriteFile(filepath.Join(subDir, childB+".json"), []byte(`{"conversationId":"11111111-2222-3333-4444-555555555552","subagentDescriptor":{"role":"Worker B"},"state":"SUBAGENT_STATE_ALIVE"}`), 0o644)
+
+	var (
+		mu     sync.Mutex
+		events []map[string]any
+	)
+	obs := NewChildObserver(geminiDir, rootID, 50*time.Millisecond, func(ev map[string]any) {
+		mu.Lock()
+		events = append(events, ev)
+		mu.Unlock()
+	})
+	obs.PollOnce()
+
+	// 父会话 transcript 写入：childA 进入 idle，childB 被 manage_subagents(kill) 终止。
+	parentTx := filepath.Join(parentLogDir, "transcript.jsonl")
+	lines := fmt.Sprintf(`{"type":"SYSTEM_MESSAGE","content":"Subagent %s has gone idle."}`+"\n"+
+		`{"type":"PLANNER_RESPONSE","tool_calls":[{"name":"manage_subagents","args":{"Action":"\"kill\"","ConversationIds":"[\"%s\"]"}}]}`+"\n",
+		childA, childB)
+	if err := os.WriteFile(parentTx, []byte(lines), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	obs.PollOnce()
+
+	mu.Lock()
+	defer mu.Unlock()
+	var sawAIdle, sawBStopped bool
+	for _, ev := range events {
+		if ev["type"] != "status" {
+			continue
+		}
+		cid := firstString(ev, "childSessionId")
+		if cid == childA && ev["state"] == "idle" {
+			sawAIdle = true
+		}
+		if cid == childB && ev["state"] == "stopped" {
+			sawBStopped = true
+		}
+	}
+	if !sawAIdle || !sawBStopped {
+		t.Fatalf("expected parent directives idle(A)=%v stopped(B)=%v, events=%+v", sawAIdle, sawBStopped, events)
+	}
+}

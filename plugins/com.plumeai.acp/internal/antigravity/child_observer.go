@@ -46,11 +46,14 @@ type ChildObserver struct {
 	interval      time.Duration
 	emit          func(map[string]any)
 
-	mu            sync.Mutex
-	children      map[string]*observedChild
-	membersStat   fileStatSig
-	subDirModTime int64
-	subDirValid   bool
+	mu                  sync.Mutex
+	children            map[string]*observedChild
+	membersStat         fileStatSig
+	subDirModTime       int64
+	subDirValid         bool
+	parentTailOffset    int64
+	parentTailStat      fileStatSig
+	parentTailRemainder []byte
 
 	startOnce sync.Once
 	stopOnce  sync.Once
@@ -163,6 +166,7 @@ func (o *ChildObserver) pollLocked(seedOnly bool) []map[string]any {
 	var events []map[string]any
 	o.scanSubagentsDirLocked(filepath.Join(sysGen, "subagents"), seedOnly, &events)
 	o.scanSwarmMembersLocked(filepath.Join(sysGen, "swarm", "members.json"), seedOnly, &events)
+	o.drainParentDirectivesLocked(filepath.Join(sysGen, "logs"), seedOnly)
 	for _, child := range o.children {
 		if child.seededTerminal {
 			continue
@@ -173,6 +177,17 @@ func (o *ChildObserver) pollLocked(seedOnly bool) []map[string]any {
 		}
 	}
 	return events
+}
+
+func (o *ChildObserver) drainParentDirectivesLocked(logsDir string, seedOnly bool) {
+	if !isSafeNonSymlinkDir(logsDir) {
+		return
+	}
+	chunk, ok := readTranscriptAppend(filepath.Join(logsDir, "transcript.jsonl"), seedOnly, &o.parentTailOffset, &o.parentTailStat, &o.parentTailRemainder)
+	if !ok || seedOnly || len(chunk) == 0 {
+		return
+	}
+	applyParentTranscriptDirectives(chunk, &o.parentTailRemainder, o.children)
 }
 
 func (o *ChildObserver) scanSubagentsDirLocked(dir string, seedOnly bool, events *[]map[string]any) {
@@ -320,41 +335,10 @@ func (o *ChildObserver) drainChildTranscriptLocked(child *observedChild, seedOnl
 	if !isSafeNonSymlinkDir(childRoot) || !isSafeNonSymlinkDir(sysGen) || !isSafeNonSymlinkDir(logsDir) {
 		return
 	}
-	txPath := filepath.Join(logsDir, "transcript.jsonl")
-	info, err := os.Lstat(txPath)
-	if err != nil || !info.Mode().IsRegular() {
+	chunk, ok := readTranscriptAppend(filepath.Join(logsDir, "transcript.jsonl"), seedOnly, &child.tailOffset, &child.tailStat, &child.tailRemainder)
+	if !ok || seedOnly || len(chunk) == 0 {
 		return
 	}
-	sig := fileStatSig{modTime: info.ModTime().UnixNano(), size: info.Size(), valid: true}
-	if seedOnly {
-		child.tailOffset = info.Size()
-		child.tailStat = sig
-		child.tailRemainder = nil
-		return
-	}
-	if child.tailStat.valid && child.tailStat == sig && child.tailOffset >= info.Size() {
-		return
-	}
-	if info.Size() < child.tailOffset {
-		child.tailOffset = 0
-		child.tailRemainder = nil
-	}
-	remaining := info.Size() - child.tailOffset
-	if remaining <= 0 {
-		child.tailStat = sig
-		return
-	}
-	toRead := remaining
-	if toRead > maxTranscriptReadPerTick {
-		toRead = maxTranscriptReadPerTick
-	}
-	chunk, n, ok := readRegularFileRange(txPath, info, child.tailOffset, toRead)
-	if !ok || n <= 0 {
-		child.tailStat = sig
-		return
-	}
-	child.tailOffset += int64(n)
-	child.tailStat = sig
 	appendTranscriptChunkEvents(o.rootSessionID, child, chunk, events)
 }
 

@@ -146,6 +146,9 @@ func (p *Plugin) handleUIRPC(ctx context.Context, req pluginapi.UIRPCRequest, ho
 		}
 		return marshalRPCResult(map[string]any{"ok": true, "sessionId": sid})
 
+	case "forkSession":
+		return p.handleForkSessionRPC(ctx, req, host)
+
 	default:
 		return pluginapi.UIRPCResponse{}, pluginapi.NewError(pluginapi.CodeUnsupported, fmt.Sprintf("unknown ui.rpc method %q", req.Method))
 	}

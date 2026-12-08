@@ -297,8 +297,24 @@ func (c *Connection) SessionClose(ctx context.Context, sessionID string, timeout
 	return err
 }
 
+// SessionFork 调用标准 ACP session/fork 从已有原生会话克隆出独立新会话。
+func (c *Connection) SessionFork(ctx context.Context, req SessionForkRequest, timeout time.Duration) (SessionNewResult, error) {
+	if req.MCPServers == nil {
+		req.MCPServers = []HTTPMCPServer{}
+	}
+	if timeout <= 0 {
+		timeout = 10 * time.Second
+	}
+	return c.callSessionResult(ctx, "session/fork", req, timeout)
+}
+
 // SupportsSessionClose 报告远端 Agent 是否宣告支持 session/close。
-func (c *Connection) SupportsSessionClose() bool {
+func (c *Connection) SupportsSessionClose() bool { return c.hasSessionCapability("close") }
+
+// SupportsSessionFork 报告远端 Agent 是否宣告支持 session/fork。
+func (c *Connection) SupportsSessionFork() bool { return c.hasSessionCapability("fork") }
+
+func (c *Connection) hasSessionCapability(name string) bool {
 	initRes := c.InitResult()
 	if initRes == nil {
 		return false
@@ -309,7 +325,7 @@ func (c *Connection) SupportsSessionClose() bool {
 		}
 		for _, k := range []string{"sessionCapabilities", "session_capabilities"} {
 			if sc, ok := capRoot[k].(map[string]any); ok {
-				if _, hasClose := sc["close"]; hasClose {
+				if _, exists := sc[name]; exists {
 					return true
 				}
 			}

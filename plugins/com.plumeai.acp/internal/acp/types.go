@@ -354,7 +354,16 @@ type PersistedSessionState struct {
 	PendingCompactionReinject bool     `json:"pendingCompactionReinject,omitempty"`
 	MCPFingerprint            string   `json:"mcpFingerprint,omitempty"`
 	MCPServerKeys             []string `json:"mcpServerKeys,omitempty"`
+	CompletedTurns            int      `json:"completedTurns,omitempty"`
 	UpdatedAt                 int64    `json:"updatedAt,omitempty"`
+}
+
+// SessionForkRequest 描述标准 ACP session/fork 请求载荷。
+type SessionForkRequest struct {
+	SessionID  string          `json:"sessionId"`
+	CWD        string          `json:"cwd"`
+	MCPServers []HTTPMCPServer `json:"mcpServers"`
+	Meta       map[string]any  `json:"_meta,omitempty"`
 }
 
 // LaunchSpec 描述受控 ACP 子进程启动规格。

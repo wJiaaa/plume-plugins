@@ -237,6 +237,13 @@ func (p *Plugin) executeTurnAttempt(
 	if stream.wasCompacted() {
 		peakTokens = stream.peakTokens()
 	}
+	completedTurns := 0
+	if persisted != nil && !isFirstTurn {
+		completedTurns = persisted.CompletedTurns
+	}
+	if !rec.wasCancelled() && promptErr == nil && stream.fatalError() == "" && !errors.Is(promptErr, context.Canceled) {
+		completedTurns++
+	}
 	nextState := acp.PersistedSessionState{
 		NativeSessionID:           sessRes.SessionID,
 		CanonicalCWD:              canonicalCWD,
@@ -248,6 +255,7 @@ func (p *Plugin) executeTurnAttempt(
 		PendingCompactionReinject: stream.pendingReinject(pendingReinject, consumedReinject),
 		MCPFingerprint:            mcpFP,
 		MCPServerKeys:             mcpKeys,
+		CompletedTurns:            completedTurns,
 		UpdatedAt:                 time.Now().UnixMilli(),
 	}
 	savePersistedSession(run.SessionStore(), nextState)
