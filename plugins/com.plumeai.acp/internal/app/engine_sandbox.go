@@ -1,4 +1,4 @@
-// engine_sandbox.go 计算 Antigravity 回合的沙箱策略、写白名单与进程池隔离键。
+// engine_sandbox.go 计算 Antigravity 回合的沙箱策略、写白名单与进程池隔离键（纯字符串提示，零本地磁盘访问）。
 package app
 
 import (
@@ -7,10 +7,7 @@ import (
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/antigravity"
 )
 
-var (
-	resolveAgyDataDir          = antigravity.ResolveUserGeminiDir
-	resolveAgyAppDataAllowDirs = func() string { return antigravity.AgyAppDataAllowWriteDir }
-)
+var resolveAgyAppDataAllowDirs = func() string { return antigravity.AgyAppDataAllowWriteDir }
 
 // computeTurnSandbox 按统一规则计算回合沙箱、写白名单与进程池隔离键：
 // 默认 workspace-write 始终放行 ~/.gemini/antigravity-cli（由宿主安全展开）供 agy 落盘会话，

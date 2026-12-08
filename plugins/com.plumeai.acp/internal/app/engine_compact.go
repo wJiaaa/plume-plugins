@@ -8,7 +8,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/acp"
+	"github.com/wJiaaa/plume-plugins/pkg/acpkit"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/antigravity"
 	"github.com/wJiaaa/plume/pkg/pluginapi"
 	"github.com/wJiaaa/plume/pkg/pluginsdk"
@@ -16,7 +16,7 @@ import (
 
 func (p *Plugin) runCompactTurn(ctx context.Context, run pluginsdk.EngineTurnRun) (pluginapi.EngineTurnResult, error) {
 	req := run.Request
-	persisted := loadPersistedSession(ctx, run.SessionStore())
+	persisted := p.loadSessionState(ctx, req.SessionID, run.SessionStore())
 	if persisted == nil || persisted.NativeSessionID == "" || persisted.Poisoned {
 		return pluginapi.EngineTurnResult{
 			StopReason:   "error",
@@ -43,47 +43,44 @@ func (p *Plugin) runCompactTurn(ctx context.Context, run pluginsdk.EngineTurnRun
 	}
 	blockedRoots := MergeBlockedRoots(settings.ExtraBlockedRoots, cli.ProtectedDirs)
 	sandboxMode, allowWrite, profileKey := computeTurnSandbox(settings, canonicalCWD, blockedRoots, req.ReadOnly)
-	entry, err := pool.Acquire(ctx, acp.AcquireOptions{
-		ProfileKey: profileKey,
-		Dialect:    antigravity.DefaultDialect,
-		LaunchSpec: antigravity.BuildLaunchSpec(antigravity.LaunchOptions{
-			OverridePath:   settings.OverridePath,
-			CWDMode:        "isolated-empty",
-			SandboxMode:    sandboxMode,
-			AllowWriteDirs: allowWrite,
-		}),
-		ClientName:    PluginID,
-		ClientVersion: PluginVersion,
-	})
+	entry, err := pool.Acquire(ctx, profileKey, antigravity.BuildLaunchSpec(antigravity.LaunchOptions{
+		OverridePath:   settings.OverridePath,
+		CWDMode:        "isolated-empty",
+		SandboxMode:    sandboxMode,
+		AllowWriteDirs: allowWrite,
+	}))
 	if err != nil {
 		return p.classifyTurnError(err, cli.SSHEnvVar), nil
 	}
 
 	sessCWD := canonicalCWD
 	if sessCWD == "" {
-		sessCWD = entry.ResolvedCWD
+		sessCWD = entry.TempDir
 	}
-	sysDelivery := ResolveSystemPromptDelivery(&entry.InitResult, entry.Connection.ProtocolVersion(), req.SystemPromptAppend)
-	resumeParams := acp.SessionResumeParams{
+	sysDelivery := acpkit.ResolveSystemPromptDelivery(antigravity.DefaultDialect, &entry.InitResult, entry.Conn.ProtocolVersion(), req.SystemPromptAppend)
+	resumeParams := acpkit.SessionResumeParams{
 		SessionID:    persisted.NativeSessionID,
 		CWD:          sessCWD,
-		MCPServers:   ToACPHTTPMCPServers(req.MCPServers),
+		MCPServers:   acpkit.ToHTTPMCPServers(req.MCPServers),
 		SystemPrompt: sysDelivery.V2Param,
 		Meta:         sysDelivery.SessionMeta,
 	}
-	endSetup := pool.BeginSessionSetup(profileKey)
+	endSetup, err := pool.BeginSessionSetup(profileKey)
+	if err != nil {
+		return pluginapi.EngineTurnResult{StopReason: "error", ErrorMessage: err.Error()}, nil
+	}
 	defer endSetup()
 
 	var (
-		sessRes acp.SessionNewResult
+		sessRes acpkit.SessionNewResult
 		resErr  error
 	)
-	sessRes, resErr = entry.Connection.SessionResume(ctx, resumeParams, 20*time.Second)
+	sessRes, resErr = entry.Conn.SessionResume(ctx, resumeParams, 20*time.Second)
 	if resErr != nil {
 		if ctx.Err() != nil || antigravity.IsUnauthorizedError(resErr) {
 			return p.classifyTurnError(resErr, cli.SSHEnvVar), nil
 		}
-		sessRes, resErr = entry.Connection.SessionLoad(ctx, resumeParams, 20*time.Second)
+		sessRes, resErr = entry.Conn.SessionLoad(ctx, resumeParams, 20*time.Second)
 		if resErr != nil {
 			return p.classifyTurnError(resErr, cli.SSHEnvVar), nil
 		}
@@ -104,7 +101,7 @@ func (p *Plugin) runCompactTurn(ctx context.Context, run pluginsdk.EngineTurnRun
 		nativeSessionID: sessRes.SessionID,
 		permissionMode:  EffectivePermissionMode(settings.PermissionPolicy, req.PermissionMode),
 		readOnly:        req.ReadOnly,
-		conn:            entry.Connection,
+		conn:            entry.Conn,
 		promptDone:      promptDone,
 		cancel:          promptCancel,
 		interactCtx:     interactCtx,
@@ -129,8 +126,8 @@ func (p *Plugin) runCompactTurn(ctx context.Context, run pluginsdk.EngineTurnRun
 		summaryBuf strings.Builder
 		compactErr string
 	)
-	unreg, err := pool.RegisterSession(profileKey, sessRes.SessionID, acp.SessionHandlers{
-		OnSessionUpdate: func(upd acp.RawSessionUpdate) {
+	unreg, err := pool.RegisterSession(profileKey, sessRes.SessionID, acpkit.SessionHandlers{
+		OnSessionUpdate: func(upd acpkit.RawSessionUpdate) {
 			switch strField(upd, "sessionUpdate", "type") {
 			case "usage_update":
 				// agy 在 /compact 总结调用中发出的 usage_update 携带的是压缩前旧总 token，不能当作压缩后用量。
@@ -170,11 +167,11 @@ func (p *Plugin) runCompactTurn(ctx context.Context, run pluginsdk.EngineTurnRun
 				mu.Unlock()
 			}
 		},
-		OnPermission: func(_ context.Context, _ acp.PermissionRequest) acp.PermissionOutcome {
-			return acp.PermissionOutcome{Outcome: "cancelled"}
+		OnPermission: func(_ context.Context, _ acpkit.PermissionRequest) acpkit.PermissionOutcome {
+			return acpkit.PermissionOutcome{Outcome: "cancelled"}
 		},
-		OnElicitation: func(_ context.Context, _ acp.ElicitationRequest) acp.ElicitationResult {
-			return acp.ElicitationResult{Action: "cancel"}
+		OnElicitation: func(_ context.Context, _ acpkit.ElicitationRequest) acpkit.ElicitationResult {
+			return acpkit.ElicitationResult{Action: "cancel"}
 		},
 	})
 	endSetup()
@@ -188,13 +185,13 @@ func (p *Plugin) runCompactTurn(ctx context.Context, run pluginsdk.EngineTurnRun
 	if compactModel == "" {
 		compactModel = persisted.ModelID
 	}
-	if optErr := applySessionOptions(ctx, entry.Connection, &sessRes, req.ReadOnly, compactModel, req.ThinkingEffort); optErr != nil && antigravity.IsUnknownModelError(optErr.Error()) && compactModel != "" {
+	if optErr := applySessionOptions(ctx, entry.Conn, &sessRes, req.ReadOnly, compactModel, req.ThinkingEffort); optErr != nil && antigravity.IsUnknownModelError(optErr.Error()) && compactModel != "" {
 		// 压缩目标模型已被下线时静默回退默认模型继续压缩。
-		_ = applySessionOptions(ctx, entry.Connection, &sessRes, req.ReadOnly, "", req.ThinkingEffort)
+		_ = applySessionOptions(ctx, entry.Conn, &sessRes, req.ReadOnly, "", req.ThinkingEffort)
 	}
 
 	// agy 会把 /compact 后附加的任何文本当作下一轮普通对话执行，因此必须只发裸 /compact，且严禁插入 \u200B。
-	_, promptErr := entry.Connection.SessionPrompt(promptCtx, sessRes.SessionID, []acp.ContentBlock{{Type: "text", Text: "/compact"}}, 180*time.Second)
+	_, promptErr := entry.Conn.SessionPrompt(promptCtx, sessRes.SessionID, []acpkit.ContentBlock{{Type: "text", Text: "/compact"}}, 180*time.Second)
 	close(promptDone)
 	unreg()
 	if rec.wasCancelled() {
@@ -224,7 +221,7 @@ func (p *Plugin) runCompactTurn(ctx context.Context, run pluginsdk.EngineTurnRun
 	updated.PendingCompactionReinject = true
 	updated.PeakContextTokens = 0
 	updated.UpdatedAt = time.Now().UnixMilli()
-	savePersistedSession(run.SessionStore(), updated)
+	p.saveSessionState(req.SessionID, run.SessionStore(), updated)
 
 	return sanitizeTurnResult(pluginapi.EngineTurnResult{StopReason: "done", Text: finalText}), nil
 }
@@ -238,7 +235,7 @@ func (p *Plugin) runTitleTurn(ctx context.Context, run pluginsdk.EngineTurnRun) 
 	}
 	userMsg, assistantMsg := splitTitleRequestPayload(req.Text, req.DisplayText)
 	title := antigravity.GenerateSessionTitle(ctx, antigravity.TitleGenOptions{
-		Bridge:           newHostStdioAdapter(run.Host),
+		Bridge:           p.bridge,
 		OverridePath:     settings.OverridePath,
 		ModelID:          req.ModelID,
 		UserMessage:      userMsg,
@@ -267,7 +264,7 @@ func splitTitleRequestPayload(text, displayText string) (string, string) {
 	return displayText, ""
 }
 
-func (s *turnStreamState) handleCompactionUpdate(upd acp.RawSessionUpdate) {
+func (s *turnStreamState) handleCompactionUpdate(upd acpkit.RawSessionUpdate) {
 	status := strings.ToLower(strings.TrimSpace(strField(upd, "status")))
 	rawSummary, hasSummaryKey := upd["summary"]
 	summaryText, _ := rawSummary.(string)

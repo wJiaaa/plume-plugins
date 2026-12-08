@@ -8,11 +8,11 @@ import (
 	"math"
 	"strings"
 
-	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/acp"
+	"github.com/wJiaaa/plume-plugins/pkg/acpkit"
 )
 
-func extractInitialModels(sess acp.SessionNewResult, cfgOpts []acp.ConfigOption) ([]DiscoveredModel, string, string) {
-	metaByID := map[string]acp.SessionModel{}
+func extractInitialModels(sess acpkit.SessionNewResult, cfgOpts []acpkit.ConfigOption) ([]DiscoveredModel, string, string) {
+	metaByID := map[string]acpkit.SessionModel{}
 	if sess.Models != nil {
 		for _, am := range sess.Models.AvailableModels {
 			if id := strings.TrimSpace(am.ModelID); id != "" {
@@ -87,7 +87,7 @@ func extractInitialModels(sess acp.SessionNewResult, cfgOpts []acp.ConfigOption)
 	return models, "", defID
 }
 
-func extractThinkingOption(cfgOpts []acp.ConfigOption) ([]string, string) {
+func extractThinkingOption(cfgOpts []acpkit.ConfigOption) ([]string, string) {
 	for _, opt := range cfgOpts {
 		idLower := strings.ToLower(strings.TrimSpace(opt.ID))
 		catLower := strings.ToLower(strings.TrimSpace(opt.Category))
@@ -153,12 +153,12 @@ func modelFamilyKey(modelID string) string {
 }
 
 // ParseSlashCommands 解析 ACP available_commands_update 上报的斜杠命令列表。
-func ParseSlashCommands(raw any) []acp.SlashCommand {
+func ParseSlashCommands(raw any) []acpkit.SlashCommand {
 	arr, ok := raw.([]any)
 	if !ok || len(arr) == 0 {
 		return nil
 	}
-	out := make([]acp.SlashCommand, 0, len(arr))
+	out := make([]acpkit.SlashCommand, 0, len(arr))
 	for _, item := range arr {
 		m, ok := item.(map[string]any)
 		if !ok {
@@ -168,13 +168,13 @@ func ParseSlashCommands(raw any) []acp.SlashCommand {
 		if name == "" {
 			continue
 		}
-		cmd := acp.SlashCommand{
+		cmd := acpkit.SlashCommand{
 			Name:        name,
 			Description: strings.TrimSpace(stringVal(m["description"])),
 		}
 		if inp, ok := m["input"].(map[string]any); ok {
 			if hint := strings.TrimSpace(stringVal(inp["hint"])); hint != "" {
-				cmd.Input = &acp.SlashCommandInput{Hint: hint}
+				cmd.Input = &acpkit.SlashCommandInput{Hint: hint}
 			}
 		}
 		out = append(out, cmd)
@@ -182,21 +182,21 @@ func ParseSlashCommands(raw any) []acp.SlashCommand {
 	return out
 }
 
-func extractLocations(raw any) []acp.ToolLocation {
+func extractLocations(raw any) []acpkit.ToolLocation {
 	arr, ok := raw.([]any)
 	if !ok || len(arr) == 0 {
 		return nil
 	}
-	var out []acp.ToolLocation
+	var out []acpkit.ToolLocation
 	for _, item := range arr {
 		switch x := item.(type) {
 		case string:
 			if t := strings.TrimSpace(x); t != "" {
-				out = append(out, acp.ToolLocation{Path: t})
+				out = append(out, acpkit.ToolLocation{Path: t})
 			}
 		case map[string]any:
 			if p := strings.TrimSpace(stringVal(x["path"])); p != "" {
-				loc := acp.ToolLocation{Path: p}
+				loc := acpkit.ToolLocation{Path: p}
 				if line, ok := finitePosInt(x["line"]); ok {
 					loc.Line = line
 				}

@@ -10,7 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/acp"
+	"github.com/wJiaaa/plume-plugins/pkg/acpkit"
+	"github.com/wJiaaa/plume-plugins/pkg/enginekit"
 	"github.com/wJiaaa/plume/pkg/pluginapi"
 	"github.com/wJiaaa/plume/pkg/pluginsdk"
 )
@@ -119,7 +120,7 @@ func TestParseErrorOrQuotaNoticeRequiresWarningPrefix(t *testing.T) {
 }
 
 func TestElicitationCoerceIntegerAndNumber(t *testing.T) {
-	qs := ParseElicitationQuestions(acp.ElicitationRequest{
+	qs := acpkit.ParseElicitationQuestions(acpkit.ElicitationRequest{
 		RequestedSchema: map[string]any{
 			"properties": map[string]any{
 				"q1": map[string]any{"type": "integer", "title": "Port"},
@@ -127,7 +128,7 @@ func TestElicitationCoerceIntegerAndNumber(t *testing.T) {
 			},
 		},
 	})
-	content := BuildElicitationContent(qs, map[string]ElicitationAnswer{
+	content := acpkit.BuildElicitationContent(qs, map[string]acpkit.ElicitationAnswer{
 		"q1": {Custom: "8080"},
 		"q2": {Custom: "0.75"},
 	})
@@ -143,7 +144,7 @@ func TestSubagentTrackerOrderSerializationAndBoundedLinesAndNestedChildID(t *tes
 	var mu sync.Mutex
 	var events []string
 	var finalOut string
-	tracker := NewSubagentTracker(5*time.Millisecond, SubagentEmitter{
+	tracker := acpkit.NewSubagentTranslator(EngineID, 5*time.Millisecond, acpkit.SubagentEmitter{
 		OnStart: func(id, _ string, _ map[string]any) {
 			mu.Lock()
 			events = append(events, "start:"+id)
@@ -163,8 +164,17 @@ func TestSubagentTrackerOrderSerializationAndBoundedLinesAndNestedChildID(t *tes
 	})
 	defer tracker.Dispose()
 
+	sendChild := func(payload map[string]any) {
+		raw, _ := json.Marshal(payload)
+		act, ok := DefaultDialect.ParseChildUpdate("antigravity/session/child_update", raw)
+		if !ok {
+			t.Fatalf("ParseChildUpdate failed for %#v", payload)
+		}
+		tracker.HandleActivity(act)
+	}
+
 	// 1. childSessionId 位于 update 内层时优先提取，不误用顶层父 sessionId。
-	tracker.HandleChildUpdate(map[string]any{
+	sendChild(map[string]any{
 		"sessionId": "parent-sess",
 		"update": map[string]any{
 			"childSessionId": "child-nested-1",
@@ -174,7 +184,7 @@ func TestSubagentTrackerOrderSerializationAndBoundedLinesAndNestedChildID(t *tes
 	// 2. 注入大量日志行验证输出总字节严格封顶。
 	bigLine := strings.Repeat("Z", 4096)
 	for i := 0; i < 80; i++ {
-		tracker.HandleChildUpdate(map[string]any{
+		sendChild(map[string]any{
 			"sessionId": "parent-sess",
 			"update": map[string]any{
 				"childSessionId": "child-nested-1",
@@ -183,7 +193,7 @@ func TestSubagentTrackerOrderSerializationAndBoundedLinesAndNestedChildID(t *tes
 		})
 	}
 	// 3. 立即终结后绝不允许迟到 timer 再次发射 OnDelta。
-	tracker.HandleChildUpdate(map[string]any{
+	sendChild(map[string]any{
 		"sessionId": "parent-sess",
 		"update": map[string]any{
 			"childSessionId": "child-nested-1",
@@ -266,8 +276,8 @@ type discoveryRegressionBridge struct {
 	blockOnSetM bool
 }
 
-func (b *discoveryRegressionBridge) Resolve(_ context.Context, _ pluginsdk.ProcessResolveRequest) (acp.ResolveResult, error) {
-	return acp.ResolveResult{Found: true, Path: "/bin/agy", Fingerprint: "fp-reg"}, nil
+func (b *discoveryRegressionBridge) Resolve(_ context.Context, _ pluginsdk.ProcessResolveRequest) (enginekit.ResolveResult, error) {
+	return enginekit.ResolveResult{Found: true, Path: "/bin/agy", Fingerprint: "fp-reg"}, nil
 }
 
 func (b *discoveryRegressionBridge) Spawn(_ context.Context, _ pluginsdk.ProcessSpawnRequest) (pluginsdk.ProcessSpawnResult, error) {

@@ -9,7 +9,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/acp"
+	"github.com/wJiaaa/plume-plugins/pkg/acpkit"
 )
 
 const promptTruncationSuffix = "\n\n[...内容超出 176 KiB 预算已安全截断]"
@@ -56,7 +56,7 @@ type ErrorNotice struct {
 }
 
 // DefuseSlashMentions 对非用户上下文行首的 /cmd 插入零宽空格 \u200B，放过 /path/to/file 路径。
-func DefuseSlashMentions(text string, knownCommands []acp.SlashCommand) string {
+func DefuseSlashMentions(text string, knownCommands []acpkit.SlashCommand) string {
 	if text == "" {
 		return ""
 	}
@@ -118,11 +118,11 @@ func IsWithheldCommand(name string) bool {
 }
 
 // FilterSlashCommands 过滤掉被方言隐藏的斜杠命令（默认屏蔽 /logout）。
-func FilterSlashCommands(commands []acp.SlashCommand) []acp.SlashCommand {
+func FilterSlashCommands(commands []acpkit.SlashCommand) []acpkit.SlashCommand {
 	if len(commands) == 0 {
-		return []acp.SlashCommand{}
+		return []acpkit.SlashCommand{}
 	}
-	out := make([]acp.SlashCommand, 0, len(commands))
+	out := make([]acpkit.SlashCommand, 0, len(commands))
 	for _, cmd := range commands {
 		norm := strings.ToLower(strings.TrimLeft(strings.TrimSpace(cmd.Name), "/"))
 		if norm != "" && !IsWithheldCommand(norm) {

@@ -6,7 +6,7 @@ import (
 	"strings"
 	"unicode"
 
-	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/acp"
+	"github.com/wJiaaa/plume-plugins/pkg/acpkit"
 )
 
 // NormalizedTool 表示归一化后的工具调用载荷。
@@ -20,7 +20,7 @@ type NormalizedTool struct {
 	HasOutput  bool
 	Status     string
 	IsError    bool
-	Locations  []acp.ToolLocation
+	Locations  []acpkit.ToolLocation
 	Diff       *NormalizedToolDiff
 	Diffs      []NormalizedToolDiff
 }
@@ -300,7 +300,7 @@ func NormalizeToolUpdate(rec map[string]any) NormalizedTool {
 		}
 	}
 	rawOutput, hasOut := formatRawOutput(outSrc)
-	diffs := extractToolDiffs(rec["content"], locations, rawInput)
+	diffs := extractToolDiffs(rec, locations, rawInput)
 	var firstDiff *NormalizedToolDiff
 	if len(diffs) > 0 {
 		cp := diffs[0]

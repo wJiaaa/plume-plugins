@@ -1,26 +1,17 @@
-// dialect_tools_ext.go 实现 Diff 提取与双字节安全截断及 Shell 命令包装解包。
+// dialect_tools_ext.go 实现基于 acpkit.FileDiff 的 AGY 结构化 Diff 提取（含 5 态前像枚举）、合并截断及 Shell 外壳解包。
 package antigravity
 
 import (
-	"encoding/json"
 	"fmt"
 	"regexp"
 	"strings"
-	"unicode/utf8"
 
-	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/acp"
+	"github.com/wJiaaa/plume-plugins/pkg/acpkit"
+	"github.com/wJiaaa/plume/pkg/pluginapi"
 )
 
-const diffTruncationSuffix = "\n[...Diff 内容超出 256 KiB 已安全截断]"
-
-// NormalizedToolDiff 表示单个工具产生的文件修改 Diff 快照。
-type NormalizedToolDiff struct {
-	Path    string
-	OldText string
-	HasOld  bool
-	NewText string
-	HasNew  bool
-}
+// NormalizedToolDiff 复用标准 acpkit.FileDiff，携带 5 态前像枚举（present/missing/empty/deleted/unknown）。
+type NormalizedToolDiff = acpkit.FileDiff
 
 var (
 	posixShellWrapperRe = regexp.MustCompile(`(?is)^(?:/usr/bin/env\s+)?(?:/(?:usr/)?(?:local/)?bin/)?(?:zsh|bash|sh|fish|dash|ksh|ash)\s+-[a-z]*c[a-z]*\s+(.+)$`)
@@ -28,11 +19,7 @@ var (
 	psShellWrapperRe    = regexp.MustCompile(`(?is)^(?:[a-z]:\\[^\s]*\\)?(?:pwsh|powershell)(?:\.exe)?(?:\s+(?:-[a-z]+(?:\s+[^\s-]+)?))*\s+-(?:command|c)\s+(.+)$`)
 )
 
-func extractToolDiffs(content any, locs []acp.ToolLocation, rawInput map[string]any) []NormalizedToolDiff {
-	arr, ok := content.([]any)
-	if !ok || len(arr) == 0 {
-		return nil
-	}
+func extractToolDiffs(rec map[string]any, locs []acpkit.ToolLocation, rawInput map[string]any) []NormalizedToolDiff {
 	fbLoc := ""
 	if len(locs) > 0 {
 		fbLoc = strings.TrimSpace(locs[0].Path)
@@ -40,48 +27,91 @@ func extractToolDiffs(content any, locs []acp.ToolLocation, rawInput map[string]
 	fbIn := strings.TrimSpace(stringVal(rawInput["path"]))
 
 	var out []NormalizedToolDiff
-	for _, item := range arr {
-		entry, ok := item.(map[string]any)
-		if !ok {
-			continue
+	collect := func(raw any) {
+		arr, ok := raw.([]any)
+		if !ok || len(arr) == 0 {
+			return
 		}
-		var block map[string]any
-		if entry["type"] == "diff" {
-			block = entry
-		} else if sub, ok := entry["content"].(map[string]any); ok && sub["type"] == "diff" {
-			block = sub
+		for _, item := range arr {
+			entry, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			var block map[string]any
+			if strings.EqualFold(strings.TrimSpace(stringVal(entry["type"])), "diff") {
+				block = entry
+			} else if sub, ok := entry["content"].(map[string]any); ok && strings.EqualFold(strings.TrimSpace(stringVal(sub["type"])), "diff") {
+				block = sub
+			}
+			if block == nil {
+				continue
+			}
+			p := strings.TrimSpace(firstString(block, "path", "filePath", "file_path"))
+			if p == "" {
+				p = fbLoc
+			}
+			if p == "" {
+				p = fbIn
+			}
+			if p == "" {
+				continue
+			}
+
+			oldRaw, oldKeyPresent := lookupDiffField(block, "oldText", "old_text", "before", "old")
+			newRaw, newKeyPresent := lookupDiffField(block, "newText", "new_text", "after", "new")
+			deleted, _ := block["deleted"].(bool)
+			explicitState := pluginapi.EngineFilePreImageState(strings.TrimSpace(stringVal(block["preImageState"])))
+
+			diff := acpkit.FileDiff{
+				Path:    p,
+				Deleted: deleted,
+			}
+			if oldKeyPresent && oldRaw != nil {
+				if s, ok := oldRaw.(string); ok {
+					diff.HasOld = true
+					diff.OldText = acpkit.TruncateDiffText(s, DiffMaxBytes)
+				}
+			}
+			if newKeyPresent && newRaw != nil {
+				if s, ok := newRaw.(string); ok {
+					diff.HasNew = true
+					diff.NewText = acpkit.TruncateDiffText(s, DiffMaxBytes)
+				}
+			}
+			if !diff.HasOld && !diff.HasNew && !diff.Deleted && !pluginapi.ValidEngineFilePreImageState(explicitState) {
+				continue
+			}
+			switch {
+			case pluginapi.ValidEngineFilePreImageState(explicitState):
+				diff.PreImageState = explicitState
+			case diff.Deleted:
+				diff.PreImageState = pluginapi.EngineFilePreImageDeleted
+			case !diff.HasOld && oldKeyPresent && oldRaw == nil && diff.HasNew:
+				// ACP 显式传 oldText: null 且给出 newText 表示新建文件（前像 missing）。
+				diff.PreImageState = pluginapi.EngineFilePreImageMissing
+			default:
+				diff.PreImageState = acpkit.InferPreImageState(diff)
+			}
+			out = append(out, diff)
 		}
-		if block == nil {
-			continue
-		}
-		p := strings.TrimSpace(stringVal(block["path"]))
-		if p == "" {
-			p = fbLoc
-		}
-		if p == "" {
-			p = fbIn
-		}
-		if p == "" {
-			continue
-		}
-		oldText, hasOld := pickFirstString(block, "oldText", "old_text", "old")
-		newText, hasNew := pickFirstString(block, "newText", "new_text", "new")
-		if !hasOld && !hasNew {
-			continue
-		}
-		diff := NormalizedToolDiff{Path: p, HasOld: hasOld, HasNew: hasNew}
-		if hasOld {
-			diff.OldText = TruncateDiffText(oldText, DiffMaxBytes, DiffMaxJSONBytes)
-		}
-		if hasNew {
-			diff.NewText = TruncateDiffText(newText, DiffMaxBytes, DiffMaxJSONBytes)
-		}
-		out = append(out, diff)
+	}
+	collect(rec["content"])
+	if rawOut, ok := rec["rawOutput"].(map[string]any); ok {
+		collect(rawOut["content"])
 	}
 	return out
 }
 
-// MergeToolDiffs 将同一工具产生的多块 Diff 合并为符合 v2.1 单 DiffPath 契约的主 Diff 与跨文件补充摘要。
+func lookupDiffField(m map[string]any, keys ...string) (any, bool) {
+	for _, k := range keys {
+		if v, exists := m[k]; exists {
+			return v, true
+		}
+	}
+	return nil, false
+}
+
+// MergeToolDiffs 将同一工具产生的多块 Diff 合并为符合单 DiffPath 契约的主 Diff 与跨文件补充摘要。
 func MergeToolDiffs(diffs []NormalizedToolDiff) (*NormalizedToolDiff, string) {
 	if len(diffs) == 0 {
 		return nil, ""
@@ -111,9 +141,11 @@ func MergeToolDiffs(diffs []NormalizedToolDiff) (*NormalizedToolDiff, string) {
 			newParts = append(newParts, hdr+d.NewText)
 			primary.HasOld = primary.HasOld || d.HasOld
 			primary.HasNew = primary.HasNew || d.HasNew
+			primary.Deleted = primary.Deleted || d.Deleted
 		}
-		primary.OldText = TruncateDiffText(strings.Join(oldParts, "\n"), DiffMaxBytes, DiffMaxJSONBytes)
-		primary.NewText = TruncateDiffText(strings.Join(newParts, "\n"), DiffMaxBytes, DiffMaxJSONBytes)
+		primary.OldText = acpkit.TruncateDiffText(strings.Join(oldParts, "\n"), DiffMaxBytes)
+		primary.NewText = acpkit.TruncateDiffText(strings.Join(newParts, "\n"), DiffMaxBytes)
+		primary.PreImageState = acpkit.InferPreImageState(primary)
 	}
 	if len(otherPath) == 0 {
 		return &primary, ""
@@ -126,63 +158,25 @@ func MergeToolDiffs(diffs []NormalizedToolDiff) (*NormalizedToolDiff, string) {
 		b.WriteByte('\n')
 		if d.OldText != "" {
 			b.WriteString("- ")
-			b.WriteString(TruncateDiffText(d.OldText, 4096, 4096))
+			b.WriteString(acpkit.TruncateDiffText(d.OldText, 4096))
 			b.WriteByte('\n')
 		}
 		if d.NewText != "" {
 			b.WriteString("+ ")
-			b.WriteString(TruncateDiffText(d.NewText, 4096, 4096))
+			b.WriteString(acpkit.TruncateDiffText(d.NewText, 4096))
 			b.WriteByte('\n')
 		}
 	}
 	return &primary, strings.TrimSpace(b.String())
 }
 
-// TruncateDiffText 按 UTF-8 与 JSON 编码双字节预算安全截断 Diff 文本。
+// TruncateDiffText 委托 acpkit.TruncateDiffText 执行 UTF-8 与 JSON 双字节安全截断。
 func TruncateDiffText(text string, maxBytes, maxJSONBytes int) string {
-	encoded, _ := json.Marshal(text)
-	if len(text) <= maxBytes && len(encoded) <= maxJSONBytes {
-		return text
+	limit := maxBytes
+	if maxJSONBytes > 0 && (limit <= 0 || maxJSONBytes < limit) {
+		limit = maxJSONBytes
 	}
-	sufJSON, _ := json.Marshal(diffTruncationSuffix)
-	sufJSONContent := len(sufJSON) - 2
-	maxJSONContent := maxJSONBytes - 2
-	if maxJSONContent < 0 {
-		maxJSONContent = 0
-	}
-	if maxBytes <= len(diffTruncationSuffix) || maxJSONContent <= sufJSONContent {
-		return sliceByUTF8AndJSON(text, maxBytes, maxJSONContent)
-	}
-	head := sliceByUTF8AndJSON(text, maxBytes-len(diffTruncationSuffix), maxJSONContent-sufJSONContent)
-	return head + diffTruncationSuffix
-}
-
-func sliceByUTF8AndJSON(text string, maxUTF8, maxJSON int) string {
-	usedUTF8, usedJSON, end := 0, 0, 0
-	for i, r := range text {
-		rLen := utf8.RuneLen(r)
-		jLen := jsonRuneBytes(r)
-		if usedUTF8+rLen > maxUTF8 || usedJSON+jLen > maxJSON {
-			break
-		}
-		usedUTF8 += rLen
-		usedJSON += jLen
-		end = i + rLen
-	}
-	return text[:end]
-}
-
-func jsonRuneBytes(r rune) int {
-	switch r {
-	case '"', '\\', '\b', '\f', '\n', '\r', '\t':
-		return 2
-	case '<', '>', '&':
-		return 6
-	}
-	if r < 0x20 {
-		return 6
-	}
-	return utf8.RuneLen(r)
+	return acpkit.TruncateDiffText(text, limit)
 }
 
 // ConvertStepsToTodos 将 update_steps / ACP plan 条目转换为 Plume Todo 卡片所需的 todos 结构。

@@ -1,17 +1,16 @@
-// ui_publish.go 实现纯 Go 原生 UI 快照构建与串行单调修订发布（native_settings 与 rail_meter）。
+// ui_publish.go 实现纯 Go 原生 UI 快照构建与串行单调修订发布（复用 enginekit.PublishDocumentExplicit）。
 package app
 
 import (
 	"context"
-	"encoding/json"
 	"strings"
 	"time"
 
-	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/acp"
+	"github.com/wJiaaa/plume-plugins/pkg/acpkit"
+	"github.com/wJiaaa/plume-plugins/pkg/enginekit"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/antigravity"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/quota"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/ui"
-	"github.com/wJiaaa/plume/pkg/pluginapi"
 	"github.com/wJiaaa/plume/pkg/pluginsdk"
 )
 
@@ -28,28 +27,12 @@ func (p *Plugin) publishAllMountedUI(ctx context.Context, host *pluginsdk.Host) 
 	}
 }
 
-func (p *Plugin) publishRailMeterIfMounted(host *pluginsdk.Host) {
-	p.mu.Lock()
-	mounted := p.railMeterUI.mounted
-	p.mu.Unlock()
-	if mounted {
-		_ = p.publishRailMeter(host)
-	}
-}
-
 func (p *Plugin) publishNativeSettings(ctx context.Context, host *pluginsdk.Host) error {
 	if host == nil {
 		return nil
 	}
 	st := p.buildSettingsState(ctx, host)
 	doc := ui.BuildNativeSettingsDocument(st)
-	if err := doc.Validate(); err != nil {
-		return err
-	}
-	rawDoc, err := json.Marshal(doc)
-	if err != nil {
-		return err
-	}
 
 	p.uiPublishMu.Lock()
 	defer p.uiPublishMu.Unlock()
@@ -57,12 +40,7 @@ func (p *Plugin) publishNativeSettings(ctx context.Context, host *pluginsdk.Host
 	binding := p.settingsUI
 	p.mu.Unlock()
 	rev := p.settingsRev.Add(1)
-	return host.PublishUI(context.Background(), pluginapi.UIPublishBody{
-		SurfaceID: binding.surfaceID,
-		SlotID:    binding.slotID,
-		Revision:  rev,
-		Document:  rawDoc,
-	})
+	return enginekit.PublishDocumentExplicit(host, binding.surfaceID, binding.slotID, rev, doc)
 }
 
 func (p *Plugin) publishRailMeter(host *pluginsdk.Host) error {
@@ -85,33 +63,22 @@ func (p *Plugin) publishRailMeter(host *pluginsdk.Host) error {
 		Loading:             p.usageLoading,
 		ReadyForManualQuery: ready,
 		HadActiveMeter:      p.hadActiveMeter,
+		Now:                 p.now(),
 	}
 	binding := p.railMeterUI
 	p.mu.Unlock()
 
 	built := ui.BuildRailMeterDocument(in)
-	if err := built.Document.Validate(); err != nil {
-		return err
-	}
 	if !built.Hidden {
 		p.mu.Lock()
 		p.hadActiveMeter = true
 		p.mu.Unlock()
 	}
-	rawDoc, err := json.Marshal(built.Document)
-	if err != nil {
-		return err
-	}
 
 	p.uiPublishMu.Lock()
 	defer p.uiPublishMu.Unlock()
 	rev := p.railMeterRev.Add(1)
-	return host.PublishUI(context.Background(), pluginapi.UIPublishBody{
-		SurfaceID: binding.surfaceID,
-		SlotID:    binding.slotID,
-		Revision:  rev,
-		Document:  rawDoc,
-	})
+	return enginekit.PublishDocumentExplicit(host, binding.surfaceID, binding.slotID, rev, built.Document)
 }
 
 func (p *Plugin) buildSettingsState(ctx context.Context, host *pluginsdk.Host) ui.NativeSettingsState {
@@ -128,12 +95,12 @@ func (p *Plugin) buildSettingsState(ctx context.Context, host *pluginsdk.Host) u
 	}
 	activeTurns := len(p.activeTurns)
 	var models []antigravity.DiscoveredModel
-	var cmds []acp.SlashCommand
+	var cmds []acpkit.SlashCommand
 	var fromCache bool
 	var cachedAt int64
 	if p.lastDiscovery != nil {
 		models = append([]antigravity.DiscoveredModel(nil), p.lastDiscovery.Catalog.Models...)
-		cmds = append([]acp.SlashCommand(nil), p.lastDiscovery.Catalog.Commands...)
+		cmds = append([]acpkit.SlashCommand(nil), p.lastDiscovery.Catalog.Commands...)
 		fromCache = p.lastDiscovery.FromCache
 		cachedAt = p.lastDiscovery.Catalog.FetchedAtMs
 	}

@@ -1,13 +1,13 @@
 {
   "manifestVersion": 2,
   "id": "com.plumeai.acp",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "displayName": "Antigravity (ACP)",
   "description": "独立外部 ACP 协议执行引擎插件，安全接入本机 Antigravity (agy) CLI。",
   "api": {
     "major": 2,
-    "minMinor": 1,
-    "maxMinor": 1
+    "minMinor": 0,
+    "maxMinor": 2
   },
   "runtime": "native-bin",
   "artifacts": {
@@ -21,7 +21,34 @@
     {
       "id": "antigravity",
       "displayName": "Antigravity (ACP)",
-      "description": "通过 ACP 协议调用本机 agy 执行多步编码对话"
+      "description": "通过 ACP 协议调用本机 agy 执行多步编码对话",
+      "icon": "gemini",
+      "modelMode": "own_models",
+      "capabilities": {
+        "compact": true,
+        "autoTitle": true,
+        "oneshotText": true,
+        "revert": false,
+        "fork": true,
+        "steer": true,
+        "cwdCommands": false,
+        "mcpBridge": true,
+        "nativeSubagents": true,
+        "contextEstimate": true,
+        "idleCompaction": false,
+        "sessionLock": false,
+        "approvalGranularity": "step"
+      },
+      "nativeTools": [
+        "fs",
+        "shell",
+        "search",
+        "monitor",
+        "subagents",
+        "web",
+        "interaction",
+        "schedule"
+      ]
     }
   ],
   "capabilities": [
@@ -29,6 +56,59 @@
       "name": "process.stdio",
       "binaries": [
         "agy"
+      ],
+      "searchHints": [
+        {
+          "root": "PATH"
+        },
+        {
+          "root": "HOME",
+          "subpath": ".antigravity/antigravity/bin"
+        },
+        {
+          "root": "HOME",
+          "subpath": ".local/bin"
+        },
+        {
+          "root": "APPLICATIONS",
+          "subpath": "Antigravity.app/Contents/Resources/app/bin",
+          "os": "darwin"
+        },
+        {
+          "root": "HOME",
+          "subpath": "Applications/Antigravity.app/Contents/Resources/app/bin",
+          "os": "darwin"
+        },
+        {
+          "root": "USR_LOCAL",
+          "subpath": "bin",
+          "os": "darwin"
+        },
+        {
+          "root": "OPT",
+          "subpath": "homebrew/bin",
+          "os": "darwin"
+        },
+        {
+          "root": "USR_LOCAL",
+          "subpath": "bin",
+          "os": "linux"
+        },
+        {
+          "root": "OPT",
+          "subpath": "antigravity/bin",
+          "os": "linux"
+        },
+        {
+          "root": "LOCALAPPDATA",
+          "subpath": "Programs/Antigravity/resources/app/bin",
+          "os": "windows"
+        },
+        {
+          "root": "PROGRAMFILES",
+          "subpath": "Antigravity/resources/app/bin",
+          "os": "windows"
+        }
       ],
       "reason": "由宿主代管运行本机 agy ACP 子进程与版本/配额探测"
     },

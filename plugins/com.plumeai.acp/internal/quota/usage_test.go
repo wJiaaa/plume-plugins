@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/acp"
+	"github.com/wJiaaa/plume-plugins/pkg/enginekit"
 	"github.com/wJiaaa/plume/pkg/pluginapi"
 	"github.com/wJiaaa/plume/pkg/pluginsdk"
 )
@@ -45,8 +45,8 @@ type fakeUsageBridge struct {
 	killed     int
 }
 
-func (b *fakeUsageBridge) Resolve(_ context.Context, _ pluginsdk.ProcessResolveRequest) (acp.ResolveResult, error) {
-	return acp.ResolveResult{Found: true, Path: "/bin/agy"}, nil
+func (b *fakeUsageBridge) Resolve(_ context.Context, _ pluginsdk.ProcessResolveRequest) (enginekit.ResolveResult, error) {
+	return enginekit.ResolveResult{Found: true, Path: "/bin/agy"}, nil
 }
 
 func (b *fakeUsageBridge) Spawn(_ context.Context, req pluginsdk.ProcessSpawnRequest) (pluginsdk.ProcessSpawnResult, error) {

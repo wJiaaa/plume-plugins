@@ -1,5 +1,6 @@
-// engine_turn.go 实现 Antigravity 引擎主回合调度：
-// 禁用命令拦截、进程池复用、会话恢复/建连、Plan 模式与配置项下发、#3501 验证续跑与会话状态持久化。
+// engine_turn.go 实现 Antigravity 引擎回合动作路由（default/oneshot/title/compact/fork）与主回合调度：
+// 进程池复用、会话恢复/建连、Plan 模式与配置项下发、#3501 验证续跑、标准真实用量上报与会话持久化。
+// 严格禁止轮末自动刷配额、禁止拿 context_estimate 冒充 InputTokens、禁止任何本地磁盘爬取。
 package app
 
 import (
@@ -9,21 +10,19 @@ import (
 	"strings"
 	"time"
 
-	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/acp"
+	"github.com/wJiaaa/plume-plugins/pkg/acpkit"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/antigravity"
 	"github.com/wJiaaa/plume/pkg/pluginapi"
 	"github.com/wJiaaa/plume/pkg/pluginsdk"
 )
 
 func (p *Plugin) runTurn(ctx context.Context, run pluginsdk.EngineTurnRun) (pluginapi.EngineTurnResult, error) {
-	req := run.Request
-	switch req.Action {
-	case "compact":
-		return p.runCompactTurn(ctx, run)
-	case "title":
-		return p.runTitleTurn(ctx, run)
-	}
+	p.bindHost(run.Host)
+	return p.router.Dispatch(ctx, run)
+}
 
+func (p *Plugin) runStandardTurn(ctx context.Context, run pluginsdk.EngineTurnRun) (pluginapi.EngineTurnResult, error) {
+	req := run.Request
 	if cmdName := leadingSlashCommandName(req.Text); cmdName != "" && antigravity.IsWithheldCommand(cmdName) {
 		return pluginapi.EngineTurnResult{
 			StopReason:   "error",
@@ -47,6 +46,75 @@ func (p *Plugin) runTurn(ctx context.Context, run pluginsdk.EngineTurnRun) (plug
 	return res, nil
 }
 
+func (p *Plugin) runOneshotTurn(ctx context.Context, run pluginsdk.EngineTurnRun) (pluginapi.EngineTurnResult, error) {
+	req := run.Request
+	if strings.TrimSpace(req.Text) == "" {
+		return pluginapi.EngineTurnResult{}, pluginapi.NewError(pluginapi.CodeInvalidArgument, "action=oneshot requires non-empty text")
+	}
+	settings := p.getSettings(ctx, run.Host)
+	cli, err := p.checkCLIVersion(ctx, run.Host, settings.OverridePath, false)
+	if err != nil {
+		return pluginapi.EngineTurnResult{StopReason: "error", ErrorMessage: err.Error()}, nil
+	}
+	if !cli.Found || !cli.Supported {
+		return pluginapi.EngineTurnResult{StopReason: "error", ErrorMessage: cli.Error}, nil
+	}
+
+	res, err := antigravity.RunOneshot(ctx, antigravity.OneshotOptions{
+		Bridge:             p.bridge,
+		OverridePath:       settings.OverridePath,
+		ModelID:            req.ModelID,
+		Prompt:             req.Text,
+		SystemPromptAppend: req.SystemPromptAppend,
+		ClientName:         PluginID,
+		ClientVersion:      PluginVersion,
+		OnTextDelta: func(chunk string) {
+			if run.Host != nil && chunk != "" {
+				_ = run.Emit(ctx, sanitizeTurnEvent(pluginapi.EngineTurnEvent{Kind: "text", Text: chunk}))
+			}
+		},
+	})
+	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			return sanitizeTurnResult(pluginapi.EngineTurnResult{StopReason: "aborted", Text: res.Text}), nil
+		}
+		out := p.classifyTurnError(err, cli.SSHEnvVar)
+		out.Text = res.Text
+		return sanitizeTurnResult(out), nil
+	}
+
+	out := pluginapi.EngineTurnResult{
+		StopReason: mapStopReason(res.StopReason),
+		Text:       res.Text,
+	}
+	if res.Usage != nil {
+		out.InputTokens = res.Usage.InputTokens
+		out.OutputTokens = res.Usage.OutputTokens
+		out.CacheReadTokens = res.Usage.CachedReadTokens
+		out.CacheWriteTokens = res.Usage.CachedWriteToken
+	}
+	return sanitizeTurnResult(out), nil
+}
+
+func (p *Plugin) runForkTurn(ctx context.Context, run pluginsdk.EngineTurnRun) (pluginapi.EngineTurnResult, error) {
+	req := run.Request
+	_, err := p.ForkSession(ctx, run.Host, ForkSessionInput{
+		SourceSessionID: req.SourceSessionID,
+		TargetSessionID: req.SessionID,
+		CWD:             req.CWD,
+		KeepTurns:       req.KeepTurns,
+		MCPServers:      req.MCPServers,
+	})
+	if err != nil {
+		var perr *pluginapi.Error
+		if errors.As(err, &perr) {
+			return pluginapi.EngineTurnResult{}, perr
+		}
+		return pluginapi.EngineTurnResult{StopReason: "error", ErrorMessage: err.Error()}, nil
+	}
+	return pluginapi.EngineTurnResult{StopReason: "done"}, nil
+}
+
 func (p *Plugin) executeTurnAttempt(
 	ctx context.Context,
 	run pluginsdk.EngineTurnRun,
@@ -64,18 +132,12 @@ func (p *Plugin) executeTurnAttempt(
 	blockedRoots := MergeBlockedRoots(settings.ExtraBlockedRoots, cli.ProtectedDirs)
 	sandboxMode, allowWrite, profileKey := computeTurnSandbox(settings, canonicalCWD, blockedRoots, req.ReadOnly)
 
-	entry, err := pool.Acquire(ctx, acp.AcquireOptions{
-		ProfileKey: profileKey,
-		Dialect:    antigravity.DefaultDialect,
-		LaunchSpec: antigravity.BuildLaunchSpec(antigravity.LaunchOptions{
-			OverridePath:   settings.OverridePath,
-			CWDMode:        "isolated-empty",
-			SandboxMode:    sandboxMode,
-			AllowWriteDirs: allowWrite,
-		}),
-		ClientName:    PluginID,
-		ClientVersion: PluginVersion,
-	})
+	entry, err := pool.Acquire(ctx, profileKey, antigravity.BuildLaunchSpec(antigravity.LaunchOptions{
+		OverridePath:   settings.OverridePath,
+		CWDMode:        "isolated-empty",
+		SandboxMode:    sandboxMode,
+		AllowWriteDirs: allowWrite,
+	}))
 	if err != nil {
 		return p.classifyTurnError(err, cli.SSHEnvVar), false
 	}
@@ -93,7 +155,7 @@ func (p *Plugin) executeTurnAttempt(
 		profileKey:     profileKey,
 		permissionMode: effectivePermMode,
 		readOnly:       req.ReadOnly,
-		conn:           entry.Connection,
+		conn:           entry.Conn,
 		promptDone:     promptDone,
 		cancel:         promptCancel,
 		interactCtx:    interactCtx,
@@ -104,7 +166,6 @@ func (p *Plugin) executeTurnAttempt(
 	p.registerActiveTurn(rec)
 	defer p.unregisterActiveTurn(req.TurnID)
 
-	// 监听上层 turn ctx 取消并桥接到 ACP session/cancel 优雅退场。
 	stopWatch := make(chan struct{})
 	defer close(stopWatch)
 	go func() {
@@ -115,33 +176,37 @@ func (p *Plugin) executeTurnAttempt(
 		}
 	}()
 
-	persisted := loadPersistedSession(ctx, run.SessionStore())
-	mcpServers := ToACPHTTPMCPServers(req.MCPServers)
-	mcpKeys := CollectMCPServerKeys(req.MCPServers)
-	mcpFP := ComputeMCPServersFingerprint(req.MCPServers)
-	sysDelivery := ResolveSystemPromptDelivery(&entry.InitResult, entry.Connection.ProtocolVersion(), req.SystemPromptAppend)
+	persisted := p.loadSessionState(ctx, req.SessionID, run.SessionStore())
+	mcpServers := acpkit.ToHTTPMCPServers(req.MCPServers)
+	mcpKeys := acpkit.CollectMCPServerKeys(req.MCPServers)
+	mcpFP := acpkit.ComputeMCPFingerprint(req.MCPServers)
+	sysDelivery := acpkit.ResolveSystemPromptDelivery(antigravity.DefaultDialect, &entry.InitResult, entry.Conn.ProtocolVersion(), req.SystemPromptAppend)
 
-	stream := newTurnStreamState(promptCtx, run, antigravity.DefaultDialect, acp.PermissionEvalContext{
+	stream := newTurnStreamState(promptCtx, run, antigravity.DefaultDialect, acpkit.PermissionEvalContext{
 		Dialect:           antigravity.DefaultDialect,
 		WorkspaceCWD:      canonicalCWD,
 		PermissionMode:    effectivePermMode,
 		ReadOnly:          req.ReadOnly,
 		ExtraBlockedRoots: blockedRoots,
-		TrustedMCPServers: collectMCPServerNames(req.MCPServers),
+		TrustedMCPServers: acpkit.CollectMCPServerNames(req.MCPServers),
 	})
 	stream.interactCtx = interactCtx
 	stream.cancelCheck = rec.wasCancelled
 	stream.onCommandsUpdate = p.updateCachedSlashCommands
 	defer stream.dispose()
 
-	endSetup := pool.BeginSessionSetup(profileKey)
+	endSetup, err := pool.BeginSessionSetup(profileKey)
+	if err != nil {
+		close(promptDone)
+		return pluginapi.EngineTurnResult{StopReason: "error", ErrorMessage: err.Error()}, false
+	}
 	defer endSetup()
 
 	sessCWD := canonicalCWD
 	if sessCWD == "" {
-		sessCWD = entry.ResolvedCWD
+		sessCWD = entry.TempDir
 	}
-	sessRes, isFirstTurn, err := establishSession(ctx, entry.Connection, persisted, sessCWD, canonicalCWD, mcpServers, mcpKeys, mcpFP, sysDelivery, req.ResetSession)
+	sessRes, isFirstTurn, err := establishSession(ctx, entry.Conn, persisted, sessCWD, canonicalCWD, mcpServers, mcpKeys, mcpFP, sysDelivery, req.ResetSession)
 	if err != nil {
 		close(promptDone)
 		return p.classifyTurnError(err, cli.SSHEnvVar), false
@@ -151,8 +216,7 @@ func (p *Plugin) executeTurnAttempt(
 	rec.mu.Unlock()
 	stream.seedPeakTokens(persistedPeak(persisted, isFirstTurn))
 
-	// 建连完成后立即注册路由并回放建连期缓存事件，再执行 applySessionOptions，防止切模型期间丢失 usage_update / commands。
-	unreg, err := pool.RegisterSession(profileKey, sessRes.SessionID, acp.SessionHandlers{
+	unreg, err := pool.RegisterSession(profileKey, sessRes.SessionID, acpkit.SessionHandlers{
 		OnSessionUpdate: stream.handleSessionUpdate,
 		OnPermission:    stream.handlePermission,
 		OnElicitation:   stream.handleElicitation,
@@ -166,11 +230,10 @@ func (p *Plugin) executeTurnAttempt(
 	defer unreg()
 
 	effectiveModelID := modelID
-	if err := applySessionOptions(ctx, entry.Connection, &sessRes, req.ReadOnly, effectiveModelID, req.ThinkingEffort); err != nil {
+	if err := applySessionOptions(ctx, entry.Conn, &sessRes, req.ReadOnly, effectiveModelID, req.ThinkingEffort); err != nil {
 		if antigravity.IsUnknownModelError(err.Error()) && effectiveModelID != "" {
-			// 模型被拒绝时保留已建立的原生会话，原地回退默认模型再下发其余配置，避免丢失会话。
 			effectiveModelID = ""
-			if fbErr := applySessionOptions(ctx, entry.Connection, &sessRes, req.ReadOnly, "", req.ThinkingEffort); fbErr != nil {
+			if fbErr := applySessionOptions(ctx, entry.Conn, &sessRes, req.ReadOnly, "", req.ThinkingEffort); fbErr != nil {
 				close(promptDone)
 				return p.classifyTurnError(fbErr, cli.SSHEnvVar), false
 			}
@@ -194,30 +257,15 @@ func (p *Plugin) executeTurnAttempt(
 		return pluginapi.EngineTurnResult{StopReason: "error", ErrorMessage: err.Error()}, false
 	}
 
-	mcpWait := p.opts.MCPReadyWait
-	if mcpWait == 0 {
-		mcpWait = 5 * time.Second
-	}
-	if mcpWait > 0 {
-		entry.MCPReadyOnce.Do(func() {
-			antigravity.WaitForGlobalMCPReady(promptCtx, resolveAgyDataDir(), entry.SpawnedAt, mcpWait)
-		})
-	}
-	childObs := antigravity.NewChildObserver(resolveAgyDataDir(), sessRes.SessionID, p.opts.ChildObserverInterval, stream.handleChildObserverEvent)
-	childObs.SeedExisting()
-	childObs.Start()
-	defer childObs.Stop()
-
-	flight.startPrimary(promptCtx, entry.Connection, sessRes.SessionID, blocks)
+	flight.startPrimary(promptCtx, entry.Conn, sessRes.SessionID, blocks)
 	promptRes, promptErr := flight.waitAll(rec.wasCancelled, func() {
 		stream.insertSteerBoundary()
 	})
 
-	// 处理 Google #3501 验证挑战（单回合最多恢复一次）。
 	if !rec.wasCancelled() {
 		if verURL, needsVer := stream.verificationChallenge(promptErr); needsVer {
 			stream.clearFatalError()
-			promptRes, promptErr = p.handleVerificationRecovery(interactCtx, promptCtx, run, entry.Connection, sessRes.SessionID, verURL, promptRes, promptErr)
+			promptRes, promptErr = p.handleVerificationRecovery(interactCtx, promptCtx, run, entry.Conn, sessRes.SessionID, verURL, promptRes, promptErr)
 		}
 	}
 	close(promptDone)
@@ -225,7 +273,6 @@ func (p *Plugin) executeTurnAttempt(
 	rec.closed = true
 	rec.mu.Unlock()
 
-	childObs.Stop()
 	unreg()
 	stream.finishAll()
 
@@ -244,12 +291,12 @@ func (p *Plugin) executeTurnAttempt(
 	if !rec.wasCancelled() && promptErr == nil && stream.fatalError() == "" && !errors.Is(promptErr, context.Canceled) {
 		completedTurns++
 	}
-	nextState := acp.PersistedSessionState{
+	nextState := acpkit.PersistedSessionState{
 		NativeSessionID:           sessRes.SessionID,
 		CanonicalCWD:              canonicalCWD,
 		Poisoned:                  stream.isPoisoned(promptErr),
 		ModelID:                   effectiveModelID,
-		SupportsPlanMode:          acp.ResolveDesiredACPMode(&sessRes, true) == "plan",
+		SupportsPlanMode:          acpkit.ResolveDesiredACPMode(&sessRes, true) == "plan",
 		BriefingDelivered:         deliveredBriefing || (persisted != nil && persisted.BriefingDelivered && !isFirstTurn),
 		PeakContextTokens:         peakTokens,
 		PendingCompactionReinject: stream.pendingReinject(pendingReinject, consumedReinject),
@@ -258,7 +305,7 @@ func (p *Plugin) executeTurnAttempt(
 		CompletedTurns:            completedTurns,
 		UpdatedAt:                 time.Now().UnixMilli(),
 	}
-	savePersistedSession(run.SessionStore(), nextState)
+	p.saveSessionState(req.SessionID, run.SessionStore(), nextState)
 
 	if rec.wasCancelled() || errors.Is(promptErr, context.Canceled) {
 		return sanitizeTurnResult(pluginapi.EngineTurnResult{
@@ -289,16 +336,12 @@ func (p *Plugin) executeTurnAttempt(
 			out.ErrorMessage = "Antigravity 执行失败并中止了本轮回复。"
 		}
 	}
+	// 严禁拿 context_estimate 冒充 InputTokens：仅当 session/prompt 回传真实 Usage 时才填充真实用量字段。
 	if promptRes.Usage != nil {
 		out.InputTokens = promptRes.Usage.InputTokens
 		out.OutputTokens = promptRes.Usage.OutputTokens
 		out.CacheReadTokens = promptRes.Usage.CachedReadTokens
 		out.CacheWriteTokens = promptRes.Usage.CachedWriteToken
-	} else if used := stream.latestUsedTokens(); used > 0 {
-		out.InputTokens = used
-	}
-	if out.StopReason == "done" {
-		p.onTurnCompletedUsageSync(run.Host)
 	}
 	return sanitizeTurnResult(out), false
 }
@@ -307,12 +350,12 @@ func (p *Plugin) handleVerificationRecovery(
 	interactCtx context.Context,
 	promptCtx context.Context,
 	run pluginsdk.EngineTurnRun,
-	conn *acp.Connection,
+	conn *acpkit.Connection,
 	nativeSessionID string,
 	verifiedURL string,
-	origRes acp.PromptResult,
+	origRes acpkit.PromptResult,
 	origErr error,
-) (acp.PromptResult, error) {
+) (acpkit.PromptResult, error) {
 	actionURL := verifiedURL
 	if actionURL == "" {
 		actionURL = antigravity.GoogleVerificationHelpURL
@@ -326,7 +369,7 @@ func (p *Plugin) handleVerificationRecovery(
 	if askErr != nil || !ans.Answered || ans.Declined || ans.Skipped || strings.Contains(ans.Answer, "取消") {
 		return origRes, context.Canceled
 	}
-	return conn.SessionPrompt(promptCtx, nativeSessionID, []acp.ContentBlock{
+	return conn.SessionPrompt(promptCtx, nativeSessionID, []acpkit.ContentBlock{
 		{Type: "text", Text: antigravity.VerificationResumePrompt},
 	}, 0)
 }

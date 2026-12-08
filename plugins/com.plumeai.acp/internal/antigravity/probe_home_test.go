@@ -3,84 +3,22 @@ package antigravity
 import (
 	"context"
 	"os"
-	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/acp"
+	"github.com/wJiaaa/plume-plugins/pkg/enginekit"
 	"github.com/wJiaaa/plume/pkg/pluginapi"
 	"github.com/wJiaaa/plume/pkg/pluginsdk"
 )
 
-func TestPrepareIsolatedProbeHomeCopiesConfigAndSkipsConversations(t *testing.T) {
-	src := t.TempDir()
-	mustWrite := func(rel, body string) {
-		t.Helper()
-		full := filepath.Join(src, rel)
-		if err := os.MkdirAll(filepath.Dir(full), 0o700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(full, []byte(body), 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	mustWrite(filepath.Join("antigravity-cli", "settings.json"), `{"auth":{"type":"oauth"}}`)
-	mustWrite(filepath.Join("antigravity-cli", "antigravity-oauth-token"), `token-value`)
-	mustWrite(filepath.Join("config", "config.json"), `{"gateway":"https://example.invalid"}`)
-	mustWrite(filepath.Join("antigravity-cli", "conversations", "secret.db"), "should-not-copy")
-
-	if runtime.GOOS != "windows" {
-		symTarget := filepath.Join(t.TempDir(), "escape.json")
-		_ = os.WriteFile(symTarget, []byte("secret"), 0o600)
-		_ = os.MkdirAll(filepath.Join(src, "antigravity-cli", "cache"), 0o700)
-		_ = os.Symlink(symTarget, filepath.Join(src, "antigravity-cli", "cache", "antigravity-keyring-unavailable"))
-	}
-
-	probeDir, cleanup, err := PrepareIsolatedProbeHome(src)
-	if err != nil {
-		t.Fatalf("PrepareIsolatedProbeHome failed: %v", err)
-	}
-	if _, err := os.Stat(filepath.Join(probeDir, "antigravity-cli", "settings.json")); err != nil {
-		t.Fatalf("expected settings.json copied: %v", err)
-	}
-	if _, err := os.Stat(filepath.Join(probeDir, "antigravity-cli", "antigravity-oauth-token")); err != nil {
-		t.Fatalf("expected oauth token copied: %v", err)
-	}
-	if _, err := os.Stat(filepath.Join(probeDir, "config", "config.json")); err != nil {
-		t.Fatalf("expected config.json copied: %v", err)
-	}
-	if _, err := os.Stat(filepath.Join(probeDir, "antigravity-cli", "conversations", "secret.db")); !os.IsNotExist(err) {
-		t.Fatalf("conversations DB must NOT be copied into probe dir, err=%v", err)
-	}
-	if runtime.GOOS != "windows" {
-		if _, err := os.Stat(filepath.Join(probeDir, "antigravity-cli", "cache", "antigravity-keyring-unavailable")); !os.IsNotExist(err) {
-			t.Fatalf("symlink file must NOT be copied into probe dir, err=%v", err)
-		}
-	}
-
-	cleanup()
-	cleanup()
-	if _, err := os.Stat(probeDir); !os.IsNotExist(err) {
-		t.Fatalf("expected probeDir removed after cleanup, err=%v", err)
-	}
-}
-
-func TestDiscoveryAndTitleUseHostTempDirPlaceholderAndSeedFiles(t *testing.T) {
-	// 模拟真实插件沙箱中 HOME 被重定向为私有空目录的场景：探测与起名绝不依赖插件内 os.UserHomeDir()。
-	origHome := probeUserHomeDir
-	t.Cleanup(func() { probeUserHomeDir = origHome })
-	probeUserHomeDir = func() (string, error) { return "/sandbox-fake-home", nil }
-
+func TestDiscoveryTitleAndOneshotUseHostTempDirPlaceholderAndSeedFiles(t *testing.T) {
 	var seenReqs []pluginsdk.ProcessSpawnRequest
-	var seenSeeds [][]acp.TempDirSeedFile
 
 	bridge := &probeRecordingBridge{
-		onSpawn: func(req pluginsdk.ProcessSpawnRequest, seeds []acp.TempDirSeedFile) {
+		onSpawn: func(req pluginsdk.ProcessSpawnRequest) {
 			seenReqs = append(seenReqs, req)
-			seenSeeds = append(seenSeeds, append([]acp.TempDirSeedFile(nil), seeds...))
 		},
 	}
 
@@ -98,8 +36,14 @@ func TestDiscoveryAndTitleUseHostTempDirPlaceholderAndSeedFiles(t *testing.T) {
 		Timeout:     200 * time.Millisecond,
 	})
 
-	if len(seenReqs) != 2 {
-		t.Fatalf("expected 2 isolated probe spawns (discovery+title), got %d", len(seenReqs))
+	_, _ = RunOneshot(context.Background(), OneshotOptions{
+		Bridge:  bridge,
+		Prompt:  "总结这段文本",
+		Timeout: 200 * time.Millisecond,
+	})
+
+	if len(seenReqs) != 3 {
+		t.Fatalf("expected 3 isolated probe spawns (discovery+title+oneshot), got %d", len(seenReqs))
 	}
 	for i, req := range seenReqs {
 		if req.SandboxMode != "workspace-write" {
@@ -115,10 +59,10 @@ func TestDiscoveryAndTitleUseHostTempDirPlaceholderAndSeedFiles(t *testing.T) {
 		if idx < 0 || idx+1 >= len(req.Args) || req.Args[idx+1] != HostTempDirPlaceholder {
 			t.Fatalf("spawn[%d] expected --gemini-dir %s in args, got %v", i, HostTempDirPlaceholder, req.Args)
 		}
-		if len(seenSeeds[i]) == 0 {
+		if len(req.TempDirSeedFiles) == 0 {
 			t.Fatalf("spawn[%d] expected TempDirSeedFiles populated", i)
 		}
-		for _, seed := range seenSeeds[i] {
+		for _, seed := range req.TempDirSeedFiles {
 			if strings.Contains(seed.Source, "conversations") || strings.Contains(seed.Target, "conversations") {
 				t.Fatalf("spawn[%d] seed must never touch conversations: %+v", i, seed)
 			}
@@ -129,41 +73,17 @@ func TestDiscoveryAndTitleUseHostTempDirPlaceholderAndSeedFiles(t *testing.T) {
 	}
 }
 
-func BenchmarkPrepareIsolatedProbeHome(b *testing.B) {
-	src := b.TempDir()
-	_ = os.MkdirAll(filepath.Join(src, "antigravity-cli"), 0o700)
-	_ = os.MkdirAll(filepath.Join(src, "config"), 0o700)
-	_ = os.WriteFile(filepath.Join(src, "antigravity-cli", "settings.json"), []byte(`{"auth":{"type":"oauth"}}`), 0o600)
-	_ = os.WriteFile(filepath.Join(src, "config", "config.json"), []byte(`{}`), 0o600)
-
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		_, cleanup, err := PrepareIsolatedProbeHome(src)
-		if err != nil {
-			b.Fatal(err)
-		}
-		cleanup()
-	}
-}
-
 type probeRecordingBridge struct {
-	onSpawn func(req pluginsdk.ProcessSpawnRequest, seeds []acp.TempDirSeedFile)
+	onSpawn func(req pluginsdk.ProcessSpawnRequest)
 }
 
-func (b *probeRecordingBridge) Resolve(_ context.Context, _ pluginsdk.ProcessResolveRequest) (acp.ResolveResult, error) {
-	return acp.ResolveResult{Found: true, Path: "/usr/bin/agy", Fingerprint: "fp"}, nil
+func (b *probeRecordingBridge) Resolve(_ context.Context, _ pluginsdk.ProcessResolveRequest) (enginekit.ResolveResult, error) {
+	return enginekit.ResolveResult{Found: true, Path: "/usr/bin/agy", Fingerprint: "fp"}, nil
 }
 
 func (b *probeRecordingBridge) Spawn(_ context.Context, req pluginsdk.ProcessSpawnRequest) (pluginsdk.ProcessSpawnResult, error) {
 	if b.onSpawn != nil {
-		b.onSpawn(req, nil)
-	}
-	return pluginsdk.ProcessSpawnResult{}, os.ErrPermission
-}
-
-func (b *probeRecordingBridge) SpawnWithSeeds(_ context.Context, req pluginsdk.ProcessSpawnRequest, seeds []acp.TempDirSeedFile) (pluginsdk.ProcessSpawnResult, error) {
-	if b.onSpawn != nil {
-		b.onSpawn(req, seeds)
+		b.onSpawn(req)
 	}
 	return pluginsdk.ProcessSpawnResult{}, os.ErrPermission
 }

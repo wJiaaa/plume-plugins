@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/acp"
+	"github.com/wJiaaa/plume-plugins/pkg/acpkit"
 	"github.com/wJiaaa/plume/pkg/pluginapi"
 	"github.com/wJiaaa/plume/pkg/pluginsdk"
 	"github.com/wJiaaa/plume/pkg/pluginsdk/plugintest"
@@ -15,7 +15,7 @@ import (
 
 func TestSystemPromptAppendRealAgyMetaPathAndGroupedConfigOptions(t *testing.T) {
 	// 1. 真实 agy 路径：agentCapabilities._meta.antigravity.systemPrompt.append == true（中间不含 capabilities）。
-	initRes := &acp.InitializeResult{
+	initRes := &acpkit.InitializeResult{
 		AgentCapabilities: map[string]any{
 			"_meta": map[string]any{
 				"antigravity": map[string]any{
@@ -42,7 +42,7 @@ func TestSystemPromptAppendRealAgyMetaPathAndGroupedConfigOptions(t *testing.T) 
 			{"value": "claude-sonnet", "name": "Claude Sonnet"}
 		]
 	}`)
-	var parsed acp.ConfigOption
+	var parsed acpkit.ConfigOption
 	if err := json.Unmarshal(rawOpt, &parsed); err != nil {
 		t.Fatalf("unmarshal grouped ConfigOption failed: %v", err)
 	}
@@ -52,7 +52,7 @@ func TestSystemPromptAppendRealAgyMetaPathAndGroupedConfigOptions(t *testing.T) 
 }
 
 func TestPromptBlocksBMPAndAudioAndEmbeddedTextResource(t *testing.T) {
-	initRes := &acp.InitializeResult{
+	initRes := &acpkit.InitializeResult{
 		AgentCapabilities: map[string]any{
 			"promptCapabilities": map[string]any{
 				"image":           true,
@@ -66,7 +66,7 @@ func TestPromptBlocksBMPAndAudioAndEmbeddedTextResource(t *testing.T) {
 		t.Fatalf("expected all prompt capabilities enabled, got %+v", caps)
 	}
 
-	var gotBlocks []acp.ContentBlock
+	var gotBlocks []acpkit.ContentBlock
 	srv := newParityTestServer(t, func(ctx context.Context, run pluginsdk.EngineTurnRun) (pluginapi.EngineTurnResult, error) {
 		var err error
 		gotBlocks, err = BuildPromptBlocksWithCaps(ctx, run.Host, "inspect all", "", []pluginapi.MediaRef{

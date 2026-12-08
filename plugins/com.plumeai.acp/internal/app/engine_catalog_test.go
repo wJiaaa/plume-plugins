@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/acp"
+	"github.com/wJiaaa/plume-plugins/pkg/acpkit"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/antigravity"
 	"github.com/wJiaaa/plume/pkg/pluginapi"
 )
@@ -14,24 +14,24 @@ import (
 func TestToEngineSlashCommandsSanitizesForV21Schema(t *testing.T) {
 	longDesc := strings.Repeat("超长技能描述说明", 40) + "\n\t含控制字符\x00和换行"
 	longHint := strings.Repeat("arg-hint-", 20) + "\r\nsecond-line"
-	cmds := make([]acp.SlashCommand, 0, pluginapi.MaxEngineSlashCommands+10)
+	cmds := make([]acpkit.SlashCommand, 0, pluginapi.MaxEngineSlashCommands+10)
 	cmds = append(cmds,
-		acp.SlashCommand{
+		acpkit.SlashCommand{
 			Name:        "/flows-task-implement",
 			Description: longDesc,
-			Input:       &acp.SlashCommandInput{Hint: longHint},
+			Input:       &acpkit.SlashCommandInput{Hint: longHint},
 		},
-		acp.SlashCommand{
+		acpkit.SlashCommand{
 			Name:        "FLOWS-TASK-IMPLEMENT",
 			Description: "duplicate should be dropped",
 		},
-		acp.SlashCommand{
+		acpkit.SlashCommand{
 			Name:        "bad name with space",
 			Description: "invalid command name",
 		},
 	)
 	for i := 0; i < pluginapi.MaxEngineSlashCommands+5; i++ {
-		cmds = append(cmds, acp.SlashCommand{
+		cmds = append(cmds, acpkit.SlashCommand{
 			Name:        fmt.Sprintf("skill-%03d", i),
 			Description: "normal description",
 		})

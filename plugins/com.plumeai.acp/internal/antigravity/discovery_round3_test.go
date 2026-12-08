@@ -3,23 +3,23 @@ package antigravity
 import (
 	"testing"
 
-	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/acp"
+	"github.com/wJiaaa/plume-plugins/pkg/acpkit"
 )
 
 func TestExtractInitialModelsFiltersPlaceholdersAndFamilyKeyVariants(t *testing.T) {
-	cfgOpts := []acp.ConfigOption{
+	cfgOpts := []acpkit.ConfigOption{
 		{
 			ID:           "model",
 			Category:     "model",
 			CurrentValue: "gemini-2.5-pro",
-			Options: []acp.ConfigOptionValue{
+			Options: []acpkit.ConfigOptionValue{
 				{Value: "gemini-2.5-pro", Name: "Gemini 2.5 Pro"},
 				{Value: "MODEL_PLACEHOLDER_M18", Name: "Placeholder"},
 				{Value: "claude-sonnet:high", Name: "Claude Sonnet High"},
 			},
 		},
 	}
-	models, _, _ := extractInitialModels(acp.SessionNewResult{}, cfgOpts)
+	models, _, _ := extractInitialModels(acpkit.SessionNewResult{}, cfgOpts)
 	if len(models) != 2 {
 		t.Fatalf("expected MODEL_PLACEHOLDER_* filtered out, got %+v", models)
 	}

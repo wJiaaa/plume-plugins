@@ -4,13 +4,12 @@ package antigravity
 import (
 	"bytes"
 	"context"
-	"encoding/base64"
 	"fmt"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/acp"
+	"github.com/wJiaaa/plume-plugins/pkg/enginekit"
 	"github.com/wJiaaa/plume/pkg/pluginapi"
 	"github.com/wJiaaa/plume/pkg/pluginsdk"
 )
@@ -22,7 +21,7 @@ const (
 
 // VersionCheckOptions 配置 agy 版本探测参数。
 type VersionCheckOptions struct {
-	Bridge       acp.StdioBridge
+	Bridge       enginekit.StdioBridge
 	OverridePath string
 	MinVersion   string
 	Timeout      time.Duration
@@ -100,11 +99,11 @@ func CheckVersion(ctx context.Context, opts VersionCheckOptions) (VersionCheckRe
 		switch ev.Kind {
 		case "stdout":
 			if stdoutBuf.Len() < maxVersionOutputBytes {
-				stdoutBuf.Write(decodeEventBytes(ev))
+				stdoutBuf.Write(enginekit.DecodeStdioChunk(ev, true))
 			}
 		case "stderr":
 			if stderrBuf.Len() < maxVersionOutputBytes {
-				stderrBuf.Write(decodeEventBytes(ev))
+				stderrBuf.Write(enginekit.DecodeStdioChunk(ev, true))
 			}
 		case "exit", "error":
 			exited = true
@@ -167,18 +166,6 @@ func CheckVersion(ctx context.Context, opts VersionCheckOptions) (VersionCheckRe
 	}
 	base.Supported = true
 	return base, nil
-}
-
-func decodeEventBytes(ev pluginapi.ProcessStdioEvent) []byte {
-	if ev.DataBase64 != "" {
-		if b, err := base64.StdEncoding.DecodeString(ev.DataBase64); err == nil {
-			return b
-		}
-	}
-	if ev.Text != "" {
-		return []byte(ev.Text)
-	}
-	return nil
 }
 
 func sanitizeProtectedDirs(raw []string) []string {

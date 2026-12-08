@@ -1,5 +1,5 @@
 // engine_branch.go 实现基于标准 ACP session/fork 的会话分叉编排：
-// 严格校验末轮无损分叉边界（拒绝中间轮次截断以防未来上下文泄漏），将新原生会话绑定至目标会话存储。
+// 严格校验末轮无损分叉边界（拒绝中间轮次截断以防未来上下文泄漏），将新原生会话写入 enginekit.SessionBindingStore。
 package app
 
 import (
@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/acp"
+	"github.com/wJiaaa/plume-plugins/pkg/acpkit"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/antigravity"
 	"github.com/wJiaaa/plume/pkg/pluginapi"
 	"github.com/wJiaaa/plume/pkg/pluginsdk"
@@ -29,40 +29,41 @@ type ForkSessionInput struct {
 
 // ForkSession 经标准 ACP `session/fork` 从源会话分叉出独立新原生会话并写入目标会话存储。
 // 标准 ACP session/fork 仅支持克隆完整会话；若 keepTurns 小于源会话已完成轮数则显式拒绝，交由宿主回落 Briefing。
-func (p *Plugin) ForkSession(ctx context.Context, host *pluginsdk.Host, in ForkSessionInput) (acp.PersistedSessionState, error) {
+func (p *Plugin) ForkSession(ctx context.Context, host *pluginsdk.Host, in ForkSessionInput) (acpkit.PersistedSessionState, error) {
 	if host == nil {
-		return acp.PersistedSessionState{}, errors.New("host unavailable for fork")
+		return acpkit.PersistedSessionState{}, errors.New("host unavailable for fork")
 	}
+	p.bindHost(host)
 	srcID := strings.TrimSpace(in.SourceSessionID)
 	dstID := strings.TrimSpace(in.TargetSessionID)
 	if srcID == "" || dstID == "" || srcID == dstID {
-		return acp.PersistedSessionState{}, errors.New("sourceSessionId 与 targetSessionId 必填且不得相同。")
+		return acpkit.PersistedSessionState{}, pluginapi.NewError(pluginapi.CodeInvalidArgument, "sourceSessionId 与 targetSessionId 必填且不得相同。")
 	}
 
 	srcStore := host.SessionStore(srcID)
 	dstStore := host.SessionStore(dstID)
-	srcState := loadPersistedSession(ctx, srcStore)
+	srcState := p.loadSessionState(ctx, srcID, srcStore)
 	if srcState == nil || srcState.Poisoned || strings.TrimSpace(srcState.NativeSessionID) == "" {
-		return acp.PersistedSessionState{}, errors.New("源会话尚未建立可分叉的有效 Antigravity 原生会话。")
+		return acpkit.PersistedSessionState{}, errors.New("源会话尚未建立可分叉的有效 Antigravity 原生会话。")
 	}
 	if in.KeepTurns > 0 && srcState.CompletedTurns > 0 && in.KeepTurns < srcState.CompletedTurns {
-		return acp.PersistedSessionState{}, fmt.Errorf(
-			"agy 原生 session/fork 不支持从中间轮次截断（have=%d keep=%d），请交由宿主首轮 Briefing 交接。",
-			srcState.CompletedTurns, in.KeepTurns,
+		return acpkit.PersistedSessionState{}, pluginapi.NewError(
+			pluginapi.CodeUnsupported,
+			fmt.Sprintf("agy 原生 session/fork 不支持从中间轮次截断（have=%d keep=%d），请交由宿主首轮 Briefing 交接。", srcState.CompletedTurns, in.KeepTurns),
 		)
 	}
 
 	settings := p.getSettings(ctx, host)
 	cli, err := p.checkCLIVersion(ctx, host, settings.OverridePath, false)
 	if err != nil {
-		return acp.PersistedSessionState{}, err
+		return acpkit.PersistedSessionState{}, err
 	}
 	if !cli.Found || !cli.Supported {
-		return acp.PersistedSessionState{}, errors.New(cli.Error)
+		return acpkit.PersistedSessionState{}, errors.New(cli.Error)
 	}
 	pool, err := p.ensurePool(host)
 	if err != nil {
-		return acp.PersistedSessionState{}, err
+		return acpkit.PersistedSessionState{}, err
 	}
 
 	canonicalCWD := CanonicalizeWorkspaceCWD(in.CWD)
@@ -72,44 +73,41 @@ func (p *Plugin) ForkSession(ctx context.Context, host *pluginsdk.Host, in ForkS
 	blockedRoots := MergeBlockedRoots(settings.ExtraBlockedRoots, cli.ProtectedDirs)
 	sandboxMode, allowWrite, profileKey := computeTurnSandbox(settings, canonicalCWD, blockedRoots, false)
 
-	entry, err := pool.Acquire(ctx, acp.AcquireOptions{
-		ProfileKey: profileKey,
-		Dialect:    antigravity.DefaultDialect,
-		LaunchSpec: antigravity.BuildLaunchSpec(antigravity.LaunchOptions{
-			OverridePath:   settings.OverridePath,
-			CWDMode:        "isolated-empty",
-			SandboxMode:    sandboxMode,
-			AllowWriteDirs: allowWrite,
-		}),
-		ClientName:    PluginID,
-		ClientVersion: PluginVersion,
-	})
+	entry, err := pool.Acquire(ctx, profileKey, antigravity.BuildLaunchSpec(antigravity.LaunchOptions{
+		OverridePath:   settings.OverridePath,
+		CWDMode:        "isolated-empty",
+		SandboxMode:    sandboxMode,
+		AllowWriteDirs: allowWrite,
+	}))
 	if err != nil {
-		return acp.PersistedSessionState{}, err
+		return acpkit.PersistedSessionState{}, err
 	}
-	if !entry.Connection.SupportsSessionFork() {
-		return acp.PersistedSessionState{}, errors.New("当前 agy ACP 服务端未宣告 sessionCapabilities.fork 能力。")
+	if !entry.Conn.SupportsSessionFork() {
+		return acpkit.PersistedSessionState{}, pluginapi.NewError(pluginapi.CodeUnsupported, "当前 agy ACP 服务端未宣告 sessionCapabilities.fork 能力。")
 	}
 
 	sessCWD := canonicalCWD
 	if sessCWD == "" {
-		sessCWD = entry.ResolvedCWD
+		sessCWD = entry.TempDir
 	}
-	endSetup := pool.BeginSessionSetup(profileKey)
+	endSetup, err := pool.BeginSessionSetup(profileKey)
+	if err != nil {
+		return acpkit.PersistedSessionState{}, err
+	}
 	defer endSetup()
 
-	forkRes, err := entry.Connection.SessionFork(ctx, acp.SessionForkRequest{
+	forkRes, err := entry.Conn.SessionFork(ctx, acpkit.SessionForkRequest{
 		SessionID:  strings.TrimSpace(srcState.NativeSessionID),
 		CWD:        sessCWD,
-		MCPServers: ToACPHTTPMCPServers(in.MCPServers),
+		MCPServers: acpkit.ToHTTPMCPServers(in.MCPServers),
 	}, forkSessionRPCTimeout)
 	endSetup()
 	if err != nil {
-		return acp.PersistedSessionState{}, err
+		return acpkit.PersistedSessionState{}, err
 	}
 	newNativeID := strings.TrimSpace(forkRes.SessionID)
 	if newNativeID == "" {
-		return acp.PersistedSessionState{}, errors.New("agy session/fork 未返回新会话 ID。")
+		return acpkit.PersistedSessionState{}, errors.New("agy session/fork 未返回新会话 ID。")
 	}
 
 	effModel := strings.TrimSpace(srcState.ModelID)
@@ -123,15 +121,15 @@ func (p *Plugin) ForkSession(ctx context.Context, host *pluginsdk.Host, in ForkS
 	mcpFP := srcState.MCPFingerprint
 	mcpKeys := append([]string(nil), srcState.MCPServerKeys...)
 	if len(in.MCPServers) > 0 {
-		mcpFP = ComputeMCPServersFingerprint(in.MCPServers)
-		mcpKeys = CollectMCPServerKeys(in.MCPServers)
+		mcpFP = acpkit.ComputeMCPFingerprint(in.MCPServers)
+		mcpKeys = acpkit.CollectMCPServerKeys(in.MCPServers)
 	}
 
-	nextState := acp.PersistedSessionState{
+	nextState := acpkit.PersistedSessionState{
 		NativeSessionID:   newNativeID,
 		CanonicalCWD:      canonicalCWD,
 		ModelID:           effModel,
-		SupportsPlanMode:  srcState.SupportsPlanMode || acp.ResolveDesiredACPMode(&forkRes, true) == "plan",
+		SupportsPlanMode:  srcState.SupportsPlanMode || acpkit.ResolveDesiredACPMode(&forkRes, true) == "plan",
 		BriefingDelivered: true,
 		PeakContextTokens: srcState.PeakContextTokens,
 		MCPFingerprint:    mcpFP,
@@ -139,7 +137,7 @@ func (p *Plugin) ForkSession(ctx context.Context, host *pluginsdk.Host, in ForkS
 		CompletedTurns:    completed,
 		UpdatedAt:         time.Now().UnixMilli(),
 	}
-	savePersistedSession(dstStore, nextState)
+	p.saveSessionState(dstID, dstStore, nextState)
 	return nextState, nil
 }
 

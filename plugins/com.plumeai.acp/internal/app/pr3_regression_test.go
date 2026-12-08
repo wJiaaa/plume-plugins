@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/acp"
+	"github.com/wJiaaa/plume-plugins/pkg/acpkit"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/antigravity"
 	"github.com/wJiaaa/plume/pkg/pluginapi"
 	"github.com/wJiaaa/plume/pkg/pluginsdk"
@@ -15,7 +15,7 @@ import (
 func TestStreamSplitChunkNoticeRedactionAndZeroLatencyNormalText(t *testing.T) {
 	var emitted []pluginapi.EngineTurnEvent
 	srv := newParityTestServer(t, func(ctx context.Context, run pluginsdk.EngineTurnRun) (pluginapi.EngineTurnResult, error) {
-		st := newTurnStreamState(ctx, run, antigravity.DefaultDialect, acp.PermissionEvalContext{})
+		st := newTurnStreamState(ctx, run, antigravity.DefaultDialect, acpkit.PermissionEvalContext{})
 		defer st.dispose()
 
 		// 1. 普通正文必须零缓冲立即发射（handleMessageChunk 返回前即写入 textBuf）。
@@ -74,7 +74,7 @@ func TestCanReuseMCPServersAllowsAdditionsResetsOnRemovalOrURLChange(t *testing.
 
 	keysA := CollectMCPServerKeys([]pluginapi.EngineMCPServer{srvA})
 	fpA := ComputeMCPServersFingerprint([]pluginapi.EngineMCPServer{srvA})
-	persisted := &acp.PersistedSessionState{
+	persisted := &acpkit.PersistedSessionState{
 		NativeSessionID: "nat-1",
 		MCPFingerprint:  fpA,
 		MCPServerKeys:   keysA,

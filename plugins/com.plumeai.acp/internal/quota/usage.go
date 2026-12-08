@@ -6,14 +6,13 @@ package quota
 import (
 	"bytes"
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/acp"
+	"github.com/wJiaaa/plume-plugins/pkg/enginekit"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/antigravity"
 	"github.com/wJiaaa/plume/pkg/pluginapi"
 	"github.com/wJiaaa/plume/pkg/pluginsdk"
@@ -44,7 +43,7 @@ type UsageSnapshot struct {
 	FetchedAtMs int64         `json:"fetchedAtMs"`
 }
 
-// UsageResult 描述 `/usage` 查询的完整返回结果（供手动查询与低频自动同步共用）。
+// UsageResult 描述手动 `/usage` 查询的完整返回结果。
 type UsageResult struct {
 	OK            bool           `json:"ok"`
 	Snapshot      *UsageSnapshot `json:"snapshot,omitempty"`
@@ -60,7 +59,7 @@ type UsageResult struct {
 
 // QueryUsageOptions 配置手动配额查询。
 type QueryUsageOptions struct {
-	Bridge       acp.StdioBridge
+	Bridge       enginekit.StdioBridge
 	Store        antigravity.StoreBridge
 	OverridePath string
 	CLIVersion   string
@@ -172,7 +171,7 @@ func runUsageQueryOnce(ctx context.Context, opts QueryUsageOptions, args []strin
 		mu.Lock()
 		switch ev.Kind {
 		case "stdout":
-			chunk := decodeEventBytes(ev)
+			chunk := enginekit.DecodeStdioChunk(ev, true)
 			if outBuf.Len()+len(chunk) > MaxUsageStdoutBytes {
 				overflow = true
 				mu.Unlock()
@@ -184,7 +183,7 @@ func runUsageQueryOnce(ctx context.Context, opts QueryUsageOptions, args []strin
 			// 仅在内存有限缓冲内检测固定特征短语（绝不透传或拼入返回错误文本）。
 			const maxInternalStderrScan = 4096
 			if errBuf.Len() < maxInternalStderrScan {
-				chunk := decodeEventBytes(ev)
+				chunk := enginekit.DecodeStdioChunk(ev, true)
 				remain := maxInternalStderrScan - errBuf.Len()
 				if len(chunk) > remain {
 					chunk = chunk[:remain]
@@ -282,16 +281,4 @@ func runUsageQueryOnce(ctx context.Context, opts QueryUsageOptions, args []strin
 		}
 	}
 	return parsed
-}
-
-func decodeEventBytes(ev pluginapi.ProcessStdioEvent) []byte {
-	if ev.DataBase64 != "" {
-		if b, err := base64.StdEncoding.DecodeString(ev.DataBase64); err == nil {
-			return b
-		}
-	}
-	if ev.Text != "" {
-		return []byte(ev.Text)
-	}
-	return nil
 }

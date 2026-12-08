@@ -20,7 +20,7 @@ import (
 // TestSteerTurnPromotesAndCompletesPastTwoSeconds 验证并发 steer 在原 prompt 让出后被完整晋升执行，
 // 即使持续超过旧版 2s waitSteerDone 阈值也不会被提前注销或 cancel，且两段流式输出完整到达。
 func TestSteerTurnPromotesAndCompletesPastTwoSeconds(t *testing.T) {
-	srv, plugin, err := NewServer(Options{IdleTimeout: time.Minute, MCPReadyWait: -1})
+	srv, plugin, err := NewServer(Options{IdleTimeout: time.Minute})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -198,7 +198,7 @@ func TestCancelGraceTimeoutUsesSessionCloseWhenSiblingActive(t *testing.T) {
 	turnCancelGrace = 60 * time.Millisecond
 	t.Cleanup(func() { turnCancelGrace = origGrace })
 
-	srv, plugin, err := NewServer(Options{IdleTimeout: time.Minute, MCPReadyWait: -1})
+	srv, plugin, err := NewServer(Options{IdleTimeout: time.Minute})
 	if err != nil {
 		t.Fatal(err)
 	}

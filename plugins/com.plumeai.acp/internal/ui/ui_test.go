@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/acp"
+	"github.com/wJiaaa/plume-plugins/pkg/acpkit"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/antigravity"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/quota"
 	"github.com/wJiaaa/plume/pkg/uischema"
@@ -159,7 +159,7 @@ func TestBuildNativeSettingsDocumentAndActions(t *testing.T) {
 			},
 		},
 		Models:          models,
-		Commands:        []acp.SlashCommand{{Name: "plan"}, {Name: "compact"}},
+		Commands:        []acpkit.SlashCommand{{Name: "plan"}, {Name: "compact"}},
 		ModelsFromCache: true,
 		Form: SettingsFormValues{
 			OverridePath:      "/opt/agy/bin/agy",

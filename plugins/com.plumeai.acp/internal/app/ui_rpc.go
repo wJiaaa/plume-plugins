@@ -8,7 +8,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/acp"
+	"github.com/wJiaaa/plume-plugins/pkg/acpkit"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/antigravity"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/quota"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/ui"
@@ -36,7 +36,6 @@ func (p *Plugin) handleUIRPC(ctx context.Context, req pluginapi.UIRPCRequest, ho
 		p.mu.Lock()
 		p.usageCircuitOpen = false
 		p.usageCircuitMsg = ""
-		p.resetUsageAutoSyncGateLocked()
 		p.mu.Unlock()
 		if host != nil {
 			quota.ResetUsageCircuitState(ctx, newHostStoreAdapter(host))
@@ -141,7 +140,7 @@ func (p *Plugin) handleUIRPC(ctx context.Context, req pluginapi.UIRPCRequest, ho
 		if sid == "" {
 			return marshalRPCResult(map[string]any{"ok": false, "error": "缺少 sessionId，无法重置会话。"})
 		}
-		if err := host.SessionStore(sid).Delete(ctx, SessionKeyACPSession); err != nil {
+		if err := p.sessionStore.Delete(ctx, sid, host.SessionStore(sid)); err != nil {
 			return marshalRPCResult(map[string]any{"ok": false, "error": err.Error()})
 		}
 		return marshalRPCResult(map[string]any{"ok": true, "sessionId": sid})
@@ -193,9 +192,7 @@ func (p *Plugin) applySaveSettings(ctx context.Context, host *pluginsdk.Host, in
 	if prev.OverridePath != next.OverridePath || prev.SandboxMode != next.SandboxMode {
 		retired = p.retireAllPools()
 		p.invalidateVersionCache()
-		p.mu.Lock()
-		p.resetUsageAutoSyncGateLocked()
-		p.mu.Unlock()
+		_ = p.catalogCache.Invalidate(ctx)
 		_ = host.NotifyProviderChanged(ctx, "settings_changed")
 	}
 	return next, retired, nil
@@ -215,7 +212,7 @@ func (p *Plugin) buildStatusPayload(ctx context.Context, host *pluginsdk.Host) m
 	}
 	activeTurns := len(p.activeTurns)
 	models := []antigravity.DiscoveredModel{}
-	commands := []acp.SlashCommand{}
+	commands := []acpkit.SlashCommand{}
 	fromCache := false
 	cachedAtMs := int64(0)
 	if p.lastDiscovery != nil {

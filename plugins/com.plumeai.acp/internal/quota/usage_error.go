@@ -88,12 +88,12 @@ func classifyUsageFailure(rawStdout, stderrLower string) *classifiedUsageFailure
 			return &classifiedUsageFailure{
 				kind:          FailureKindRateLimited,
 				retryAfterSec: extractRetryAfterSec(combined),
-				message:       "Antigravity 配额接口当前限流，已自动退避，请稍后重试。",
+				message:       "Antigravity 配额接口当前限流，请稍后手动重试。",
 			}
 		case se.ErrorCode >= 500 && se.ErrorCode < 600:
 			return &classifiedUsageFailure{
 				kind:    FailureKindServer,
-				message: "Antigravity 配额服务暂时返回服务端异常，稍后自动重试。",
+				message: "Antigravity 配额服务暂时返回服务端异常，请稍后手动重试。",
 			}
 		}
 	}
@@ -112,7 +112,7 @@ func classifyUsageFailure(rawStdout, stderrLower string) *classifiedUsageFailure
 		return &classifiedUsageFailure{
 			kind:          FailureKindRateLimited,
 			retryAfterSec: extractRetryAfterSec(combined),
-			message:       "Antigravity 配额接口当前限流，已自动退避，请稍后重试。",
+			message:       "Antigravity 配额接口当前限流，请稍后手动重试。",
 		}
 	}
 	return nil

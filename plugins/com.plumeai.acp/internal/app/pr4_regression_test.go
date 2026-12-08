@@ -9,7 +9,7 @@ import (
 	"testing"
 	"unicode/utf16"
 
-	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/acp"
+	"github.com/wJiaaa/plume-plugins/pkg/acpkit"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/antigravity"
 	"github.com/wJiaaa/plume/pkg/pluginapi"
 	"github.com/wJiaaa/plume/pkg/pluginsdk"
@@ -18,11 +18,11 @@ import (
 
 func TestToolStreamRetainsIntermediateOutputMultiDiffAndLateUpdateSteps(t *testing.T) {
 	srv := newParityTestServer(t, func(ctx context.Context, run pluginsdk.EngineTurnRun) (pluginapi.EngineTurnResult, error) {
-		st := newTurnStreamState(ctx, run, antigravity.DefaultDialect, acp.PermissionEvalContext{})
+		st := newTurnStreamState(ctx, run, antigravity.DefaultDialect, acpkit.PermissionEvalContext{})
 		defer st.dispose()
 
 		// 1. 中间帧带输出和多块 Diff，终态 completed 帧省略 output/content 时绝不丢失。
-		st.handleSessionUpdate(acp.RawSessionUpdate{
+		st.handleSessionUpdate(acpkit.RawSessionUpdate{
 			"sessionUpdate": "tool_call", "toolCallId": "multi-edit", "toolName": "multi_replace_file_content", "kind": "edit", "status": "in_progress",
 			"rawOutput": "applying 3 hunks",
 			"content": []any{
@@ -31,15 +31,15 @@ func TestToolStreamRetainsIntermediateOutputMultiDiffAndLateUpdateSteps(t *testi
 				map[string]any{"type": "diff", "path": "/repo/b.go", "oldText": "bOld", "newText": "bNew"},
 			},
 		})
-		st.handleSessionUpdate(acp.RawSessionUpdate{
+		st.handleSessionUpdate(acpkit.RawSessionUpdate{
 			"sessionUpdate": "tool_call_update", "toolCallId": "multi-edit", "status": "completed",
 		})
 
 		// 2. 延迟到达的 update_steps：首帧带 title="Run update_steps"，后续帧省略 title 仅带 steps。
-		st.handleSessionUpdate(acp.RawSessionUpdate{
+		st.handleSessionUpdate(acpkit.RawSessionUpdate{
 			"sessionUpdate": "tool_call", "toolCallId": "steps-late", "title": "Run update_steps", "kind": "other", "status": "in_progress",
 		})
-		st.handleSessionUpdate(acp.RawSessionUpdate{
+		st.handleSessionUpdate(acpkit.RawSessionUpdate{
 			"sessionUpdate": "tool_call_update", "toolCallId": "steps-late", "status": "completed",
 			"rawInput": map[string]any{
 				"steps": []any{
@@ -102,13 +102,13 @@ func TestToolStreamRetainsIntermediateOutputMultiDiffAndLateUpdateSteps(t *testi
 
 func TestElicitationShowsTitleSubmitsConstAndHandlesDoubleUnderscoreOther(t *testing.T) {
 	var seenAskReqs []pluginsdk.AskHumanRequest
-	var elResult acp.ElicitationResult
+	var elResult acpkit.ElicitationResult
 
 	srv := newParityTestServer(t, func(ctx context.Context, run pluginsdk.EngineTurnRun) (pluginapi.EngineTurnResult, error) {
-		st := newTurnStreamState(ctx, run, antigravity.DefaultDialect, acp.PermissionEvalContext{})
+		st := newTurnStreamState(ctx, run, antigravity.DefaultDialect, acpkit.PermissionEvalContext{})
 		defer st.dispose()
 
-		elResult = st.handleElicitation(ctx, acp.ElicitationRequest{
+		elResult = st.handleElicitation(ctx, acpkit.ElicitationRequest{
 			SessionID: "nat-1",
 			RequestedSchema: map[string]any{
 				"required": []any{"q1"},
@@ -189,7 +189,7 @@ func TestPromptBlocksMagicSniffUTF16AndRejectsGIF(t *testing.T) {
 	pngBytes := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0x00, 0x01}
 	gifBytes := []byte("GIF89a\x01\x00\x01\x00")
 
-	var gotBlocks []acp.ContentBlock
+	var gotBlocks []acpkit.ContentBlock
 	srv := newParityTestServer(t, func(ctx context.Context, run pluginsdk.EngineTurnRun) (pluginapi.EngineTurnResult, error) {
 		var err error
 		gotBlocks, err = BuildPromptBlocksWithCaps(ctx, run.Host, "check", "", []pluginapi.MediaRef{

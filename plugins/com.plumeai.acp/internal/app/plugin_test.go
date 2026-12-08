@@ -55,7 +55,6 @@ func newFakeAgyHarness(t *testing.T, wsDir string) (*fakeAgyHarness, *plugintest
 		UsageWait:    30 * time.Millisecond,
 		TitleTimeout: 5 * time.Second,
 		UsageTimeout: 5 * time.Second,
-		MCPReadyWait: -1,
 	})
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)

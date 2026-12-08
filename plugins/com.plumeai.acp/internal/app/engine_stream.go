@@ -1,5 +1,5 @@
-// engine_stream.go 实现单回合内的流式事件桥接：
-// 思考/正文增量、工具归一化与 Diff 提取、中继子代理聚合、被动标题/压缩检测、审批与表单征询。
+// engine_stream.go 实现单回合内的纯协议流式事件桥接：
+// 思考/正文增量、工具归一化与标准前像文件事件、acpkit 子代理聚合、被动标题/压缩检测、审批与表单征询。
 package app
 
 import (
@@ -11,7 +11,7 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/acp"
+	"github.com/wJiaaa/plume-plugins/pkg/acpkit"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/antigravity"
 	"github.com/wJiaaa/plume/pkg/pluginapi"
 	"github.com/wJiaaa/plume/pkg/pluginsdk"
@@ -23,11 +23,11 @@ type turnStreamState struct {
 	ctx              context.Context
 	interactCtx      context.Context
 	cancelCheck      func() bool
-	onCommandsUpdate func([]acp.SlashCommand)
+	onCommandsUpdate func([]acpkit.SlashCommand)
 	run              pluginsdk.EngineTurnRun
 	dialect          antigravity.Dialect
-	evalCtx          acp.PermissionEvalContext
-	subagent         *antigravity.SubagentTracker
+	evalCtx          acpkit.PermissionEvalContext
+	subagent         *acpkit.SubagentTranslator
 
 	mu                sync.Mutex
 	textBuf           strings.Builder
@@ -38,7 +38,6 @@ type turnStreamState struct {
 	planSeq           int
 	currentMode       string
 	peakContextTokens int
-	lastUsedTokens    int
 	compacted         bool
 	poisoned          bool
 	fatalNoticeErr    string
@@ -48,7 +47,7 @@ type turnStreamState struct {
 	hasVerOffset      bool
 }
 
-func newTurnStreamState(ctx context.Context, run pluginsdk.EngineTurnRun, dialect antigravity.Dialect, evalCtx acp.PermissionEvalContext) *turnStreamState {
+func newTurnStreamState(ctx context.Context, run pluginsdk.EngineTurnRun, dialect antigravity.Dialect, evalCtx acpkit.PermissionEvalContext) *turnStreamState {
 	st := &turnStreamState{
 		ctx:         ctx,
 		interactCtx: ctx,
@@ -57,7 +56,7 @@ func newTurnStreamState(ctx context.Context, run pluginsdk.EngineTurnRun, dialec
 		evalCtx:     evalCtx,
 		tools:       make(map[string]*trackedToolCall),
 	}
-	st.subagent = antigravity.NewSubagentTracker(antigravity.DefaultSubagentCoalesce, antigravity.SubagentEmitter{
+	st.subagent = acpkit.NewSubagentTranslator(antigravity.EngineID, acpkit.DefaultSubagentCoalesce, acpkit.SubagentEmitter{
 		OnStart: func(toolCallID, toolName string, toolInput map[string]any) {
 			rawIn, _ := json.Marshal(toolInput)
 			st.emit(pluginapi.EngineTurnEvent{Kind: "tool_use_start", ToolCallID: toolCallID, ToolName: toolName})
@@ -106,8 +105,9 @@ func (s *turnStreamState) wasCompacted() bool {
 
 func (s *turnStreamState) finishAll() {
 	s.flushNoticeBuffer()
-	s.subagent.FinishAll()
+	s.subagent.FinishAll(false, "")
 }
+
 func (s *turnStreamState) dispose() { s.subagent.Dispose() }
 
 // insertSteerBoundary 在原 prompt 让出并晋升并发引导 prompt 时插入可见段落分隔，防止两段正文黏连。
@@ -139,12 +139,6 @@ func (s *turnStreamState) peakTokens() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.peakContextTokens
-}
-
-func (s *turnStreamState) latestUsedTokens() int {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.lastUsedTokens
 }
 
 func (s *turnStreamState) fatalError() string {
@@ -214,22 +208,13 @@ func (s *turnStreamState) verificationChallenge(err error) (string, bool) {
 	return url, req
 }
 
-func (s *turnStreamState) handleChildObserverEvent(payload map[string]any) {
-	s.subagent.HandleChildUpdate(payload)
-}
-
 func (s *turnStreamState) handleNotification(method string, params json.RawMessage) {
-	if method != "antigravity/session/child_update" {
-		return
+	if act, ok := s.dialect.ParseChildUpdate(method, params); ok {
+		s.subagent.HandleActivity(act)
 	}
-	var payload map[string]any
-	if len(params) == 0 || json.Unmarshal(params, &payload) != nil {
-		return
-	}
-	s.subagent.HandleChildUpdate(payload)
 }
 
-func (s *turnStreamState) handleSessionUpdate(upd acp.RawSessionUpdate) {
+func (s *turnStreamState) handleSessionUpdate(upd acpkit.RawSessionUpdate) {
 	kind := strField(upd, "sessionUpdate", "type")
 	switch kind {
 	case "agent_thought_chunk":
@@ -258,7 +243,7 @@ func (s *turnStreamState) handleSessionUpdate(upd acp.RawSessionUpdate) {
 			s.mu.Unlock()
 		}
 	case "config_option_update":
-		// 服务端广播配置变更（如自动切档），当前无需回发宿主，避免被误报未知更新。
+		// 服务端广播配置变更（如自动切档），当前无需回发宿主。
 	case "session_info_update":
 		if rawTitle := strings.TrimSpace(strField(upd, "title")); rawTitle != "" {
 			if title := antigravity.CleanSessionTitle(rawTitle); title != "" {
@@ -359,7 +344,7 @@ func (s *turnStreamState) dispatchNoticeOrText(txt string) {
 	s.emit(pluginapi.EngineTurnEvent{Kind: "text", Text: safe})
 }
 
-func (s *turnStreamState) handleUsageUpdate(upd acp.RawSessionUpdate) {
+func (s *turnStreamState) handleUsageUpdate(upd acpkit.RawSessionUpdate) {
 	if antigravity.IsStaleCompactionUsage(upd) {
 		return
 	}
@@ -369,9 +354,6 @@ func (s *turnStreamState) handleUsageUpdate(upd acp.RawSessionUpdate) {
 		return
 	}
 	s.mu.Lock()
-	if used > 0 {
-		s.lastUsedTokens = used
-	}
 	if s.peakContextTokens > 0 && used > 0 && used*2 < s.peakContextTokens {
 		s.compacted = true
 		s.peakContextTokens = used

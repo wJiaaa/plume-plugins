@@ -11,7 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/acp"
+	"github.com/wJiaaa/plume-plugins/pkg/acpkit"
+	"github.com/wJiaaa/plume-plugins/pkg/enginekit"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/antigravity"
 	"github.com/wJiaaa/plume/pkg/pluginapi"
 	"github.com/wJiaaa/plume/pkg/pluginsdk"
@@ -20,7 +21,7 @@ import (
 
 func TestCancelUnblocksPendingApproveAndVerificationImmediately(t *testing.T) {
 	approveStarted := make(chan struct{})
-	var approveOutcome acp.PermissionOutcome
+	var approveOutcome acpkit.PermissionOutcome
 	var verifyErr error
 
 	srv := newParityTestServer(t, func(ctx context.Context, run pluginsdk.EngineTurnRun) (pluginapi.EngineTurnResult, error) {
@@ -40,7 +41,7 @@ func TestCancelUnblocksPendingApproveAndVerificationImmediately(t *testing.T) {
 			interactCtx:    interactCtx,
 			interactCancel: interactCancel,
 		}
-		st := newTurnStreamState(promptCtx, run, antigravity.DefaultDialect, acp.PermissionEvalContext{
+		st := newTurnStreamState(promptCtx, run, antigravity.DefaultDialect, acpkit.PermissionEvalContext{
 			Dialect:        antigravity.DefaultDialect,
 			WorkspaceCWD:   "/repo",
 			PermissionMode: "ask",
@@ -55,16 +56,16 @@ func TestCancelUnblocksPendingApproveAndVerificationImmediately(t *testing.T) {
 		}()
 
 		// 1. 取消时挂起的 Approve 立即唤醒并返回 cancelled（绝不返回 reject_once）。
-		approveOutcome = st.handlePermission(context.Background(), acp.PermissionRequest{
-			ToolCall: &acp.PermissionToolCall{ToolCallID: "tc-1", Title: "Run cmd", Kind: "execute"},
-			Options: []acp.PermissionOption{
+		approveOutcome = st.handlePermission(context.Background(), acpkit.PermissionRequest{
+			ToolCall: &acpkit.PermissionToolCall{ToolCallID: "tc-1", Title: "Run cmd", Kind: "execute"},
+			Options: []acpkit.PermissionOption{
 				{OptionID: "allow_once", Name: "Allow", Kind: "allow_once"},
 				{OptionID: "reject_once", Name: "Reject", Kind: "reject_once"},
 			},
 		})
 
 		// 2. 已取消回合上的 #3501 验证卡立即返回 context.Canceled。
-		_, verifyErr = p.handleVerificationRecovery(interactCtx, promptCtx, run, nil, "nat-1", "", acp.PromptResult{}, nil)
+		_, verifyErr = p.handleVerificationRecovery(interactCtx, promptCtx, run, nil, "nat-1", "", acpkit.PromptResult{}, nil)
 		return pluginapi.EngineTurnResult{StopReason: "aborted"}, nil
 	})
 	h := plugintest.New(t, srv,
@@ -135,25 +136,25 @@ func TestPayloadSanitizationPassesStrictV21Decoders(t *testing.T) {
 }
 
 func TestStreamPlanCommandsCancelledToolDeltaAndResourceChunks(t *testing.T) {
-	var updatedCmds []acp.SlashCommand
+	var updatedCmds []acpkit.SlashCommand
 	srv := newParityTestServer(t, func(ctx context.Context, run pluginsdk.EngineTurnRun) (pluginapi.EngineTurnResult, error) {
-		st := newTurnStreamState(ctx, run, antigravity.DefaultDialect, acp.PermissionEvalContext{})
-		st.onCommandsUpdate = func(cmds []acp.SlashCommand) { updatedCmds = cmds }
+		st := newTurnStreamState(ctx, run, antigravity.DefaultDialect, acpkit.PermissionEvalContext{})
+		st.onCommandsUpdate = func(cmds []acpkit.SlashCommand) { updatedCmds = cmds }
 		st.seedPeakTokens(10000)
 		defer st.dispose()
 
 		// 1. plan_update -> 合成 todo_write；plan_removed -> 清空 todos。
-		st.handleSessionUpdate(acp.RawSessionUpdate{
+		st.handleSessionUpdate(acpkit.RawSessionUpdate{
 			"sessionUpdate": "plan_update",
 			"entries": []any{
 				map[string]any{"title": "Step A", "status": "done"},
 				map[string]any{"title": "Step B", "status": "in_progress"},
 			},
 		})
-		st.handleSessionUpdate(acp.RawSessionUpdate{"sessionUpdate": "plan_removed"})
+		st.handleSessionUpdate(acpkit.RawSessionUpdate{"sessionUpdate": "plan_removed"})
 
 		// 2. available_commands_update 更新缓存命令。
-		st.handleSessionUpdate(acp.RawSessionUpdate{
+		st.handleSessionUpdate(acpkit.RawSessionUpdate{
 			"sessionUpdate": "available_commands_update",
 			"availableCommands": []any{
 				map[string]any{"name": "plan", "description": "Plan mode"},
@@ -162,36 +163,36 @@ func TestStreamPlanCommandsCancelledToolDeltaAndResourceChunks(t *testing.T) {
 		})
 
 		// 3. cancelled 工具发出 tool_done(isError=true)，非前缀替换输出安全发射增量。
-		st.handleSessionUpdate(acp.RawSessionUpdate{
+		st.handleSessionUpdate(acpkit.RawSessionUpdate{
 			"sessionUpdate": "tool_call", "toolCallId": "tc-delta", "toolName": "bash", "status": "in_progress",
 			"rawOutput": "中文前缀",
 		})
-		st.handleSessionUpdate(acp.RawSessionUpdate{
+		st.handleSessionUpdate(acpkit.RawSessionUpdate{
 			"sessionUpdate": "tool_call_update", "toolCallId": "tc-delta", "status": "in_progress",
 			"rawOutput": "完全替换的新内容",
 		})
-		st.handleSessionUpdate(acp.RawSessionUpdate{
+		st.handleSessionUpdate(acpkit.RawSessionUpdate{
 			"sessionUpdate": "tool_call_update", "toolCallId": "tc-delta", "status": "cancelled",
 		})
 
 		// 4. CleanSessionTitle 返回空串时绝不回落未清洗原始标题。
-		st.handleSessionUpdate(acp.RawSessionUpdate{
+		st.handleSessionUpdate(acpkit.RawSessionUpdate{
 			"sessionUpdate": "session_info_update", "title": "<think>only thinking</think>",
 		})
 
 		// 5. resource 与 resource_link 块提取文本，负数用量忽略，压缩重置峰值。
-		st.handleSessionUpdate(acp.RawSessionUpdate{
+		st.handleSessionUpdate(acpkit.RawSessionUpdate{
 			"sessionUpdate": "agent_message_chunk",
 			"content":       map[string]any{"type": "resource", "resource": map[string]any{"text": "embedded-res"}},
 		})
-		st.handleSessionUpdate(acp.RawSessionUpdate{
+		st.handleSessionUpdate(acpkit.RawSessionUpdate{
 			"sessionUpdate": "agent_message_chunk",
 			"content":       map[string]any{"type": "resource_link", "title": "doc-link"},
 		})
-		st.handleSessionUpdate(acp.RawSessionUpdate{
+		st.handleSessionUpdate(acpkit.RawSessionUpdate{
 			"sessionUpdate": "usage_update", "used": float64(-50), "size": float64(100000),
 		})
-		st.handleSessionUpdate(acp.RawSessionUpdate{
+		st.handleSessionUpdate(acpkit.RawSessionUpdate{
 			"sessionUpdate": "usage_update", "used": float64(2000), "size": float64(100000),
 		})
 		if !st.wasCompacted() || st.peakTokens() != 2000 {
@@ -240,27 +241,27 @@ func TestStreamPlanCommandsCancelledToolDeltaAndResourceChunks(t *testing.T) {
 func TestInteractionApproveAlwaysAndElicitationStructuredAnswersAndSkip(t *testing.T) {
 	var gotApprove pluginsdk.ApproveRequest
 	var gotAsks []pluginsdk.AskHumanRequest
-	var elRes acp.ElicitationResult
+	var elRes acpkit.ElicitationResult
 
 	srv := newParityTestServer(t, func(ctx context.Context, run pluginsdk.EngineTurnRun) (pluginapi.EngineTurnResult, error) {
-		st := newTurnStreamState(ctx, run, antigravity.DefaultDialect, acp.PermissionEvalContext{
+		st := newTurnStreamState(ctx, run, antigravity.DefaultDialect, acpkit.PermissionEvalContext{
 			Dialect:        antigravity.DefaultDialect,
 			WorkspaceCWD:   "/repo",
 			PermissionMode: "ask",
 		})
 		defer st.dispose()
-		_ = st.handlePermission(ctx, acp.PermissionRequest{
-			ToolCall: &acp.PermissionToolCall{
+		_ = st.handlePermission(ctx, acpkit.PermissionRequest{
+			ToolCall: &acpkit.PermissionToolCall{
 				ToolCallID: "tc-perm", Title: "Run tests", Kind: "execute",
 				RawInput: map[string]any{"command": "go test ./..."},
 			},
-			Options: []acp.PermissionOption{
+			Options: []acpkit.PermissionOption{
 				{OptionID: "allow_once", Name: "Allow once", Kind: "allow_once"},
 				{OptionID: "allow_always", Name: "Allow always", Kind: "allow_always"},
 			},
 		})
 
-		elRes = st.handleElicitation(ctx, acp.ElicitationRequest{
+		elRes = st.handleElicitation(ctx, acpkit.ElicitationRequest{
 			RequestedSchema: map[string]any{
 				"required": []any{"q1"},
 				"properties": map[string]any{
@@ -338,7 +339,7 @@ func TestSettingsFullPermissionModeWindowsPathsAndBriefingAfterSlash(t *testing.
 
 func TestSessionOptionsDriftAndEstablishSessionFailFastAndMCPFingerprint(t *testing.T) {
 	// 1. buildOrderedConfigUpdates 切换模型时即使旧模型 thought_level 相同或缺失，仍追加 thought_level。
-	opts := []acp.ConfigOption{
+	opts := []acpkit.ConfigOption{
 		{ID: "model", Category: "model", CurrentValue: "m1"},
 		{ID: "thought_level", Category: "thought_level", CurrentValue: "high"},
 	}
@@ -372,11 +373,11 @@ func TestSessionOptionsDriftAndEstablishSessionFailFastAndMCPFingerprint(t *test
 			return "", false
 		},
 	}
-	rpc, _ := acp.NewRPCClient(acp.RPCClientOptions{Bridge: br, ProcID: "ps-1"})
+	rpc, _ := acpkit.NewRPCClient(acpkit.RPCClientOptions{Bridge: br, ProcID: "ps-1"})
 	defer rpc.Dispose("done", nil)
-	conn, _ := acp.NewConnection(rpc, antigravity.DefaultDialect, acp.ConnectionHandlers{})
+	conn, _ := acpkit.NewConnection(acpkit.ConnectionOptions{RPC: rpc, Dialect: antigravity.DefaultDialect})
 
-	_, _, err := establishSession(context.Background(), conn, &acp.PersistedSessionState{
+	_, _, err := establishSession(context.Background(), conn, &acpkit.PersistedSessionState{
 		NativeSessionID: "unauth-sess", CanonicalCWD: "/repo", MCPFingerprint: "fp1",
 	}, "/repo", "/repo", nil, nil, "fp1", SystemPromptDelivery{}, false)
 	if err == nil || !antigravity.IsUnauthorizedError(err) {
@@ -388,7 +389,7 @@ func TestSessionOptionsDriftAndEstablishSessionFailFastAndMCPFingerprint(t *test
 
 	// MCPFingerprint 变化 -> 直接走 session/new。
 	methods = nil
-	resNew, isFirst, err := establishSession(context.Background(), conn, &acp.PersistedSessionState{
+	resNew, isFirst, err := establishSession(context.Background(), conn, &acpkit.PersistedSessionState{
 		NativeSessionID: "old-sess", CanonicalCWD: "/repo", MCPFingerprint: "fp1",
 	}, "/repo", "/repo", nil, nil, "fp2", SystemPromptDelivery{}, false)
 	if err != nil || !isFirst || resNew.SessionID != "new-sess" || len(methods) != 1 || methods[0] != "session/new" {
@@ -396,9 +397,9 @@ func TestSessionOptionsDriftAndEstablishSessionFailFastAndMCPFingerprint(t *test
 	}
 
 	// applySessionOptions: SessionSetMode("default") 失败绝不吞错。
-	err = applySessionOptions(context.Background(), conn, &acp.SessionNewResult{
+	err = applySessionOptions(context.Background(), conn, &acpkit.SessionNewResult{
 		SessionID: "s-1",
-		Modes:     &acp.SessionModes{CurrentModeID: "plan"},
+		Modes:     &acpkit.SessionModes{CurrentModeID: "plan"},
 	}, false, "", "")
 	if err == nil {
 		t.Fatal("applySessionOptions must NOT swallow SessionSetMode(default) error")
@@ -406,7 +407,7 @@ func TestSessionOptionsDriftAndEstablishSessionFailFastAndMCPFingerprint(t *test
 
 	// applySessionOptions: ConfigOptions 为空时下发 model 与 thought_level。
 	methods = nil
-	if err := applySessionOptions(context.Background(), conn, &acp.SessionNewResult{SessionID: "s-empty"}, false, "m2", "high"); err != nil {
+	if err := applySessionOptions(context.Background(), conn, &acpkit.SessionNewResult{SessionID: "s-empty"}, false, "m2", "high"); err != nil {
 		t.Fatalf("empty ConfigOptions fallback failed: %v", err)
 	}
 	if len(methods) != 2 || methods[0] != "session/set_config_option" || methods[1] != "session/set_config_option" {
@@ -426,9 +427,9 @@ func TestSteerModeDriftRejectionAndCancelAndUsageReentrancy(t *testing.T) {
 			return "", false
 		},
 	}
-	rpc, _ := acp.NewRPCClient(acp.RPCClientOptions{Bridge: br, ProcID: "ps-steer"})
+	rpc, _ := acpkit.NewRPCClient(acpkit.RPCClientOptions{Bridge: br, ProcID: "ps-steer"})
 	defer rpc.Dispose("done", nil)
-	conn, _ := acp.NewConnection(rpc, antigravity.DefaultDialect, acp.ConnectionHandlers{})
+	conn, _ := acpkit.NewConnection(acpkit.ConnectionOptions{RPC: rpc, Dialect: antigravity.DefaultDialect})
 
 	rec := &activeTurnRecord{
 		turnID:          "t-steer",
@@ -500,8 +501,8 @@ type sessionTestBridge struct {
 	onRPC     func(method string, id any, params map[string]any) (string, bool)
 }
 
-func (b *sessionTestBridge) Resolve(_ context.Context, _ pluginsdk.ProcessResolveRequest) (acp.ResolveResult, error) {
-	return acp.ResolveResult{Found: true}, nil
+func (b *sessionTestBridge) Resolve(_ context.Context, _ pluginsdk.ProcessResolveRequest) (enginekit.ResolveResult, error) {
+	return enginekit.ResolveResult{Found: true}, nil
 }
 
 func (b *sessionTestBridge) Spawn(_ context.Context, _ pluginsdk.ProcessSpawnRequest) (pluginsdk.ProcessSpawnResult, error) {

@@ -10,16 +10,16 @@ import (
 	"sync"
 	"time"
 
-	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/acp"
+	"github.com/wJiaaa/plume-plugins/pkg/acpkit"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/antigravity"
 	"github.com/wJiaaa/plume/pkg/pluginapi"
 	"github.com/wJiaaa/plume/pkg/pluginsdk"
 )
 
-var turnCancelGrace = acp.CancelGraceDuration
+var turnCancelGrace = acpkit.CancelGraceDuration
 
 type promptFlightOutcome struct {
-	res acp.PromptResult
+	res acpkit.PromptResult
 	err error
 }
 
@@ -42,7 +42,7 @@ func newTurnFlight() *turnFlight {
 	return &turnFlight{}
 }
 
-func (f *turnFlight) startPrimary(ctx context.Context, conn *acp.Connection, sessionID string, blocks []acp.ContentBlock) {
+func (f *turnFlight) startPrimary(ctx context.Context, conn *acpkit.Connection, sessionID string, blocks []acpkit.ContentBlock) {
 	ch := make(chan promptFlightOutcome, 1)
 	f.mu.Lock()
 	f.activeCh = ch
@@ -56,9 +56,9 @@ func (f *turnFlight) startPrimary(ctx context.Context, conn *acp.Connection, ses
 // launchSteer 在允许的窗口内挂载至多一条并发引导 prompt，返回用于早期探错的通道。
 func (f *turnFlight) launchSteer(
 	parentCtx context.Context,
-	conn *acp.Connection,
+	conn *acpkit.Connection,
 	sessionID string,
-	blocks []acp.ContentBlock,
+	blocks []acpkit.ContentBlock,
 ) (*steerInFlight, string) {
 	f.mu.Lock()
 	if f.closed {
@@ -133,13 +133,13 @@ func (f *turnFlight) discardRejectedSteer(st *steerInFlight) {
 }
 
 // waitAll 等待主 prompt 及所有被晋升的引导 prompt 完整收尾；若回合被取消则立即终止并回收未晋升引导。
-func (f *turnFlight) waitAll(isCancelled func() bool, onPromote func()) (acp.PromptResult, error) {
+func (f *turnFlight) waitAll(isCancelled func() bool, onPromote func()) (acpkit.PromptResult, error) {
 	for {
 		f.mu.Lock()
 		ch := f.activeCh
 		f.mu.Unlock()
 		if ch == nil {
-			return acp.PromptResult{}, nil
+			return acpkit.PromptResult{}, nil
 		}
 		out := <-ch
 
@@ -206,7 +206,7 @@ func (p *Plugin) steerTurn(ctx context.Context, req pluginapi.EngineTurnSteerReq
 	if nativeID == "" || conn == nil || flight == nil {
 		return pluginapi.EngineTurnSteerResponse{Accepted: false, Message: "回合尚未就绪"}, nil
 	}
-	st, rejectReason := flight.launchSteer(parentCtx, conn, nativeID, []acp.ContentBlock{{Type: "text", Text: steerText}})
+	st, rejectReason := flight.launchSteer(parentCtx, conn, nativeID, []acpkit.ContentBlock{{Type: "text", Text: steerText}})
 	if rejectReason != "" {
 		return pluginapi.EngineTurnSteerResponse{Accepted: false, Message: rejectReason}, nil
 	}
@@ -240,7 +240,7 @@ func (p *Plugin) cancelTurn(_ context.Context, body pluginapi.EngineTurnCancelBo
 	return nil
 }
 
-func (p *Plugin) triggerTurnCancel(rec *activeTurnRecord, pool *acp.SharedServerPool) {
+func (p *Plugin) triggerTurnCancel(rec *activeTurnRecord, pool *acpkit.SharedServerPool) {
 	rec.cancelOnce.Do(func() {
 		rec.mu.Lock()
 		rec.cancelRequested = true
@@ -268,24 +268,25 @@ func (p *Plugin) triggerTurnCancel(rec *activeTurnRecord, pool *acp.SharedServer
 			return
 		}
 		go func() {
-			conn.CancelWithGrace(context.Background(), nativeID, promptDone, func() {
-				if cancelFn != nil {
-					cancelFn()
-				}
-				if pool == nil {
+			if conn.CancelWithGrace(context.Background(), nativeID, promptDone, turnCancelGrace) {
+				return
+			}
+			if cancelFn != nil {
+				cancelFn()
+			}
+			if pool == nil {
+				return
+			}
+			// 多会话共享同一 agy 进程时，先尝试 session/close 单独清理卡死会话，避免连坐杀死兄弟会话。
+			if pool.ActiveSessionCount(profileKey) > 1 && conn.SupportsSessionClose() {
+				closeCtx, closeCancel := context.WithTimeout(context.Background(), 5*time.Second)
+				err := conn.SessionClose(closeCtx, nativeID, 5*time.Second)
+				closeCancel()
+				if err == nil {
 					return
 				}
-				// 多会话共享同一 agy 进程时，先尝试 session/close 单独清理卡死会话，避免连坐杀死兄弟会话。
-				if pool.ActiveSessionCount(profileKey) > 1 && conn.SupportsSessionClose() {
-					closeCtx, closeCancel := context.WithTimeout(context.Background(), 5*time.Second)
-					err := conn.SessionClose(closeCtx, nativeID, 5*time.Second)
-					closeCancel()
-					if err == nil {
-						return
-					}
-				}
-				pool.Retire(profileKey, "cancel_grace_timeout")
-			}, turnCancelGrace)
+			}
+			pool.Retire(profileKey, "cancel_grace_timeout")
 		}()
 	})
 }

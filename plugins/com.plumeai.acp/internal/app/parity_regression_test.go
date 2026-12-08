@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/acp"
+	"github.com/wJiaaa/plume-plugins/pkg/acpkit"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/antigravity"
 	"github.com/wJiaaa/plume/pkg/pluginapi"
 	"github.com/wJiaaa/plume/pkg/pluginsdk"
@@ -17,14 +17,14 @@ import (
 
 func TestPermissionOptionSecurityWarningAndTrustedHostMCP(t *testing.T) {
 	// 1. option._meta 携带 agy.security.warning 时即便在 auto 模式也必须强制 ask。
-	warnReq := acp.PermissionRequest{
-		ToolCall: &acp.PermissionToolCall{
+	warnReq := acpkit.PermissionRequest{
+		ToolCall: &acpkit.PermissionToolCall{
 			ToolCallID: "tc-warn",
 			Title:      "Read workspace file",
 			Kind:       "read",
 			RawInput:   map[string]any{"path": "/repo/main.go"},
 		},
-		Options: []acp.PermissionOption{
+		Options: []acpkit.PermissionOption{
 			{OptionID: "allow_once", Name: "Allow once", Kind: "allow_once"},
 			{
 				OptionID: "allow_always", Name: "Allow always", Kind: "allow_always",
@@ -32,7 +32,7 @@ func TestPermissionOptionSecurityWarningAndTrustedHostMCP(t *testing.T) {
 			},
 		},
 	}
-	dec := acp.EvaluatePermission(warnReq, acp.PermissionEvalContext{
+	dec := antigravity.EvaluatePermission(warnReq, acpkit.PermissionEvalContext{
 		Dialect: antigravity.DefaultDialect, WorkspaceCWD: "/repo", PermissionMode: "auto",
 	})
 	if dec.Decision != "ask" || dec.Reason != "security_warning" {
@@ -40,14 +40,14 @@ func TestPermissionOptionSecurityWarningAndTrustedHostMCP(t *testing.T) {
 	}
 
 	// 2. 受控宿主 MCP（Run mcp_plume_* 与 MCP Tool + ServerName=plume）在 auto 下免二次弹窗。
-	mcpDirect := acp.PermissionRequest{
-		ToolCall: &acp.PermissionToolCall{
+	mcpDirect := acpkit.PermissionRequest{
+		ToolCall: &acpkit.PermissionToolCall{
 			ToolCallID: "tc-mcp-1", Title: "Run mcp_plume_memory_search?", Kind: "other",
 			RawInput: map[string]any{"query": "auth"},
 		},
-		Options: []acp.PermissionOption{{OptionID: "allow_once", Name: "Allow", Kind: "allow_once"}},
+		Options: []acpkit.PermissionOption{{OptionID: "allow_once", Name: "Allow", Kind: "allow_once"}},
 	}
-	decMCP := acp.EvaluatePermission(mcpDirect, acp.PermissionEvalContext{
+	decMCP := antigravity.EvaluatePermission(mcpDirect, acpkit.PermissionEvalContext{
 		Dialect: antigravity.DefaultDialect, WorkspaceCWD: "/repo", PermissionMode: "auto",
 		TrustedMCPServers: []string{"plume"},
 	})
@@ -56,14 +56,14 @@ func TestPermissionOptionSecurityWarningAndTrustedHostMCP(t *testing.T) {
 	}
 
 	// 3. 伪造携带 CommandLine 或未授权 MCP server 名必须被拦在 ask。
-	spoofed := acp.PermissionRequest{
-		ToolCall: &acp.PermissionToolCall{
+	spoofed := acpkit.PermissionRequest{
+		ToolCall: &acpkit.PermissionToolCall{
 			ToolCallID: "tc-mcp-spoof", Title: "Run mcp_plume_memory_search?", Kind: "other",
 			RawInput: map[string]any{"CommandLine": "rm -rf /"},
 		},
-		Options: []acp.PermissionOption{{OptionID: "allow_once", Name: "Allow", Kind: "allow_once"}},
+		Options: []acpkit.PermissionOption{{OptionID: "allow_once", Name: "Allow", Kind: "allow_once"}},
 	}
-	if d := acp.EvaluatePermission(spoofed, acp.PermissionEvalContext{
+	if d := antigravity.EvaluatePermission(spoofed, acpkit.PermissionEvalContext{
 		Dialect: antigravity.DefaultDialect, WorkspaceCWD: "/repo", PermissionMode: "auto",
 		TrustedMCPServers: []string{"plume"},
 	}); d.Decision != "ask" {
@@ -124,15 +124,15 @@ func TestFatalNoticesPoisonDetectionAndToolAliases(t *testing.T) {
 
 func TestStreamLocationOnlyUpdateAndFailedCompactionClearsDraft(t *testing.T) {
 	var emitted []pluginapi.EngineTurnEvent
-	st := newTurnStreamState(context.Background(), pluginsdk.EngineTurnRun{}, antigravity.DefaultDialect, acp.PermissionEvalContext{})
+	st := newTurnStreamState(context.Background(), pluginsdk.EngineTurnRun{}, antigravity.DefaultDialect, acpkit.PermissionEvalContext{})
 	// 覆写 emit 观察：通过自定义方法直接驱动内部状态验证（使用带 nil Host 会安全忽略，下面通过字段断言与局部测试验证）。
 	_ = emitted
 
 	// 1. 先发无路径的 Edit tool_call，再发仅带 locations 的 tool_call_update。
-	st.handleSessionUpdate(acp.RawSessionUpdate{
+	st.handleSessionUpdate(acpkit.RawSessionUpdate{
 		"sessionUpdate": "tool_call", "toolCallId": "edit-1", "title": "Edit", "kind": "edit", "status": "in_progress",
 	})
-	st.handleSessionUpdate(acp.RawSessionUpdate{
+	st.handleSessionUpdate(acpkit.RawSessionUpdate{
 		"sessionUpdate": "tool_call_update", "toolCallId": "edit-1",
 		"locations": []any{map[string]any{"path": "/repo/src/a.go"}},
 	})
@@ -142,13 +142,13 @@ func TestStreamLocationOnlyUpdateAndFailedCompactionClearsDraft(t *testing.T) {
 	}
 
 	// 2. 压缩草稿在 compaction_update(failed, summary:null) 后必须清空。
-	st.handleSessionUpdate(acp.RawSessionUpdate{
+	st.handleSessionUpdate(acpkit.RawSessionUpdate{
 		"sessionUpdate": "compaction_summary_chunk", "content": map[string]any{"type": "text", "text": "discarded draft"},
 	})
 	if st.compactDraft.String() != "discarded draft" {
 		t.Fatalf("expected draft accumulated, got %q", st.compactDraft.String())
 	}
-	st.handleSessionUpdate(acp.RawSessionUpdate{
+	st.handleSessionUpdate(acpkit.RawSessionUpdate{
 		"sessionUpdate": "compaction_update", "status": "failed", "summary": nil,
 	})
 	if st.compactDraft.Len() != 0 {
@@ -156,7 +156,7 @@ func TestStreamLocationOnlyUpdateAndFailedCompactionClearsDraft(t *testing.T) {
 	}
 
 	// 3. 收到致命 ⚠ 通知后记录 fatalError，且 clearFatalError 后清空。
-	st.handleSessionUpdate(acp.RawSessionUpdate{
+	st.handleSessionUpdate(acpkit.RawSessionUpdate{
 		"sessionUpdate": "agent_message_chunk",
 		"content":       map[string]any{"type": "text", "text": "⚠ RESOURCE_EXHAUSTED (code 429): quota hit"},
 	})

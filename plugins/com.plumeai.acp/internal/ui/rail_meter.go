@@ -1,22 +1,22 @@
 // Package ui 将 Antigravity 插件运行态映射为符合 pkg/uischema v2 契约的纯 Go 原生界面文档
-// （native_settings 设置页与 rail_meter 侧栏配额表盘），彻底零 HTML/CSS/JS。
+// （native_settings 设置页与纯手动刷新的 rail_meter 侧栏配额表盘），底层复用 pkg/enginekit UI 构建器。
 //
 // rail_meter.go 构建侧栏配额环文档。
 package ui
 
 import (
 	"fmt"
-	"math"
 	"strings"
 	"time"
 
+	"github.com/wJiaaa/plume-plugins/pkg/enginekit"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/quota"
-	"github.com/wJiaaa/plume/pkg/uischema"
+	"github.com/wJiaaa/plume/pkg/pluginapi"
 )
 
 const (
 	RailMeterSlotID          = "acp-quota"
-	RailMeterRefreshActionID = "refresh"
+	RailMeterRefreshActionID = enginekit.DefaultRefreshQuotaActionID
 )
 
 // RailMeterInput 描述渲染侧栏配额表盘所需的最小状态快照。
@@ -32,115 +32,77 @@ type RailMeterInput struct {
 	Now                 time.Time
 }
 
-// BuiltRailMeter 包含可直接通过 Document.Validate() 的原生文档及隐藏标记。
-type BuiltRailMeter struct {
-	Document uischema.Document
-	Hidden   bool
-}
+// BuiltRailMeter 复用 enginekit.BuiltRailMeter，包含合法原生文档及隐藏标记。
+type BuiltRailMeter = enginekit.BuiltRailMeter
 
-// BuildRailMeterDocument 生成 Antigravity 侧栏配额文档（满足 uischema v2 全部约束）。
+// BuildRailMeterDocument 委托 enginekit.BuildRailMeterDocument 生成纯手动刷新的 Antigravity 侧栏配额文档。
 func BuildRailMeterDocument(in RailMeterInput) BuiltRailMeter {
 	m := messagesFor(in.Locale)
 	now := in.Now
 	if now.IsZero() {
 		now = time.Now()
 	}
-	doc := uischema.Document{
-		SchemaVersion: uischema.SchemaVersion,
-		Slot:          uischema.SlotRailMeter,
-		ID:            RailMeterSlotID,
-		Title:         "Antigravity",
-		Icon:          "gemini",
-		Priority:      20,
-	}
 
-	hasWindows := in.Snapshot != nil && len(in.Snapshot.Windows) > 0
-	if !hasWindows && !in.CircuitBroken && strings.TrimSpace(in.Error) == "" && !in.ReadyForManualQuery && !in.HadActiveMeter {
-		return BuiltRailMeter{Document: doc, Hidden: true}
-	}
-
-	var nodes []uischema.Node
-	if hasWindows {
+	var (
+		fetchedAt    time.Time
+		windows      []enginekit.QuotaWindow
+		secondaryKVs []enginekit.KVItem
+	)
+	if in.Snapshot != nil && len(in.Snapshot.Windows) > 0 {
 		if in.Snapshot.FetchedAtMs > 0 {
-			ts := time.UnixMilli(in.Snapshot.FetchedAtMs).Local().Format("15:04")
-			doc.Subtitle = sanitizeTooltip(m.updatedAtPrefix + ts)
+			fetchedAt = time.UnixMilli(in.Snapshot.FetchedAtMs)
 		}
 		primary, secondaries := partitionQuotaGroups(in.Snapshot.Windows)
 		outer, inner := pickConcentricWindows(primary)
+		toWindow := func(w quota.UsageWindow, fallback string) enginekit.QuotaWindow {
+			return enginekit.QuotaWindow{
+				Label:            localizeWindowLabel(m, w, fallback),
+				RemainingPercent: w.RemainingPercent,
+				WindowHours:      w.WindowHours,
+				ResetAt:          parseResetTime(w.ResetAt),
+				Tooltip:          formatResetTooltip(in.Locale, w, now),
+			}
+		}
 		if outer != nil {
-			nodes = append(nodes, buildQuotaProgressNode(m, outer, m.weeklyQuota, now))
+			windows = append(windows, toWindow(*outer, m.weeklyQuota))
 		}
 		if inner != nil {
-			nodes = append(nodes, buildQuotaProgressNode(m, inner, m.fiveHourQuota, now))
+			windows = append(windows, toWindow(*inner, m.fiveHourQuota))
 		}
-		if outer == nil && inner == nil && len(primary) > 0 {
+		if len(windows) == 0 && len(primary) > 0 {
 			w := primary[0]
-			nodes = append(nodes, buildQuotaProgressNode(m, &w, sanitizeLabel(w.Label, m.currentQuota), now))
+			windows = append(windows, toWindow(w, enginekit.SanitizeUILabel(w.Label, m.currentQuota)))
 		}
 		if len(secondaries) > 4 {
 			secondaries = secondaries[:4]
 		}
 		for _, sg := range secondaries {
-			nodes = append(nodes, uischema.Node{
-				Kind:  uischema.NodeKV,
-				Key:   sanitizeLabel(localizeGroupName(m, sg.name), m.modelGroupFallback),
-				Value: sanitizeText(fmt.Sprintf(m.remainingFmt, sg.minRemaining), "0%"),
+			secondaryKVs = append(secondaryKVs, enginekit.KVItem{
+				Key:   enginekit.SanitizeUILabel(localizeGroupName(m, sg.name), m.modelGroupFallback),
+				Value: fmt.Sprintf(m.remainingFmt, sg.minRemaining),
 				Mono:  true,
 			})
 		}
-		if outer != nil {
-			doc.Badge = sanitizeLabel(fmt.Sprintf("%.0f%%", outer.RemainingPercent), "")
-			doc.Tooltip = sanitizeTooltip(formatResetTooltip(m, *outer, now))
-		} else if inner != nil {
-			doc.Badge = sanitizeLabel(fmt.Sprintf("%.0f%%", inner.RemainingPercent), "")
-			doc.Tooltip = sanitizeTooltip(formatResetTooltip(m, *inner, now))
-		}
 	}
 
-	if in.CircuitBroken {
-		reason := strings.TrimSpace(in.CircuitReason)
-		if reason == "" {
-			reason = m.circuitDefaultReason
-		}
-		nodes = append(nodes, uischema.Node{
-			Kind:  uischema.NodeCallout,
-			Tone:  uischema.ToneWarning,
-			Title: m.circuitTitle,
-			Text:  sanitizeText(reason, m.circuitFallback),
-		})
-	} else {
-		if errMsg := strings.TrimSpace(in.Error); errMsg != "" {
-			nodes = append(nodes, uischema.Node{
-				Kind:  uischema.NodeCallout,
-				Tone:  uischema.ToneWarning,
-				Title: m.queryFailedTitle,
-				Text:  sanitizeText(errMsg, m.retryLater),
-			})
-		} else if !hasWindows {
-			nodes = append(nodes, uischema.Node{
-				Kind:  uischema.NodeCallout,
-				Tone:  uischema.ToneNeutral,
-				Title: m.manualQueryTitle,
-				Text:  m.manualQueryText,
-			})
-		}
-		btnLabel := m.btnQueryQuota
-		if in.Loading {
-			btnLabel = m.btnQuerying
-		} else if hasWindows {
-			btnLabel = m.btnRefreshQuota
-		}
-		nodes = append(nodes, uischema.Node{
-			Kind:     uischema.NodeButton,
-			ID:       RailMeterRefreshActionID,
-			Label:    btnLabel,
-			Style:    uischema.StyleGhost,
-			Disabled: in.Loading,
-		})
-	}
-
-	doc.Nodes = nodes
-	return BuiltRailMeter{Document: doc, Hidden: false}
+	return enginekit.BuildRailMeterDocument(enginekit.RailMeterSpec{
+		SlotID:              RailMeterSlotID,
+		Title:               "Antigravity",
+		Icon:                "gemini",
+		Priority:            20,
+		Locale:              in.Locale,
+		Now:                 now,
+		FetchedAt:           fetchedAt,
+		Windows:             windows,
+		SecondaryKVs:        secondaryKVs,
+		CircuitBroken:       in.CircuitBroken,
+		CircuitReason:       in.CircuitReason,
+		Error:               in.Error,
+		Loading:             in.Loading,
+		ReadyForManualQuery: in.ReadyForManualQuery,
+		HadActiveMeter:      in.HadActiveMeter,
+		RefreshActionID:     RailMeterRefreshActionID,
+	})
 }
 
 type quotaGroupSummary struct {
@@ -230,25 +192,6 @@ func pickConcentricWindows(windows []quota.UsageWindow) (outer, inner *quota.Usa
 	return outer, inner
 }
 
-func buildQuotaProgressNode(m uiMessages, w *quota.UsageWindow, fallbackLabel string, now time.Time) uischema.Node {
-	lbl := localizeWindowLabel(m, *w, fallbackLabel)
-	rem := math.Round(w.RemainingPercent*10) / 10
-	if rem < 0 {
-		rem = 0
-	}
-	if rem > 100 {
-		rem = 100
-	}
-	return uischema.Node{
-		Kind:    uischema.NodeProgress,
-		Label:   sanitizeLabel(lbl, fallbackLabel),
-		Value:   rem,
-		Max:     100,
-		Tone:    toneForRemaining(rem),
-		Tooltip: sanitizeTooltip(formatResetTooltip(m, *w, now)),
-	}
-}
-
 func localizeWindowLabel(m uiMessages, w quota.UsageWindow, fallback string) string {
 	raw := strings.TrimSpace(w.Label)
 	lower := strings.ToLower(raw)
@@ -290,107 +233,25 @@ func localizeGroupName(m uiMessages, raw string) string {
 	return s
 }
 
-func toneForRemaining(remPct float64) uischema.Tone {
-	switch {
-	case remPct <= 10:
-		return uischema.ToneDanger
-	case remPct <= 25:
-		return uischema.ToneWarning
-	default:
-		return uischema.ToneSuccess
+func parseResetTime(raw string) *time.Time {
+	if strings.TrimSpace(raw) == "" {
+		return nil
 	}
-}
-
-func formatResetTooltip(m uiMessages, w quota.UsageWindow, now time.Time) string {
-	if w.ResetAt == "" {
-		return ""
-	}
-	t, err := time.Parse(time.RFC3339, w.ResetAt)
+	t, err := time.Parse(time.RFC3339, strings.TrimSpace(raw))
 	if err != nil {
+		return nil
+	}
+	return &t
+}
+
+func formatResetTooltip(locale string, w quota.UsageWindow, now time.Time) string {
+	resetAt := parseResetTime(w.ResetAt)
+	if resetAt == nil {
 		return ""
 	}
-	diff := t.Sub(now)
-	if diff <= 0 {
-		return m.resetSoon
+	s := enginekit.FormatResetCountdown(*resetAt, now, locale)
+	if s == "" || pluginapi.NormalizeLocale(locale) == pluginapi.LocaleEn || s == "即将重置" {
+		return s
 	}
-	mins := int(diff.Minutes())
-	if mins < 60 {
-		return fmt.Sprintf(m.resetMinsFmt, max(1, mins))
-	}
-	hours := mins / 60
-	remMins := mins % 60
-	if hours < 24 {
-		if remMins > 0 {
-			return fmt.Sprintf(m.resetHoursMinsFmt, hours, remMins)
-		}
-		return fmt.Sprintf(m.resetHoursFmt, hours)
-	}
-	days := hours / 24
-	remHours := hours % 24
-	if remHours > 0 {
-		return fmt.Sprintf(m.resetDaysHoursFmt, days, remHours)
-	}
-	return fmt.Sprintf(m.resetDaysFmt, days)
-}
-
-// sanitizeLabel 清理单行标题/标签文本：移除所有控制字符并限制在 uischema.MaxLabelRunes 内。
-func sanitizeLabel(raw, fallback string) string {
-	var b strings.Builder
-	for _, r := range raw {
-		if r < 0x20 || r == 0x7f {
-			b.WriteByte(' ')
-		} else {
-			b.WriteRune(r)
-		}
-	}
-	s := strings.Join(strings.Fields(b.String()), " ")
-	if s == "" {
-		return fallback
-	}
-	runes := []rune(s)
-	if len(runes) > uischema.MaxLabelRunes {
-		return string(runes[:uischema.MaxLabelRunes-1]) + "…"
-	}
-	return s
-}
-
-// sanitizeTooltip 清理单行副标题/提示文本：移除所有控制字符并限制在 uischema.MaxTooltipRunes 内。
-func sanitizeTooltip(raw string) string {
-	var b strings.Builder
-	for _, r := range raw {
-		if r < 0x20 || r == 0x7f {
-			b.WriteByte(' ')
-		} else {
-			b.WriteRune(r)
-		}
-	}
-	s := strings.Join(strings.Fields(b.String()), " ")
-	runes := []rune(s)
-	if len(runes) > uischema.MaxTooltipRunes {
-		return string(runes[:uischema.MaxTooltipRunes-1]) + "…"
-	}
-	return s
-}
-
-// sanitizeText 清理正文/多行文本：保留换行与制表符，移除非法控制字符并限制在 uischema.MaxTextRunes 内。
-func sanitizeText(raw, fallback string) string {
-	var b strings.Builder
-	for _, r := range raw {
-		if r == '\n' || r == '\t' {
-			b.WriteRune(r)
-		} else if r < 0x20 || r == 0x7f {
-			b.WriteByte(' ')
-		} else {
-			b.WriteRune(r)
-		}
-	}
-	s := strings.TrimSpace(b.String())
-	if s == "" {
-		return fallback
-	}
-	runes := []rune(s)
-	if len(runes) > uischema.MaxTextRunes {
-		return string(runes[:uischema.MaxTextRunes-1]) + "…"
-	}
-	return s
+	return "约 " + s
 }

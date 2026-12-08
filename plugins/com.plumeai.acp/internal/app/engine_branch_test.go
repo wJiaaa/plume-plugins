@@ -14,7 +14,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/acp"
+	"github.com/wJiaaa/plume-plugins/pkg/acpkit"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/ui"
 	"github.com/wJiaaa/plume/pkg/pluginapi"
 	"github.com/wJiaaa/plume/pkg/pluginsdk"
@@ -36,9 +36,7 @@ func TestSessionForkTailSuccessMidTurnGuardAndResume(t *testing.T) {
 	advertiseFork.Store(true)
 
 	srv, plug, err := NewServer(Options{
-		IdleTimeout:          time.Minute,
-		MCPReadyWait:         -1,
-		DisableUsageAutoSync: true,
+		IdleTimeout: time.Minute,
 	})
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)
@@ -185,7 +183,7 @@ func TestSessionForkTailSuccessMidTurnGuardAndResume(t *testing.T) {
 	if !ok {
 		t.Fatal("missing source session state")
 	}
-	var srcSt acp.PersistedSessionState
+	var srcSt acpkit.PersistedSessionState
 	if err := json.Unmarshal(rawSrc, &srcSt); err != nil || srcSt.CompletedTurns != 2 {
 		t.Fatalf("expected CompletedTurns=2, got %+v err=%v", srcSt, err)
 	}
@@ -234,7 +232,7 @@ func TestSessionForkTailSuccessMidTurnGuardAndResume(t *testing.T) {
 	if !ok {
 		t.Fatal("missing target forked session store state")
 	}
-	var dstSt acp.PersistedSessionState
+	var dstSt acpkit.PersistedSessionState
 	if err := json.Unmarshal(rawDst, &dstSt); err != nil || dstSt.NativeSessionID != "native-forked-2" || !dstSt.BriefingDelivered || dstSt.CompletedTurns != 2 {
 		t.Fatalf("unexpected forked target state: %+v err=%v", dstSt, err)
 	}

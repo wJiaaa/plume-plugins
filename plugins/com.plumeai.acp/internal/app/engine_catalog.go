@@ -1,4 +1,5 @@
-// engine_catalog.go 负责将 ACP 发现的模型与斜杠命令转换为严格满足 v2.1 协议 Schema 的引擎元数据。
+// engine_catalog.go 负责将 ACP 发现的模型与斜杠命令转换为严格满足 v2.2 协议 Schema 的引擎元数据，
+// 并结合 acpkit.SanitizeTurnEvent/SanitizeTurnResult 执行载荷清洗与 256 KiB 双预算截断。
 package app
 
 import (
@@ -9,7 +10,8 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/acp"
+	"github.com/wJiaaa/plume-plugins/pkg/acpkit"
+	"github.com/wJiaaa/plume-plugins/pkg/enginekit"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/antigravity"
 	"github.com/wJiaaa/plume/pkg/pluginapi"
 )
@@ -76,7 +78,55 @@ func toEngineModels(models []antigravity.DiscoveredModel) []pluginapi.EngineMode
 	return out
 }
 
-func toEngineSlashCommands(cmds []acp.SlashCommand) []pluginapi.EngineSlashCommand {
+func catalogFromSnapshot(snap enginekit.CatalogSnapshot) antigravity.DiscoveredCatalog {
+	models := make([]antigravity.DiscoveredModel, 0, len(snap.Models))
+	for _, m := range snap.Models {
+		thinkOpts := make([]string, 0, len(m.ThinkingOptions))
+		defThink := ""
+		for _, opt := range m.ThinkingOptions {
+			thinkOpts = append(thinkOpts, opt.ID)
+			if opt.IsDefault && defThink == "" {
+				defThink = opt.ID
+			}
+		}
+		models = append(models, antigravity.DiscoveredModel{
+			ID:              m.ModelID,
+			Name:            m.Name,
+			ThinkingOptions: thinkOpts,
+			DefaultThinking: defThink,
+			ContextWindow:   m.ContextWindow,
+			SupportsVision:  m.SupportsImages,
+		})
+	}
+	return antigravity.DiscoveredCatalog{
+		SchemaVersion: snap.SchemaVersion,
+		Fingerprint:   snap.Fingerprint,
+		Version:       snap.Version,
+		Models:        models,
+		Commands:      slashCommandsFromEngine(snap.Commands),
+		FetchedAtMs:   snap.FetchedAtMs,
+	}
+}
+
+func slashCommandsFromEngine(cmds []pluginapi.EngineSlashCommand) []acpkit.SlashCommand {
+	if len(cmds) == 0 {
+		return nil
+	}
+	out := make([]acpkit.SlashCommand, 0, len(cmds))
+	for _, c := range cmds {
+		item := acpkit.SlashCommand{
+			Name:        c.Name,
+			Description: c.Description,
+		}
+		if c.ArgumentHint != "" {
+			item.Input = &acpkit.SlashCommandInput{Hint: c.ArgumentHint}
+		}
+		out = append(out, item)
+	}
+	return out
+}
+
+func toEngineSlashCommands(cmds []acpkit.SlashCommand) []pluginapi.EngineSlashCommand {
 	filtered := antigravity.FilterSlashCommands(cmds)
 	out := make([]pluginapi.EngineSlashCommand, 0, min(len(filtered), pluginapi.MaxEngineSlashCommands))
 	seen := make(map[string]struct{}, len(filtered))
@@ -106,7 +156,6 @@ func toEngineSlashCommands(cmds []acp.SlashCommand) []pluginapi.EngineSlashComma
 	return out
 }
 
-// sanitizeSlashCommandName 规范化斜杠命令名，确保不含控制字符与空白且不超过 64 个 rune。
 func sanitizeSlashCommandName(raw string) string {
 	s := strings.TrimLeft(strings.TrimSpace(raw), "/")
 	if s == "" {
@@ -127,7 +176,6 @@ func sanitizeSlashCommandName(raw string) string {
 	return b.String()
 }
 
-// sanitizeDisplayText 清除控制字符、折叠连续空白并按 rune 上限截断，以满足 v2.1 isValidDisplayText 约束。
 func sanitizeDisplayText(raw string, maxRunes int) string {
 	if maxRunes <= 0 {
 		return ""
@@ -187,7 +235,6 @@ const (
 	safeResultSingleBudget = pluginapi.MaxPayloadBytes - 4096
 )
 
-// sanitizeOpaqueRef 规范化 ToolCallID 等不透明引用，确保满足 v2.1 isValidOpaqueRef（<=128 字节且无控制字符）。
 func sanitizeOpaqueRef(raw string) string {
 	clean := sanitizeDisplayText(raw, maxOpaqueRefBytes)
 	if clean == "" {
@@ -202,7 +249,6 @@ func sanitizeOpaqueRef(raw string) string {
 	return head + suffix
 }
 
-// truncatePayloadText 按 UTF-8 原始字节与 JSON 序列化字节双预算安全截断载荷文本。
 func truncatePayloadText(text string, maxRawBytes, maxJSONBytes int) string {
 	if text == "" {
 		return ""
@@ -284,8 +330,9 @@ func sanitizeToolInputRaw(raw json.RawMessage) json.RawMessage {
 	return fallback
 }
 
-// sanitizeTurnEvent 确保所有流式事件严格满足 v2.1 DecodeEngineTurnEvent 256 KiB 与字段合法性约束。
+// sanitizeTurnEvent 确保所有流式事件严格满足 v2.2 DecodeEngineTurnEvent 256 KiB、前像枚举与字段合法性约束。
 func sanitizeTurnEvent(ev pluginapi.EngineTurnEvent) pluginapi.EngineTurnEvent {
+	ev = acpkit.SanitizeTurnEvent(ev)
 	if ev.ToolCallID != "" {
 		ev.ToolCallID = sanitizeOpaqueRef(ev.ToolCallID)
 	}
@@ -309,8 +356,9 @@ func sanitizeTurnEvent(ev pluginapi.EngineTurnEvent) pluginapi.EngineTurnEvent {
 	return ev
 }
 
-// sanitizeTurnResult 确保终态回合结果严格满足 v2.1 DecodeEngineTurnResult 256 KiB 载荷约束。
+// sanitizeTurnResult 确保终态回合结果严格满足 v2.2 DecodeEngineTurnResult 256 KiB 载荷约束。
 func sanitizeTurnResult(res pluginapi.EngineTurnResult) pluginapi.EngineTurnResult {
+	res = acpkit.SanitizeTurnResult(res)
 	res.Text = truncatePayloadText(res.Text, safeResultSingleBudget, safePayloadJSONBudget)
 	res.Thinking = truncatePayloadText(res.Thinking, safeResultSingleBudget, safePayloadJSONBudget)
 	res.ErrorMessage = truncatePayloadText(res.ErrorMessage, safeResultSingleBudget, safePayloadJSONBudget)

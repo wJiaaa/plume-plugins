@@ -1,4 +1,4 @@
-// messages.go 集中管理 Antigravity 插件面向用户展示的中英文双语界面词表（对齐 Electron 版 messages.ts 约定）。
+// messages.go 集中管理 Antigravity 插件专属的双语界面词表（通用设置页与手动配额骨架由 pkg/enginekit 提供）。
 package ui
 
 import (
@@ -12,8 +12,6 @@ import (
 type uiMessages struct {
 	en bool
 
-	// 通用与配额浮层
-	updatedAtPrefix      string
 	weeklyQuota          string
 	fiveHourQuota        string
 	dailyQuota           string
@@ -24,35 +22,16 @@ type uiMessages struct {
 	remainingFmt         string
 	kpiRemainingGroupFmt string
 	kpiRemainingFmt      string
-	circuitDefaultReason string
-	circuitTitle         string
-	circuitFallback      string
-	queryFailedTitle     string
-	retryLater           string
-	manualQueryTitle     string
-	manualQueryText      string
-	btnQueryQuota        string
-	btnQuerying          string
-	btnRefreshQuota      string
-	resetSoon            string
-	resetMinsFmt         string
-	resetHoursMinsFmt    string
-	resetHoursFmt        string
-	resetDaysHoursFmt    string
-	resetDaysFmt         string
 	groupModelsSuffix    string
 
-	// 原生设置页总览与 KPI
 	settingsSubtitle       string
 	cliMissingErr          string
 	cliStatusErrTitle      string
-	cliCheckHint           string
 	sshWarnTitle           string
-	sshWarnFallback        string
 	sshWarnLoginFmt        string
 	authWarnTitle          string
-	authWarnFallback       string
 	authWarnLoginFmt       string
+	circuitTitle           string
 	circuitSettingsDefault string
 	btnRecheck             string
 	btnRecheckTip          string
@@ -63,17 +42,13 @@ type uiMessages struct {
 	kpiCLITipFmt           string
 	kpiQuotaLabel          string
 	kpiQuotaUnqueried      string
-	kpiQuotaNoPoll         string
+	kpiQuotaManualOnly     string
 	kpiQuotaBroken         string
 	kpiModelsLabel         string
 	kpiModelsUnprobed      string
 	kpiModelsCache         string
 	kpiModelsLive          string
 
-	// 标签页与偏好表单
-	tabPrefs              string
-	tabQuotaModels        string
-	tabDiagnostics        string
 	fieldSandbox          string
 	optSandboxWrite       string
 	optSandboxReadOnly    string
@@ -98,30 +73,7 @@ type uiMessages struct {
 	tipOverridePath       string
 	fieldBlockedRoots     string
 	tipBlockedRoots       string
-	formErrTitle          string
-	formErrFallback       string
-	formOKTitle           string
-	formOKFallback        string
-	btnSaveSettings       string
 
-	// 配额与模型区块
-	quotaNoPollManual     string
-	quotaNoPollUpdatedFmt string
-	quotaBrokenShort      string
-	quotaLastErrTitle     string
-	quotaUnqueriedText    string
-	modelsBadgeUnprobed   string
-	modelsBadgeCacheFmt   string
-	modelsBadgeLiveFmt    string
-	btnRefreshModels      string
-	btnProbing            string
-	modelsErrTitle        string
-	modelsErrFallback     string
-	modelsEmptyText       string
-	thinkingPrefix        string
-	modelsMoreFmt         string
-
-	// 诊断区块
 	diagCLIPath        string
 	diagCLIVersion     string
 	diagVersionFmt     string
@@ -139,7 +91,6 @@ type uiMessages struct {
 
 var zhHansMessages = uiMessages{
 	en:                     false,
-	updatedAtPrefix:        "更新于 ",
 	weeklyQuota:            "每周配额",
 	fiveHourQuota:          "5 小时配额",
 	dailyQuota:             "每日配额",
@@ -150,33 +101,15 @@ var zhHansMessages = uiMessages{
 	remainingFmt:           "剩余 %.0f%%",
 	kpiRemainingGroupFmt:   "%s 剩 %.0f%%",
 	kpiRemainingFmt:        "剩 %.0f%%",
-	circuitDefaultReason:   "检测到上游 /usage 异常触发模型回合，已自动熔断保护。",
-	circuitTitle:           "配额查询已熔断",
-	circuitFallback:        "已熔断",
-	queryFailedTitle:       "查询失败",
-	retryLater:             "请稍后重试",
-	manualQueryTitle:       "配额同步",
-	manualQueryText:        "Antigravity 会在挂载期间每 15 分钟自动低频同步配额，也可点击下方按钮立即查询。",
-	btnQueryQuota:          "查询配额",
-	btnQuerying:            "查询中...",
-	btnRefreshQuota:        "刷新配额",
-	resetSoon:              "即将重置",
-	resetMinsFmt:           "约 %d 分钟后重置",
-	resetHoursMinsFmt:      "约 %d 小时 %d 分钟后重置",
-	resetHoursFmt:          "约 %d 小时后重置",
-	resetDaysHoursFmt:      "约 %d 天 %d 小时后重置",
-	resetDaysFmt:           "约 %d 天后重置",
 	groupModelsSuffix:      " 模型",
 	settingsSubtitle:       "通过受控 agy CLI 接入 Google Antigravity 编程引擎",
 	cliMissingErr:          "未在本机找到 agy CLI，请先安装并确认已加入 PATH，或在「偏好与安全」中配置可执行文件路径。",
 	cliStatusErrTitle:      "CLI 状态异常",
-	cliCheckHint:           "请检查 agy 安装状态。",
 	sshWarnTitle:           "SSH 远程会话提示",
-	sshWarnFallback:        "SSH 远程环境登录态与本机隔离。",
 	sshWarnLoginFmt:        "%s 请在对应终端执行 `%s`。",
 	authWarnTitle:          "登录态诊断",
-	authWarnFallback:       "请先完成 agy 登录。",
 	authWarnLoginFmt:       "%s 请在终端执行 `%s` 完成登录。",
+	circuitTitle:           "配额查询已熔断",
 	circuitSettingsDefault: "检测到 /usage 返回异常回合信息，已自动熔断禁用查询。",
 	btnRecheck:             "重新检测",
 	btnRecheckTip:          "重新检测本机 agy CLI 版本与状态",
@@ -187,15 +120,12 @@ var zhHansMessages = uiMessages{
 	kpiCLITipFmt:           "配置档 %d · 回合 %d",
 	kpiQuotaLabel:          "当前配额余量",
 	kpiQuotaUnqueried:      "未查询",
-	kpiQuotaNoPoll:         "前台自动同步（15 分钟）",
+	kpiQuotaManualOnly:     "仅手动按需刷新，不在后台或回合末自动轮询",
 	kpiQuotaBroken:         "已熔断",
 	kpiModelsLabel:         "可用模型",
 	kpiModelsUnprobed:      "尚未探测",
 	kpiModelsCache:         "指纹缓存",
 	kpiModelsLive:          "实时探测",
-	tabPrefs:               "偏好与安全",
-	tabQuotaModels:         "配额与模型",
-	tabDiagnostics:         "运行诊断",
 	fieldSandbox:           "沙箱隔离模式",
 	optSandboxWrite:        "工作区可写",
 	optSandboxReadOnly:     "只读隔离",
@@ -220,26 +150,6 @@ var zhHansMessages = uiMessages{
 	tipOverridePath:        "留空自动从 PATH 解析，修改后将重建进程池",
 	fieldBlockedRoots:      "额外敏感目录黑名单",
 	tipBlockedRoots:        "每行一条绝对路径，禁止代理读取",
-	formErrTitle:           "配置校验失败",
-	formErrFallback:        "请检查表单内容。",
-	formOKTitle:            "设置已保存",
-	formOKFallback:         "新配置已生效。",
-	btnSaveSettings:        "保存设置",
-	quotaNoPollManual:      "每 15 分钟自动同步 · 支持手动刷新",
-	quotaNoPollUpdatedFmt:  "自动同步（15 分钟）· 更新于 %s",
-	quotaBrokenShort:       "已熔断保护",
-	quotaLastErrTitle:      "最近一次查询失败",
-	quotaUnqueriedText:     "尚未查询账号配额，点击「查询配额」执行一次只读 /usage。",
-	modelsBadgeUnprobed:    "尚未探测",
-	modelsBadgeCacheFmt:    "%d 个模型 · 缓存",
-	modelsBadgeLiveFmt:     "%d 个模型 · 实时",
-	btnRefreshModels:       "刷新模型",
-	btnProbing:             "探测中...",
-	modelsErrTitle:         "模型探测失败",
-	modelsErrFallback:      "请检查 CLI 状态与登录态。",
-	modelsEmptyText:        "暂无可用模型目录，点击「刷新模型」以隔离模式探测本机 agy 支持的模型与思考档位。",
-	thinkingPrefix:         "思考: ",
-	modelsMoreFmt:          "其余 %d 个模型已在对话模型选择器中可用。",
 	diagCLIPath:            "CLI 路径",
 	diagCLIVersion:         "CLI 版本",
 	diagVersionFmt:         "%s（最低要求 %s）",
@@ -257,7 +167,6 @@ var zhHansMessages = uiMessages{
 
 var enMessages = uiMessages{
 	en:                     true,
-	updatedAtPrefix:        "Updated ",
 	weeklyQuota:            "Weekly limit",
 	fiveHourQuota:          "5-hour limit",
 	dailyQuota:             "Daily limit",
@@ -268,33 +177,15 @@ var enMessages = uiMessages{
 	remainingFmt:           "%.0f%% left",
 	kpiRemainingGroupFmt:   "%s %.0f%% left",
 	kpiRemainingFmt:        "%.0f%% left",
-	circuitDefaultReason:   "Upstream /usage unexpectedly triggered a model turn; circuit breaker tripped.",
-	circuitTitle:           "Quota check paused",
-	circuitFallback:        "Circuit open",
-	queryFailedTitle:       "Query failed",
-	retryLater:             "Please try again later",
-	manualQueryTitle:       "Quota sync",
-	manualQueryText:        "Antigravity syncs quota every 15 minutes while visible, or click below to check immediately.",
-	btnQueryQuota:          "Check quota",
-	btnQuerying:            "Checking...",
-	btnRefreshQuota:        "Refresh quota",
-	resetSoon:              "Resets soon",
-	resetMinsFmt:           "Resets in %dm",
-	resetHoursMinsFmt:      "Resets in %dh %dm",
-	resetHoursFmt:          "Resets in %dh",
-	resetDaysHoursFmt:      "Resets in %dd %dh",
-	resetDaysFmt:           "Resets in %dd",
 	groupModelsSuffix:      " models",
 	settingsSubtitle:       "Google Antigravity coding engine via managed agy CLI",
 	cliMissingErr:          "agy CLI was not found on this machine. Install it on PATH or configure an override path under Preferences & Security.",
 	cliStatusErrTitle:      "CLI issue",
-	cliCheckHint:           "Please check your agy installation.",
 	sshWarnTitle:           "SSH session notice",
-	sshWarnFallback:        "Remote SSH login credentials are isolated from the local desktop.",
 	sshWarnLoginFmt:        "%s Run `%s` in that terminal.",
 	authWarnTitle:          "Authentication notice",
-	authWarnFallback:       "Please sign in with agy first.",
 	authWarnLoginFmt:       "%s Run `%s` in a terminal to sign in.",
+	circuitTitle:           "Quota check paused",
 	circuitSettingsDefault: "Detected unexpected turn metadata from /usage; automatic circuit breaker tripped.",
 	btnRecheck:             "Recheck",
 	btnRecheckTip:          "Recheck local agy CLI version and status",
@@ -305,15 +196,12 @@ var enMessages = uiMessages{
 	kpiCLITipFmt:           "Profiles %d · Turns %d",
 	kpiQuotaLabel:          "Quota remaining",
 	kpiQuotaUnqueried:      "Not checked",
-	kpiQuotaNoPoll:         "Auto sync (15m)",
+	kpiQuotaManualOnly:     "Manual refresh only; never polls in the background or after turns",
 	kpiQuotaBroken:         "Paused",
 	kpiModelsLabel:         "Models",
 	kpiModelsUnprobed:      "Not probed",
 	kpiModelsCache:         "Cached",
 	kpiModelsLive:          "Live",
-	tabPrefs:               "Preferences & Security",
-	tabQuotaModels:         "Quota & Models",
-	tabDiagnostics:         "Diagnostics",
 	fieldSandbox:           "Sandbox mode",
 	optSandboxWrite:        "Workspace write",
 	optSandboxReadOnly:     "Read-only",
@@ -338,26 +226,6 @@ var enMessages = uiMessages{
 	tipOverridePath:        "Leave blank to resolve from PATH; changing restarts the shared pool",
 	fieldBlockedRoots:      "Extra blocked directories",
 	tipBlockedRoots:        "One absolute path per line; agent reads are blocked",
-	formErrTitle:           "Validation failed",
-	formErrFallback:        "Please review the form fields.",
-	formOKTitle:            "Settings saved",
-	formOKFallback:         "Updated settings applied.",
-	btnSaveSettings:        "Save settings",
-	quotaNoPollManual:      "Auto sync (15m) · Manual refresh",
-	quotaNoPollUpdatedFmt:  "Auto sync (15m) · Updated %s",
-	quotaBrokenShort:       "Circuit breaker active",
-	quotaLastErrTitle:      "Last query failed",
-	quotaUnqueriedText:     "Quota has not been checked yet. Click Check quota to run a read-only /usage check.",
-	modelsBadgeUnprobed:    "Not probed",
-	modelsBadgeCacheFmt:    "%d models · Cached",
-	modelsBadgeLiveFmt:     "%d models · Live",
-	btnRefreshModels:       "Refresh models",
-	btnProbing:             "Probing...",
-	modelsErrTitle:         "Model discovery failed",
-	modelsErrFallback:      "Check CLI availability and login state.",
-	modelsEmptyText:        "No models loaded yet. Click Refresh models to discover models and thinking tiers from agy.",
-	thinkingPrefix:         "Thinking: ",
-	modelsMoreFmt:          "%d more models are available in the chat model picker.",
 	diagCLIPath:            "CLI path",
 	diagCLIVersion:         "CLI version",
 	diagVersionFmt:         "%s (min %s)",

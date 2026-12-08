@@ -1,17 +1,15 @@
-// engine_prompt.go 实现系统提示词三路递送决策、HTTP MCP 透传与指纹计算、
-// 上下文/压缩后指令重注拆弹以及 media.rw 多模态图片读取（16 MiB 上限与安全降级）。
+// engine_prompt.go 委托 acpkit / enginekit 实现系统提示词三路递送、HTTP MCP 透传与指纹计算、
+// 上下文/压缩后指令拼装拆弹以及 media.rw 多模态媒体块构建（16 MiB 上限与安全降级）。
 package app
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/base64"
-	"encoding/hex"
 	"fmt"
-	"sort"
 	"strings"
 
-	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/acp"
+	"github.com/wJiaaa/plume-plugins/pkg/acpkit"
+	"github.com/wJiaaa/plume-plugins/pkg/enginekit"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/antigravity"
 	"github.com/wJiaaa/plume/pkg/pluginapi"
 	"github.com/wJiaaa/plume/pkg/pluginsdk"
@@ -46,7 +44,7 @@ type PromptAttachmentCapabilities struct {
 }
 
 // ResolvePromptCapabilities 从 initialize 响应解析 promptCapabilities（未宣告时默认兼容 image=true）。
-func ResolvePromptCapabilities(initResult *acp.InitializeResult) PromptAttachmentCapabilities {
+func ResolvePromptCapabilities(initResult *acpkit.InitializeResult) PromptAttachmentCapabilities {
 	caps := PromptAttachmentCapabilities{Image: true}
 	if initResult == nil {
 		return caps
@@ -67,133 +65,51 @@ func ResolvePromptCapabilities(initResult *acp.InitializeResult) PromptAttachmen
 	return caps
 }
 
-// SystemPromptDelivery 描述系统提示词追加内容采用哪条协议通道递送。
-type SystemPromptDelivery struct {
-	SessionMeta   map[string]any
-	V2Param       *acp.SystemPromptParam
-	FallbackText  string
-	NeedsReinject bool
+// SystemPromptDelivery 复用标准 acpkit.SystemPromptDelivery。
+type SystemPromptDelivery = acpkit.SystemPromptDelivery
+
+// ResolveSystemPromptDelivery 委托 acpkit.ResolveSystemPromptDelivery 决策系统提示词递送通道。
+func ResolveSystemPromptDelivery(initResult *acpkit.InitializeResult, protocolVersion int, appendText string) SystemPromptDelivery {
+	return acpkit.ResolveSystemPromptDelivery(antigravity.DefaultDialect, initResult, protocolVersion, appendText)
 }
 
-// ResolveSystemPromptDelivery 按优先级选择：1) _meta.antigravity.systemPrompt.append，2) ACP v2 systemPrompt，3) 回退前缀。
-func ResolveSystemPromptDelivery(initResult *acp.InitializeResult, protocolVersion int, appendText string) SystemPromptDelivery {
-	trimmed := strings.TrimSpace(appendText)
-	if trimmed == "" {
-		return SystemPromptDelivery{}
-	}
-	if meta := antigravity.BuildSessionMeta(initResult, trimmed); meta != nil {
-		return SystemPromptDelivery{SessionMeta: meta}
-	}
-	if protocolVersion >= 2 && antigravity.SupportsACPv2SystemPrompt(initResult) {
-		return SystemPromptDelivery{
-			V2Param: &acp.SystemPromptParam{
-				Mode:    "append",
-				Content: []acp.ContentBlock{{Type: "text", Text: trimmed}},
-			},
-		}
-	}
-	return SystemPromptDelivery{FallbackText: trimmed, NeedsReinject: true}
+// ToACPHTTPMCPServers 委托 acpkit.ToHTTPMCPServers 转换宿主 MCP 配置。
+func ToACPHTTPMCPServers(servers []pluginapi.EngineMCPServer) []acpkit.HTTPMCPServer {
+	return acpkit.ToHTTPMCPServers(servers)
 }
 
-// ToACPHTTPMCPServers 将宿主下发的 MCP 配置转换为 ACP 标准数组格式。
-func ToACPHTTPMCPServers(servers []pluginapi.EngineMCPServer) []acp.HTTPMCPServer {
-	if len(servers) == 0 {
-		return []acp.HTTPMCPServer{}
-	}
-	out := make([]acp.HTTPMCPServer, 0, len(servers))
-	for _, s := range servers {
-		name := strings.TrimSpace(s.Name)
-		u := strings.TrimSpace(s.URL)
-		if name == "" || u == "" {
-			continue
-		}
-		headers := make([]acp.HTTPMCPHeader, 0, len(s.Headers))
-		if len(s.Headers) > 0 {
-			keys := make([]string, 0, len(s.Headers))
-			for k := range s.Headers {
-				keys = append(keys, k)
-			}
-			sort.Strings(keys)
-			for _, k := range keys {
-				headers = append(headers, acp.HTTPMCPHeader{Name: k, Value: s.Headers[k]})
-			}
-		}
-		out = append(out, acp.HTTPMCPServer{
-			Type:    "http",
-			Name:    name,
-			URL:     u,
-			Headers: headers,
-		})
-	}
-	return out
-}
-
-// CollectMCPServerKeys 返回排序去重后的 MCP 服务器标识列表（仅 name\x00url，不含任何请求头/令牌）。
+// CollectMCPServerKeys 委托 acpkit.CollectMCPServerKeys 提取零凭据 MCP 标识列表。
 func CollectMCPServerKeys(servers []pluginapi.EngineMCPServer) []string {
-	if len(servers) == 0 {
-		return nil
-	}
-	seen := make(map[string]struct{}, len(servers))
-	entries := make([]string, 0, len(servers))
-	for _, s := range servers {
-		name := strings.TrimSpace(s.Name)
-		u := strings.TrimSpace(s.URL)
-		if name == "" || u == "" {
-			continue
-		}
-		key := name + "\x00" + u
-		if _, dup := seen[key]; dup {
-			continue
-		}
-		seen[key] = struct{}{}
-		entries = append(entries, key)
-	}
-	if len(entries) == 0 {
-		return nil
-	}
-	sort.Strings(entries)
-	return entries
+	return acpkit.CollectMCPServerKeys(servers)
 }
 
-// ComputeMCPServersFingerprint 仅对排序后的 name + url 取 SHA-256 摘要，绝不持久化任何请求头或令牌明文。
+// ComputeMCPServersFingerprint 委托 acpkit.ComputeMCPFingerprint 计算零凭据 MCP 指纹。
 func ComputeMCPServersFingerprint(servers []pluginapi.EngineMCPServer) string {
-	entries := CollectMCPServerKeys(servers)
-	if len(entries) == 0 {
-		return ""
-	}
-	sum := sha256.Sum256([]byte(strings.Join(entries, "\n")))
-	return hex.EncodeToString(sum[:8])
+	return acpkit.ComputeMCPFingerprint(servers)
 }
 
-// BuildContextPrefixText 组装需要前置到首条文本块之前的指令/简报（对 /cmd 拆弹；用户显式 /cmd 时不加前缀以免破坏斜杠语义）。
+// BuildContextPrefixText 委托 enginekit.AssembleTurnPrompt 组装指令/简报前缀（并对 /cmd 拆弹）。
 func BuildContextPrefixText(
 	userText string,
 	briefing string,
 	fallbackSysPrompt string,
 	isFirstTurn bool,
 	pendingReinject bool,
-	knownCommands []acp.SlashCommand,
+	knownCommands []acpkit.SlashCommand,
 ) (prefix string, deliveredBriefing bool, consumedReinject bool) {
-	if strings.HasPrefix(strings.TrimSpace(userText), "/") {
-		return "", false, false
-	}
-	var parts []string
-	if fallbackSysPrompt != "" && (isFirstTurn || pendingReinject) {
-		defused := antigravity.DefuseSlashMentions(fallbackSysPrompt, knownCommands)
-		parts = append(parts, "<plume_system_instructions>\n"+defused+"\n</plume_system_instructions>")
-		if pendingReinject {
-			consumedReinject = true
-		}
-	}
-	if b := strings.TrimSpace(briefing); b != "" && isFirstTurn {
-		defused := antigravity.DefuseSlashMentions(b, knownCommands)
-		parts = append(parts, "<plume_context_briefing>\n"+defused+"\n</plume_context_briefing>")
-		deliveredBriefing = true
-	}
-	if len(parts) == 0 {
-		return "", false, false
-	}
-	return strings.Join(parts, "\n\n"), deliveredBriefing, consumedReinject
+	assembled := enginekit.AssembleTurnPrompt(enginekit.PromptAssemblyInput{
+		UserText:                      userText,
+		Briefing:                      briefing,
+		SystemPromptAppend:            fallbackSysPrompt,
+		IsNewSession:                  isFirstTurn,
+		BriefingAlreadyDelivered:      !isFirstTurn,
+		PendingSystemReinject:         pendingReinject,
+		SystemPromptSupportedNatively: false,
+		DefuseSlash: func(s string) string {
+			return antigravity.DefuseSlashMentions(s, knownCommands)
+		},
+	})
+	return assembled.PrefixText, assembled.DeliveredBriefing, assembled.ConsumedReinject
 }
 
 // BuildPromptBlocks 构建发送给 ACP session/prompt 的完整内容块（文本 + 多模态图片）。
@@ -205,7 +121,7 @@ func BuildPromptBlocks(
 	attachments []pluginapi.MediaRef,
 	supportsVision bool,
 	isUserMessage bool,
-) ([]acp.ContentBlock, error) {
+) ([]acpkit.ContentBlock, error) {
 	return BuildPromptBlocksWithCaps(ctx, host, userText, prefixText, attachments, PromptAttachmentCapabilities{
 		Image: supportsVision,
 	}, isUserMessage)
@@ -220,8 +136,8 @@ func BuildPromptBlocksWithCaps(
 	attachments []pluginapi.MediaRef,
 	caps PromptAttachmentCapabilities,
 	isUserMessage bool,
-) ([]acp.ContentBlock, error) {
-	var blocks []acp.ContentBlock
+) ([]acpkit.ContentBlock, error) {
+	var blocks []acpkit.ContentBlock
 	var fallbackNotes []string
 	totalRawBytes := 0
 
@@ -275,14 +191,14 @@ func BuildPromptBlocksWithCaps(
 		switch {
 		case supportedRasterImageMimes[actualMime] && caps.Image:
 			totalRawBytes += len(rawBytes)
-			blocks = append(blocks, acp.ContentBlock{
+			blocks = append(blocks, acpkit.ContentBlock{
 				Type:     "image",
 				MimeType: actualMime,
 				Data:     base64.StdEncoding.EncodeToString(rawBytes),
 			})
 		case supportedAudioMimes[actualMime] && caps.Audio:
 			totalRawBytes += len(rawBytes)
-			blocks = append(blocks, acp.ContentBlock{
+			blocks = append(blocks, acpkit.ContentBlock{
 				Type:     "audio",
 				MimeType: actualMime,
 				Data:     base64.StdEncoding.EncodeToString(rawBytes),
@@ -294,9 +210,9 @@ func BuildPromptBlocksWithCaps(
 				continue
 			}
 			totalRawBytes += len(rawBytes)
-			blocks = append(blocks, acp.ContentBlock{
+			blocks = append(blocks, acpkit.ContentBlock{
 				Type: "resource",
-				Resource: &acp.EmbeddedResource{
+				Resource: &acpkit.EmbeddedResource{
 					URI:      uri,
 					MimeType: actualMime,
 					Text:     decodedText,
@@ -307,7 +223,7 @@ func BuildPromptBlocksWithCaps(
 		}
 	}
 
-	var out []acp.ContentBlock
+	var out []acpkit.ContentBlock
 	var leadParts []string
 	if prefixText != "" {
 		leadParts = append(leadParts, prefixText)
@@ -318,14 +234,14 @@ func BuildPromptBlocksWithCaps(
 	if len(leadParts) > 0 {
 		leadProcessed, _ := antigravity.PreprocessPrompt(strings.Join(leadParts, "\n\n"), false, antigravity.PromptBudgetBytes)
 		if leadProcessed != "" {
-			out = append(out, acp.ContentBlock{Type: "text", Text: leadProcessed})
+			out = append(out, acpkit.ContentBlock{Type: "text", Text: leadProcessed})
 		}
 	}
 	out = append(out, blocks...)
 
 	userProcessed, _ := antigravity.PreprocessPrompt(userText, isUserMessage, antigravity.PromptBudgetBytes)
 	if userProcessed != "" || len(out) == 0 {
-		out = append(out, acp.ContentBlock{Type: "text", Text: userProcessed})
+		out = append(out, acpkit.ContentBlock{Type: "text", Text: userProcessed})
 	}
 	return out, nil
 }

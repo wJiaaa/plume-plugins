@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/acp"
+	"github.com/wJiaaa/plume-plugins/pkg/acpkit"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/antigravity"
 	"github.com/wJiaaa/plume/pkg/pluginapi"
 	"github.com/wJiaaa/plume/pkg/pluginsdk"
@@ -17,7 +17,7 @@ func newParityTestServer(t *testing.T, runTurn func(context.Context, pluginsdk.E
 	srv := pluginsdk.New(pluginapi.Identity{
 		ID:      PluginID,
 		Version: PluginVersion,
-		API:     pluginapi.V2_1Range,
+		API:     pluginapi.V2_2Range,
 	})
 	if err := srv.Engine(antigravity.EngineID, pluginsdk.EngineHandler{
 		ListModels: func(_ context.Context, _ *pluginsdk.Host) ([]pluginapi.EngineModel, error) {
@@ -33,11 +33,11 @@ func newParityTestServer(t *testing.T, runTurn func(context.Context, pluginsdk.E
 func TestInteractionAndChooserRouteToAskHumanWithExactOptionID(t *testing.T) {
 	var sawApprove bool
 	var lastAsk pluginsdk.AskHumanRequest
-	var interactionOut, chooserOut, invalidOut acp.PermissionOutcome
+	var interactionOut, chooserOut, invalidOut acpkit.PermissionOutcome
 
 	var askStep int
 	srv := newParityTestServer(t, func(ctx context.Context, run pluginsdk.EngineTurnRun) (pluginapi.EngineTurnResult, error) {
-		st := newTurnStreamState(ctx, run, antigravity.DefaultDialect, acp.PermissionEvalContext{
+		st := newTurnStreamState(ctx, run, antigravity.DefaultDialect, acpkit.PermissionEvalContext{
 			Dialect:        antigravity.DefaultDialect,
 			WorkspaceCWD:   "/repo",
 			PermissionMode: "auto",
@@ -45,26 +45,26 @@ func TestInteractionAndChooserRouteToAskHumanWithExactOptionID(t *testing.T) {
 		defer st.dispose()
 
 		// 1. interaction_* 提问请求：选择第 2 个选项，必须精确返回 opt-b。
-		interactionOut = st.handlePermission(ctx, acp.PermissionRequest{
-			ToolCall: &acp.PermissionToolCall{
+		interactionOut = st.handlePermission(ctx, acpkit.PermissionRequest{
+			ToolCall: &acpkit.PermissionToolCall{
 				ToolCallID: "interaction_001",
 				Title:      "Choose deployment target",
 				Kind:       "other",
 			},
-			Options: []acp.PermissionOption{
+			Options: []acpkit.PermissionOption{
 				{OptionID: "opt-a", Name: "Staging", Kind: "allow_once"},
 				{OptionID: "opt-b", Name: "Production", Kind: "allow_once"},
 			},
 		})
 
 		// 2. Chooser 请求（含安全警告）：选择第 2 个选项，且警告文案须展示在提问中。
-		chooserOut = st.handlePermission(ctx, acp.PermissionRequest{
-			ToolCall: &acp.PermissionToolCall{
+		chooserOut = st.handlePermission(ctx, acpkit.PermissionRequest{
+			ToolCall: &acpkit.PermissionToolCall{
 				ToolCallID: "tc-chooser",
 				Title:      "Select strategy",
 				Kind:       "other",
 			},
-			Options: []acp.PermissionOption{
+			Options: []acpkit.PermissionOption{
 				{OptionID: "strat-1", Name: "Conservative", Kind: "allow_once"},
 				{
 					OptionID: "strat-2", Name: "Aggressive", Kind: "allow_once",
@@ -74,9 +74,9 @@ func TestInteractionAndChooserRouteToAskHumanWithExactOptionID(t *testing.T) {
 		})
 
 		// 3. 自由文本不匹配任何选项时必须 fail-closed 返回 cancelled。
-		invalidOut = st.handlePermission(ctx, acp.PermissionRequest{
-			ToolCall: &acp.PermissionToolCall{ToolCallID: "interaction_002", Title: "Pick one"},
-			Options:  []acp.PermissionOption{{OptionID: "opt-1", Name: "One", Kind: "allow_once"}},
+		invalidOut = st.handlePermission(ctx, acpkit.PermissionRequest{
+			ToolCall: &acpkit.PermissionToolCall{ToolCallID: "interaction_002", Title: "Pick one"},
+			Options:  []acpkit.PermissionOption{{OptionID: "opt-1", Name: "One", Kind: "allow_once"}},
 		})
 		return pluginapi.EngineTurnResult{StopReason: "done"}, nil
 	})
@@ -123,19 +123,19 @@ func TestInteractionAndChooserRouteToAskHumanWithExactOptionID(t *testing.T) {
 func TestSecurityWarningTextShownInApprovalDescription(t *testing.T) {
 	var seenApprove pluginsdk.ApproveRequest
 	srv := newParityTestServer(t, func(ctx context.Context, run pluginsdk.EngineTurnRun) (pluginapi.EngineTurnResult, error) {
-		st := newTurnStreamState(ctx, run, antigravity.DefaultDialect, acp.PermissionEvalContext{
+		st := newTurnStreamState(ctx, run, antigravity.DefaultDialect, acpkit.PermissionEvalContext{
 			Dialect:        antigravity.DefaultDialect,
 			WorkspaceCWD:   "/repo",
 			PermissionMode: "auto",
 		})
 		defer st.dispose()
-		_ = st.handlePermission(ctx, acp.PermissionRequest{
-			ToolCall: &acp.PermissionToolCall{
+		_ = st.handlePermission(ctx, acpkit.PermissionRequest{
+			ToolCall: &acpkit.PermissionToolCall{
 				ToolCallID: "tc-warn-desc",
 				Title:      "Run shell command",
 				Kind:       "execute",
 			},
-			Options: []acp.PermissionOption{
+			Options: []acpkit.PermissionOption{
 				{OptionID: "allow_once", Name: "Allow once", Kind: "allow_once"},
 				{
 					OptionID: "allow_always", Name: "Allow always", Kind: "allow_always",
@@ -188,7 +188,7 @@ func TestExecuteNonZeroExitCodeAndCombinedOutputNormalization(t *testing.T) {
 }
 
 func TestElicitationNumericSortMultiSelectBoolAndPlaceholderMessage(t *testing.T) {
-	req := acp.ElicitationRequest{
+	req := acpkit.ElicitationRequest{
 		Message: "The agent has 3 questions.",
 		RequestedSchema: map[string]any{
 			"required": []any{"q1", "q2"},
@@ -205,7 +205,7 @@ func TestElicitationNumericSortMultiSelectBoolAndPlaceholderMessage(t *testing.T
 		},
 	}
 
-	qs := antigravity.ParseElicitationQuestions(req)
+	qs := acpkit.ParseElicitationQuestions(req)
 	if len(qs) != 3 || qs[0].ID != "q1" || qs[1].ID != "q2" || qs[2].ID != "q10" {
 		t.Fatalf("expected numeric order q1, q2, q10, got %+v", qs)
 	}
@@ -219,10 +219,10 @@ func TestElicitationNumericSortMultiSelectBoolAndPlaceholderMessage(t *testing.T
 		t.Fatalf("expected q10 boolean options, got %+v", qs[2])
 	}
 
-	var elResult acp.ElicitationResult
+	var elResult acpkit.ElicitationResult
 	step := 0
 	srv := newParityTestServer(t, func(ctx context.Context, run pluginsdk.EngineTurnRun) (pluginapi.EngineTurnResult, error) {
-		st := newTurnStreamState(ctx, run, antigravity.DefaultDialect, acp.PermissionEvalContext{})
+		st := newTurnStreamState(ctx, run, antigravity.DefaultDialect, acpkit.PermissionEvalContext{})
 		defer st.dispose()
 		elResult = st.handleElicitation(ctx, req)
 		return pluginapi.EngineTurnResult{StopReason: "done"}, nil

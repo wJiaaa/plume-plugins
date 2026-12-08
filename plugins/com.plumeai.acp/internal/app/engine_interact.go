@@ -1,5 +1,5 @@
 // engine_interact.go 实现回合内反向交互桥接：
-// 权限策略闸门→approval.request 审批卡与 elicitation/create→human.request 表单提问卡。
+// 基于 acpkit + antigravity 策略评估桥接 approval.request 审批卡与 elicitation/create 表单提问卡。
 package app
 
 import (
@@ -9,7 +9,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/acp"
+	"github.com/wJiaaa/plume-plugins/pkg/acpkit"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/antigravity"
 	"github.com/wJiaaa/plume/pkg/pluginapi"
 	"github.com/wJiaaa/plume/pkg/pluginsdk"
@@ -50,21 +50,20 @@ func (s *turnStreamState) isTurnCancelled() bool {
 	return s.ctx != nil && s.ctx.Err() != nil
 }
 
-func (s *turnStreamState) handlePermission(ctx context.Context, req acp.PermissionRequest) acp.PermissionOutcome {
+func (s *turnStreamState) handlePermission(ctx context.Context, req acpkit.PermissionRequest) acpkit.PermissionOutcome {
 	if s.isTurnCancelled() || (ctx != nil && ctx.Err() != nil) {
-		return acp.PermissionOutcome{Outcome: "cancelled"}
+		return acpkit.PermissionOutcome{Outcome: "cancelled"}
 	}
-	decision := acp.EvaluatePermission(req, s.evalCtx)
+	decision := antigravity.EvaluatePermission(req, s.evalCtx)
 	switch decision.Decision {
 	case "deny":
-		return acp.PermissionOutcome{Outcome: "cancelled"}
+		return acpkit.PermissionOutcome{Outcome: "cancelled"}
 	case "auto_approve":
-		return acp.ValidateSelectedOption(req.Options, decision.OptionID)
+		return acpkit.ValidateSelectedOption(req.Options, decision.OptionID)
 	}
 
-	warningText := extractSecurityWarningText(req)
-	isMultiChoice := decision.Reason == "interaction_permission" || decision.Reason == "chooser_request" ||
-		acp.IsChooserRequest(req.Options) || (s.evalCtx.Dialect != nil && s.evalCtx.Dialect.IsInteractionPermission(req))
+	warningText := truncateRunes(antigravity.RedactVerificationTokens(antigravity.ExtractSecurityWarningText(req)), maxSecurityWarningRunes)
+	isMultiChoice := acpkit.IsChooserRequest(req.Options) || (s.evalCtx.Dialect != nil && s.evalCtx.Dialect.IsInteractionPermission(req))
 	if isMultiChoice {
 		return s.handleInteractiveChoicePermission(ctx, req, warningText)
 	}
@@ -99,6 +98,11 @@ func (s *turnStreamState) handlePermission(ctx context.Context, req acp.Permissi
 		subject = approvalSubject(req, action, title)
 	}
 
+	risk := decision.Risk
+	if risk == "" {
+		risk = riskLevelForReason(decision.Reason)
+	}
+
 	ictx, cleanup := s.interactionContext(ctx)
 	defer cleanup()
 	res, err := s.run.Approve(ictx, pluginsdk.ApproveRequest{
@@ -106,41 +110,41 @@ func (s *turnStreamState) handlePermission(ctx context.Context, req acp.Permissi
 		Description: desc,
 		Reason:      decision.Reason,
 		Action:      action,
-		Risk:        riskLevelForReason(decision.Reason),
+		Risk:        risk,
 		AllowAlways: hasAlways,
 		Subject:     subject,
 		Details:     details,
 	})
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || s.isTurnCancelled() {
-			return acp.PermissionOutcome{Outcome: "cancelled"}
+			return acpkit.PermissionOutcome{Outcome: "cancelled"}
 		}
 		if rej, ok := findOptionByKind(req.Options, "reject_once", "reject"); ok {
-			return acp.ValidateSelectedOption(req.Options, rej.OptionID)
+			return acpkit.ValidateSelectedOption(req.Options, rej.OptionID)
 		}
-		return acp.PermissionOutcome{Outcome: "cancelled"}
+		return acpkit.PermissionOutcome{Outcome: "cancelled"}
 	}
 	if !res.Approved {
 		if s.isTurnCancelled() {
-			return acp.PermissionOutcome{Outcome: "cancelled"}
+			return acpkit.PermissionOutcome{Outcome: "cancelled"}
 		}
 		if rej, ok := findOptionByKind(req.Options, "reject_once", "reject"); ok {
-			return acp.ValidateSelectedOption(req.Options, rej.OptionID)
+			return acpkit.ValidateSelectedOption(req.Options, rej.OptionID)
 		}
-		return acp.PermissionOutcome{Outcome: "cancelled"}
+		return acpkit.PermissionOutcome{Outcome: "cancelled"}
 	}
 	if res.Always {
 		if opt, ok := findOptionByKind(req.Options, "allow_always"); ok {
-			return acp.ValidateSelectedOption(req.Options, opt.OptionID)
+			return acpkit.ValidateSelectedOption(req.Options, opt.OptionID)
 		}
 	}
 	if opt, ok := findOptionByKind(req.Options, "allow_once", "allow"); ok {
-		return acp.ValidateSelectedOption(req.Options, opt.OptionID)
+		return acpkit.ValidateSelectedOption(req.Options, opt.OptionID)
 	}
-	return acp.PermissionOutcome{Outcome: "cancelled"}
+	return acpkit.PermissionOutcome{Outcome: "cancelled"}
 }
 
-func approvalSubject(req acp.PermissionRequest, action, title string) string {
+func approvalSubject(req acpkit.PermissionRequest, action, title string) string {
 	if req.ToolCall != nil {
 		if len(req.ToolCall.Locations) > 0 && strings.TrimSpace(req.ToolCall.Locations[0].Path) != "" {
 			return truncateRunes(req.ToolCall.Locations[0].Path, 120)
@@ -157,9 +161,9 @@ func approvalSubject(req acp.PermissionRequest, action, title string) string {
 	return action
 }
 
-func (s *turnStreamState) handleInteractiveChoicePermission(ctx context.Context, req acp.PermissionRequest, warningText string) acp.PermissionOutcome {
+func (s *turnStreamState) handleInteractiveChoicePermission(ctx context.Context, req acpkit.PermissionRequest, warningText string) acpkit.PermissionOutcome {
 	if s.isTurnCancelled() || (ctx != nil && ctx.Err() != nil) {
-		return acp.PermissionOutcome{Outcome: "cancelled"}
+		return acpkit.PermissionOutcome{Outcome: "cancelled"}
 	}
 	labels := make([]string, 0, len(req.Options))
 	labelToOptionID := make(map[string]string, len(req.Options))
@@ -191,33 +195,32 @@ func (s *turnStreamState) handleInteractiveChoicePermission(ctx context.Context,
 		SelectionMode: "single",
 	})
 	if err != nil || res.Declined || res.Skipped || !res.Answered {
-		return acp.PermissionOutcome{Outcome: "cancelled"}
+		return acpkit.PermissionOutcome{Outcome: "cancelled"}
 	}
 	ans := strings.TrimSpace(res.Answer)
 	if ans == "" && len(res.Answers) > 0 {
 		ans = strings.TrimSpace(res.Answers[0])
 	}
 	if optID, ok := labelToOptionID[ans]; ok {
-		return acp.ValidateSelectedOption(req.Options, optID)
+		return acpkit.ValidateSelectedOption(req.Options, optID)
 	}
-	// 兼容直接返回 optionId 的测试或宿主实现。
-	return acp.ValidateSelectedOption(req.Options, ans)
+	return acpkit.ValidateSelectedOption(req.Options, ans)
 }
 
-func (s *turnStreamState) handleElicitation(ctx context.Context, req acp.ElicitationRequest) acp.ElicitationResult {
+func (s *turnStreamState) handleElicitation(ctx context.Context, req acpkit.ElicitationRequest) acpkit.ElicitationResult {
 	if s.isTurnCancelled() || (ctx != nil && ctx.Err() != nil) {
-		return acp.ElicitationResult{Action: "cancel"}
+		return acpkit.ElicitationResult{Action: "cancel"}
 	}
-	questions := antigravity.ParseElicitationQuestions(req)
+	questions := acpkit.ParseElicitationQuestions(req)
 	if len(questions) == 0 {
-		return acp.ElicitationResult{Action: "cancel"}
+		return acpkit.ElicitationResult{Action: "cancel"}
 	}
 	ictx, cleanup := s.interactionContext(ctx)
 	defer cleanup()
-	answers := make(map[string]antigravity.ElicitationAnswer, len(questions))
+	answers := make(map[string]acpkit.ElicitationAnswer, len(questions))
 	for _, q := range questions {
 		if s.isTurnCancelled() || ictx.Err() != nil {
-			return acp.ElicitationResult{Action: "cancel"}
+			return acpkit.ElicitationResult{Action: "cancel"}
 		}
 		prompt := q.Prompt
 		selMode := ""
@@ -237,21 +240,21 @@ func (s *turnStreamState) handleElicitation(ctx context.Context, req acp.Elicita
 			AllowSkip:        !q.Required,
 		})
 		if err != nil || s.isTurnCancelled() {
-			return acp.ElicitationResult{Action: "cancel"}
+			return acpkit.ElicitationResult{Action: "cancel"}
 		}
 		if res.Skipped {
 			if !q.Required {
 				continue
 			}
-			return acp.ElicitationResult{Action: "decline"}
+			return acpkit.ElicitationResult{Action: "decline"}
 		}
 		if res.Declined || !res.Answered {
-			return acp.ElicitationResult{Action: "decline"}
+			return acpkit.ElicitationResult{Action: "decline"}
 		}
 		if q.MultiSelect && len(res.Answers) > 0 {
 			ans := buildMultiSelectFromAnswers(q, res.Answers)
 			if q.MinItems > 0 && len(ans.Choices) < q.MinItems && strings.TrimSpace(ans.Custom) == "" {
-				return acp.ElicitationResult{Action: "decline"}
+				return acpkit.ElicitationResult{Action: "decline"}
 			}
 			answers[q.ID] = ans
 			continue
@@ -266,31 +269,31 @@ func (s *turnStreamState) handleElicitation(ctx context.Context, req acp.Elicita
 		if q.MultiSelect {
 			ans := parseMultiSelectElicitationAnswer(q, val)
 			if q.MinItems > 0 && len(ans.Choices) < q.MinItems && strings.TrimSpace(ans.Custom) == "" {
-				return acp.ElicitationResult{Action: "decline"}
+				return acpkit.ElicitationResult{Action: "decline"}
 			}
 			answers[q.ID] = ans
 			continue
 		}
 		if q.Type == "boolean" {
-			answers[q.ID] = antigravity.ElicitationAnswer{Choice: normalizeBoolChoice(val)}
+			answers[q.ID] = acpkit.ElicitationAnswer{Choice: normalizeBoolChoice(val)}
 			continue
 		}
 		if canonical, ok := q.ResolveChoiceValue(val); ok {
-			answers[q.ID] = antigravity.ElicitationAnswer{Choice: canonical}
+			answers[q.ID] = acpkit.ElicitationAnswer{Choice: canonical}
 		} else {
 			if q.MinLength > 0 && len([]rune(val)) < q.MinLength {
-				return acp.ElicitationResult{Action: "decline"}
+				return acpkit.ElicitationResult{Action: "decline"}
 			}
-			answers[q.ID] = antigravity.ElicitationAnswer{Custom: val}
+			answers[q.ID] = acpkit.ElicitationAnswer{Custom: val}
 		}
 	}
-	return acp.ElicitationResult{
+	return acpkit.ElicitationResult{
 		Action:  "accept",
-		Content: antigravity.BuildElicitationContent(questions, answers),
+		Content: acpkit.BuildElicitationContent(questions, answers),
 	}
 }
 
-func buildMultiSelectFromAnswers(q antigravity.ElicitationQuestion, rawAnswers []string) antigravity.ElicitationAnswer {
+func buildMultiSelectFromAnswers(q acpkit.ElicitationQuestion, rawAnswers []string) acpkit.ElicitationAnswer {
 	var choices, customs []string
 	seen := map[string]bool{}
 	for _, item := range rawAnswers {
@@ -310,15 +313,15 @@ func buildMultiSelectFromAnswers(q antigravity.ElicitationQuestion, rawAnswers [
 	if q.MaxItems > 0 && len(choices) > q.MaxItems {
 		choices = choices[:q.MaxItems]
 	}
-	return antigravity.ElicitationAnswer{
+	return acpkit.ElicitationAnswer{
 		Choices: choices,
 		Custom:  strings.Join(customs, ", "),
 	}
 }
 
-func parseMultiSelectElicitationAnswer(q antigravity.ElicitationQuestion, raw string) antigravity.ElicitationAnswer {
+func parseMultiSelectElicitationAnswer(q acpkit.ElicitationQuestion, raw string) acpkit.ElicitationAnswer {
 	if canonical, ok := q.ResolveChoiceValue(raw); ok {
-		return antigravity.ElicitationAnswer{Choices: []string{canonical}}
+		return acpkit.ElicitationAnswer{Choices: []string{canonical}}
 	}
 	var choices, customs []string
 	seen := map[string]bool{}
@@ -335,7 +338,7 @@ func parseMultiSelectElicitationAnswer(q antigravity.ElicitationQuestion, raw st
 	if q.MaxItems > 0 && len(choices) > q.MaxItems {
 		choices = choices[:q.MaxItems]
 	}
-	return antigravity.ElicitationAnswer{
+	return acpkit.ElicitationAnswer{
 		Choices: choices,
 		Custom:  strings.Join(customs, ", "),
 	}
@@ -364,7 +367,7 @@ func normalizeBoolChoice(val string) string {
 	}
 }
 
-func (s *turnStreamState) handlePlanUpdate(upd acp.RawSessionUpdate, removed bool) {
+func (s *turnStreamState) handlePlanUpdate(upd acpkit.RawSessionUpdate, removed bool) {
 	var todos []map[string]any
 	if removed {
 		todos = []map[string]any{}

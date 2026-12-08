@@ -10,7 +10,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/acp"
+	"github.com/wJiaaa/plume-plugins/pkg/acpkit"
+	"github.com/wJiaaa/plume-plugins/pkg/enginekit"
 	"github.com/wJiaaa/plume/pkg/pluginsdk"
 )
 
@@ -40,27 +41,26 @@ type DiscoveredModel struct {
 
 // DiscoveredCatalog 描述可按 CLI 指纹持久化的模型与斜杠命令目录快照。
 type DiscoveredCatalog struct {
-	SchemaVersion  int                `json:"schemaVersion"`
-	Fingerprint    string             `json:"fingerprint"`
-	Version        string             `json:"version"`
-	Models         []DiscoveredModel  `json:"models"`
-	DefaultModelID string             `json:"defaultModelId,omitempty"`
-	Commands       []acp.SlashCommand `json:"commands"`
-	FetchedAtMs    int64              `json:"fetchedAtMs"`
+	SchemaVersion  int                   `json:"schemaVersion"`
+	Fingerprint    string                `json:"fingerprint"`
+	Version        string                `json:"version"`
+	Models         []DiscoveredModel     `json:"models"`
+	DefaultModelID string                `json:"defaultModelId,omitempty"`
+	Commands       []acpkit.SlashCommand `json:"commands"`
+	FetchedAtMs    int64                 `json:"fetchedAtMs"`
 }
 
 // DiscoverModelsOptions 配置模型目录探测参数。
 type DiscoverModelsOptions struct {
-	Bridge          acp.StdioBridge
-	Store           StoreBridge
-	OverridePath    string
-	SourceGeminiDir string
-	Force           bool
-	VersionResult   *VersionCheckResult
-	ClientName      string
-	ClientVersion   string
-	CommandsWait    time.Duration
-	UsageWait       time.Duration
+	Bridge        enginekit.StdioBridge
+	Store         StoreBridge
+	OverridePath  string
+	Force         bool
+	VersionResult *VersionCheckResult
+	ClientName    string
+	ClientVersion string
+	CommandsWait  time.Duration
+	UsageWait     time.Duration
 }
 
 // DiscoverModelsResult 表示模型目录探测的最终输出。
@@ -70,7 +70,8 @@ type DiscoverModelsResult struct {
 	FromCache bool
 }
 
-// DiscoverModels 优先命中指纹缓存；缓存失效或 force=true 时拉起只读隔离 agy 探测全部模型、思考档位、窗口与斜杠命令。
+// DiscoverModels 优先命中指纹缓存；缓存失效或 Force=true 时拉起只读隔离 agy 探测全部模型、思考档位、窗口与斜杠命令。
+// 报错或空模型列表绝不写入正缓存，且所有真实错误原样返回。
 func DiscoverModels(ctx context.Context, opts DiscoverModelsOptions) (DiscoverModelsResult, error) {
 	if opts.Bridge == nil {
 		return DiscoverModelsResult{}, errors.New("DiscoverModels requires Bridge")
@@ -99,12 +100,12 @@ func DiscoverModels(ctx context.Context, opts DiscoverModelsOptions) (DiscoverMo
 		return DiscoverModelsResult{CLI: cli}, errors.New(msg)
 	}
 
-	cat, err := runLiveDiscovery(ctx, opts, cli)
+	cat, err := DiscoverModelsLive(ctx, opts, cli)
 	if err != nil {
 		return DiscoverModelsResult{CLI: cli}, err
 	}
-	if opts.Store != nil {
-		// 缓存持久化失败不阻断本次探测返回。
+	if opts.Store != nil && len(cat.Models) > 0 {
+		// 仅非空模型目录写入缓存；缓存持久化失败不阻断本次探测返回。
 		_ = opts.Store.Set(ctx, CatalogCacheStoreKey, cat)
 	}
 	return DiscoverModelsResult{Catalog: cat, CLI: cli, FromCache: false}, nil
@@ -146,7 +147,11 @@ func tryLoadCachedCatalog(ctx context.Context, opts DiscoverModelsOptions) (Disc
 	return DiscoverModelsResult{Catalog: cached, CLI: cli, FromCache: true}, true
 }
 
-func runLiveDiscovery(ctx context.Context, opts DiscoverModelsOptions, cli VersionCheckResult) (DiscoveredCatalog, error) {
+// DiscoverModelsLive 强制拉起隔离临时 agy 子进程执行实时模型、思考档位、上下文窗口与斜杠命令探测。
+func DiscoverModelsLive(ctx context.Context, opts DiscoverModelsOptions, cli VersionCheckResult) (DiscoveredCatalog, error) {
+	if opts.Bridge == nil {
+		return DiscoveredCatalog{}, errors.New("DiscoverModelsLive requires Bridge")
+	}
 	commandsWait := opts.CommandsWait
 	if commandsWait <= 0 {
 		commandsWait = DefaultCommandsWait
@@ -156,12 +161,12 @@ func runLiveDiscovery(ctx context.Context, opts DiscoverModelsOptions, cli Versi
 		usageWait = DefaultUsageWait
 	}
 	spec := BuildIsolatedProbeLaunchSpec(opts.OverridePath)
-	spawned, err := acp.SpawnWithLaunchSpec(ctx, opts.Bridge, spec)
+	spawned, err := opts.Bridge.Spawn(ctx, spec.ToSpawnRequest())
 	if err != nil {
 		return DiscoveredCatalog{}, err
 	}
 
-	var rpc *acp.RPCClient
+	var rpc *acpkit.RPCClient
 	defer func() {
 		if rpc != nil {
 			rpc.Dispose("discovery_done", nil)
@@ -172,7 +177,7 @@ func runLiveDiscovery(ctx context.Context, opts DiscoverModelsOptions, cli Versi
 		kcancel()
 	}()
 
-	rpc, err = acp.NewRPCClient(acp.RPCClientOptions{
+	rpc, err = acpkit.NewRPCClient(acpkit.RPCClientOptions{
 		Bridge:         opts.Bridge,
 		ProcID:         spawned.ProcID,
 		DefaultTimeout: 20 * time.Second,
@@ -183,62 +188,67 @@ func runLiveDiscovery(ctx context.Context, opts DiscoverModelsOptions, cli Versi
 
 	var (
 		mu            sync.Mutex
-		commands      []acp.SlashCommand
+		commands      []acpkit.SlashCommand
 		gotCommands   bool
 		commandsCh    = make(chan struct{})
 		commandsOnce  sync.Once
 		lastUsageSize int
 		usageSeq      int
 		usageNotify   = make(chan int, 16)
-		latestCfgOpts []acp.ConfigOption
+		latestCfgOpts []acpkit.ConfigOption
 	)
-	conn, err := acp.NewConnection(rpc, DefaultDialect, acp.ConnectionHandlers{
-		OnSessionUpdate: func(_ string, upd acp.RawSessionUpdate) {
-			switch firstString(upd, "sessionUpdate", "type") {
-			case "available_commands_update":
-				parsed := ParseSlashCommands(upd["availableCommands"])
-				mu.Lock()
-				commands = parsed
-				gotCommands = true
-				mu.Unlock()
-				commandsOnce.Do(func() { close(commandsCh) })
-			case "usage_update":
-				if sz, ok := finitePosInt(upd["size"]); ok {
+	conn, err := acpkit.NewConnection(acpkit.ConnectionOptions{
+		RPC:        rpc,
+		Dialect:    DefaultDialect,
+		ClientInfo: acpkit.ClientInfo{Name: opts.ClientName, Version: opts.ClientVersion},
+		Handlers: acpkit.ConnectionHandlers{
+			OnSessionUpdate: func(_ string, upd acpkit.RawSessionUpdate) {
+				switch firstString(upd, "sessionUpdate", "type") {
+				case "available_commands_update":
+					parsed := ParseSlashCommands(upd["availableCommands"])
 					mu.Lock()
-					lastUsageSize = sz
-					usageSeq++
-					seq := usageSeq
+					commands = parsed
+					gotCommands = true
 					mu.Unlock()
-					select {
-					case usageNotify <- seq:
-					default:
+					commandsOnce.Do(func() { close(commandsCh) })
+				case "usage_update":
+					if sz, ok := finitePosInt(upd["size"]); ok {
+						mu.Lock()
+						lastUsageSize = sz
+						usageSeq++
+						seq := usageSeq
+						mu.Unlock()
+						select {
+						case usageNotify <- seq:
+						default:
+						}
 					}
-				}
-			case "config_option_update":
-				if rawOpts, ok := upd["configOptions"]; ok {
-					if b, err := json.Marshal(rawOpts); err == nil {
-						var parsed []acp.ConfigOption
-						if json.Unmarshal(b, &parsed) == nil && len(parsed) > 0 {
-							mu.Lock()
-							latestCfgOpts = parsed
-							mu.Unlock()
+				case "config_option_update":
+					if rawOpts, ok := upd["configOptions"]; ok {
+						if b, err := json.Marshal(rawOpts); err == nil {
+							var parsed []acpkit.ConfigOption
+							if json.Unmarshal(b, &parsed) == nil && len(parsed) > 0 {
+								mu.Lock()
+								latestCfgOpts = parsed
+								mu.Unlock()
+							}
 						}
 					}
 				}
-			}
+			},
 		},
 	})
 	if err != nil {
 		return DiscoveredCatalog{}, err
 	}
 
-	if _, err := conn.Initialize(ctx, opts.ClientName, opts.ClientVersion, 20*time.Second); err != nil {
+	if _, err := conn.Initialize(ctx, 20*time.Second); err != nil {
 		return DiscoveredCatalog{}, err
 	}
 	sessStart := time.Now()
-	sessRes, err := conn.SessionNew(ctx, acp.SessionNewParams{
+	sessRes, err := conn.SessionNew(ctx, acpkit.SessionNewParams{
 		CWD:        spawned.ResolvedCWD,
-		MCPServers: []acp.HTTPMCPServer{},
+		MCPServers: []acpkit.HTTPMCPServer{},
 	}, 20*time.Second)
 	if err != nil {
 		return DiscoveredCatalog{}, err

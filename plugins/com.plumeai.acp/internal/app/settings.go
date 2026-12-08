@@ -12,7 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/acp"
+	"github.com/wJiaaa/plume-plugins/pkg/enginekit"
 	"github.com/wJiaaa/plume/pkg/pluginapi"
 	"github.com/wJiaaa/plume/pkg/pluginsdk"
 )
@@ -329,7 +329,7 @@ func ComputeSafeAllowWriteDirs(canonicalCWD string, blockedRoots []string) []str
 	if canonicalCWD == "" || isRootOrHome(canonicalCWD) {
 		return nil
 	}
-	if acp.IsSensitivePath(canonicalCWD, blockedRoots) {
+	if sens, _ := enginekit.IsSensitivePath(canonicalCWD, blockedRoots); sens {
 		return nil
 	}
 	return []string{canonicalCWD}
@@ -350,23 +350,9 @@ func BuildProfileKey(settings NormalizedSettings, canonicalCWD string, readOnly 
 	return fmt.Sprintf("agy|%s|%s|%s", strings.TrimSpace(settings.OverridePath), sandbox, scope)
 }
 
-// MergeBlockedRoots 合并用户配置的敏感目录与宿主 resolve 下发的受保护目录。
+// MergeBlockedRoots 委托 enginekit.MergeBlockedRoots 合并用户敏感目录与宿主受保护目录。
 func MergeBlockedRoots(userRoots, protectedDirs []string) []string {
-	if len(userRoots) == 0 && len(protectedDirs) == 0 {
-		return nil
-	}
-	seen := make(map[string]bool, len(userRoots)+len(protectedDirs))
-	out := make([]string, 0, len(userRoots)+len(protectedDirs))
-	for _, list := range [][]string{userRoots, protectedDirs} {
-		for _, item := range list {
-			t := strings.TrimSpace(item)
-			if t != "" && !seen[t] {
-				seen[t] = true
-				out = append(out, t)
-			}
-		}
-	}
-	return out
+	return enginekit.MergeBlockedRoots(userRoots, protectedDirs)
 }
 
 func isWinDrivePrefix(p string) bool {

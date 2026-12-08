@@ -1,5 +1,5 @@
 // ui_handlers.go 实现纯 Go 原生 UI（native_settings 与 rail_meter）的挂载、卸载、
-// 动作交互处理与手动配额查询调度。
+// 动作交互处理与纯手动配额查询调度（零后台自动轮询、零回合末自动刷配额）。
 package app
 
 import (
@@ -16,6 +16,7 @@ import (
 )
 
 func (p *Plugin) handleUIMount(ctx context.Context, req pluginapi.UIMountRequest, host *pluginsdk.Host) error {
+	p.bindHost(host)
 	p.hydrateUsageFromStore(ctx, host)
 
 	isSettings := req.SlotID == ui.SettingsSlotID || req.Kind == pluginapi.UISlotNativeSettings
@@ -38,7 +39,6 @@ func (p *Plugin) handleUIMount(ctx context.Context, req pluginapi.UIMountRequest
 		if err := p.publishNativeSettings(ctx, host); err != nil {
 			return err
 		}
-		p.ensureUsageAutoSync(host)
 		p.probeCLIAsync(host, settings.OverridePath)
 		return nil
 	}
@@ -60,7 +60,6 @@ func (p *Plugin) handleUIMount(ctx context.Context, req pluginapi.UIMountRequest
 		if err := p.publishRailMeter(host); err != nil {
 			return err
 		}
-		p.ensureUsageAutoSync(host)
 		p.probeCLIAsync(host, settings.OverridePath)
 		return nil
 	}
@@ -74,11 +73,8 @@ func (p *Plugin) probeCLIAsync(host *pluginsdk.Host, overridePath string) {
 	go func() {
 		probeCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
-		cli, err := p.checkCLIVersion(probeCtx, host, overridePath, false)
+		_, _ = p.checkCLIVersion(probeCtx, host, overridePath, false)
 		p.publishAllMountedUI(probeCtx, host)
-		if err == nil && cli.Found && cli.Supported {
-			p.kickUsageAutoSync(host)
-		}
 	}()
 }
 
@@ -90,15 +86,12 @@ func (p *Plugin) handleUIUnmount(_ context.Context, body pluginapi.UIUnmountBody
 	if body.SurfaceID == p.railMeterUI.surfaceID || body.SurfaceID == ui.RailMeterSlotID {
 		p.railMeterUI.mounted = false
 	}
-	noneMounted := !p.settingsUI.mounted && !p.railMeterUI.mounted
 	p.mu.Unlock()
-	if noneMounted {
-		p.stopUsageAutoSync()
-	}
 	return nil
 }
 
 func (p *Plugin) handleUIAction(ctx context.Context, req pluginapi.UIActionRequest, host *pluginsdk.Host) error {
+	p.bindHost(host)
 	values := decodeActionValues(req.Payload)
 
 	switch req.ActionID {
@@ -116,7 +109,6 @@ func (p *Plugin) handleUIAction(ctx context.Context, req pluginapi.UIActionReque
 		p.recheckRunning = true
 		p.usageCircuitOpen = false
 		p.usageCircuitMsg = ""
-		p.resetUsageAutoSyncGateLocked()
 		p.formError = ""
 		p.formSuccess = ""
 		p.mu.Unlock()
@@ -131,11 +123,8 @@ func (p *Plugin) handleUIAction(ctx context.Context, req pluginapi.UIActionReque
 			if host != nil {
 				quota.ResetUsageCircuitState(bgCtx, newHostStoreAdapter(host))
 			}
-			cli, err := p.checkCLIVersion(bgCtx, host, settings.OverridePath, true)
+			_, _ = p.checkCLIVersion(bgCtx, host, settings.OverridePath, true)
 			p.publishAllMountedUI(bgCtx, host)
-			if err == nil && cli.Found && cli.Supported {
-				p.kickUsageAutoSync(host)
-			}
 		}()
 		return nil
 
@@ -231,14 +220,13 @@ func (p *Plugin) triggerManualUsageQueryAsync(ctx context.Context, host *plugins
 	}
 	p.usageLoading = true
 	p.usageError = ""
-	p.resetUsageAutoSyncGateLocked()
 	p.mu.Unlock()
 	p.publishAllMountedUI(ctx, host)
 
 	go func() {
 		bgCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		p.runUsageQueryBody(bgCtx, host, true)
+		p.runManualUsageQueryBody(bgCtx, host)
 	}()
 }
 
@@ -251,51 +239,59 @@ func (p *Plugin) executeManualUsageQuery(ctx context.Context, host *pluginsdk.Ho
 	}
 	p.usageLoading = true
 	p.usageError = ""
-	p.resetUsageAutoSyncGateLocked()
 	p.mu.Unlock()
 	p.publishAllMountedUI(ctx, host)
-	return p.runUsageQueryBody(ctx, host, true)
+	return p.runManualUsageQueryBody(ctx, host)
 }
 
-func (p *Plugin) runUsageQueryBody(ctx context.Context, host *pluginsdk.Host, explicit bool) quota.UsageResult {
+func (p *Plugin) runManualUsageQueryBody(ctx context.Context, host *pluginsdk.Host) quota.UsageResult {
+	p.bindHost(host)
 	settings := p.getSettings(ctx, host)
 	cli, cliErr := p.checkCLIVersion(ctx, host, settings.OverridePath, false)
-	if !explicit && (cliErr != nil || !cli.Found || !cli.Supported || ctx.Err() != nil) {
-		p.mu.Lock()
-		p.usageLoading = false
-		p.mu.Unlock()
-		return quota.UsageResult{}
-	}
 	var cliVersion, cliFingerprint string
 	if cliErr == nil && cli.Found {
 		cliVersion = cli.Version
 		cliFingerprint = cli.Fingerprint
 	}
 	res := quota.QueryUsageManual(ctx, quota.QueryUsageOptions{
-		Bridge:       newHostStdioAdapter(host),
+		Bridge:       p.bridge,
 		Store:        newHostStoreAdapter(host),
 		OverridePath: settings.OverridePath,
 		CLIVersion:   cliVersion,
 		Fingerprint:  cliFingerprint,
 		Timeout:      p.opts.UsageTimeout,
 	})
-	if !explicit && ctx.Err() != nil {
-		p.mu.Lock()
-		p.usageLoading = false
-		p.mu.Unlock()
-		return quota.UsageResult{}
-	}
 
 	p.mu.Lock()
-	p.applyUsageResultLocked(res, p.now())
+	p.applyUsageResultLocked(res)
 	p.mu.Unlock()
 
-	if res.OK && res.Snapshot != nil {
+	if res.OK && res.Snapshot != nil && host != nil {
 		// 快照持久化失败不阻断界面展示。
 		_ = host.Store().Set(ctx, StoreKeyUsageSnapshot, res.Snapshot)
 	}
 	p.publishAllMountedUI(ctx, host)
 	return res
+}
+
+func (p *Plugin) applyUsageResultLocked(res quota.UsageResult) {
+	p.usageLoading = false
+	if res.CircuitBroken {
+		p.usageCircuitOpen = true
+		p.usageCircuitMsg = res.CircuitReason
+		p.usageError = ""
+		return
+	}
+	if res.OK && res.Snapshot != nil {
+		cp := *res.Snapshot
+		p.lastUsage = &cp
+		p.hadActiveMeter = true
+		p.usageError = ""
+		return
+	}
+	if res.Error != "" {
+		p.usageError = res.Error
+	}
 }
 
 func (p *Plugin) hydrateUsageFromStore(ctx context.Context, host *pluginsdk.Host) {

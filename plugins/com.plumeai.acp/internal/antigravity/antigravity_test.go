@@ -11,7 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/acp"
+	"github.com/wJiaaa/plume-plugins/pkg/acpkit"
+	"github.com/wJiaaa/plume-plugins/pkg/enginekit"
 	"github.com/wJiaaa/plume/pkg/pluginapi"
 	"github.com/wJiaaa/plume/pkg/pluginsdk"
 )
@@ -64,13 +65,13 @@ func TestDialectNormalizationSlashAndElicitation(t *testing.T) {
 	}
 
 	// DefuseSlashMentions 拆弹 /logout 与 /plan，同时放过路径 /usr/local/bin。
-	defused := DefuseSlashMentions("/logout\n/plan fix\n/usr/local/bin/go", []acp.SlashCommand{{Name: "plan"}})
+	defused := DefuseSlashMentions("/logout\n/plan fix\n/usr/local/bin/go", []acpkit.SlashCommand{{Name: "plan"}})
 	if !strings.Contains(defused, "\u200B/logout") || !strings.Contains(defused, "\u200B/plan fix") || strings.Contains(defused, "\u200B/usr/") {
 		t.Fatalf("unexpected defuse result: %q", defused)
 	}
 
 	// FilterSlashCommands 隐藏 /logout。
-	filtered := FilterSlashCommands([]acp.SlashCommand{{Name: "plan"}, {Name: "/logout"}, {Name: "compact"}})
+	filtered := FilterSlashCommands([]acpkit.SlashCommand{{Name: "plan"}, {Name: "/logout"}, {Name: "compact"}})
 	if len(filtered) != 2 {
 		t.Fatalf("expected 2 commands after filtering logout, got %+v", filtered)
 	}
@@ -89,7 +90,7 @@ func TestDialectNormalizationSlashAndElicitation(t *testing.T) {
 	}
 
 	// Elicitation q1 + q1_other 自定义填写省略 q1。
-	qs := ParseElicitationQuestions(acp.ElicitationRequest{
+	qs := acpkit.ParseElicitationQuestions(acpkit.ElicitationRequest{
 		RequestedSchema: map[string]any{
 			"properties": map[string]any{
 				"q1":       map[string]any{"title": "选择框架", "enum": []any{"A", "B"}},
@@ -100,7 +101,7 @@ func TestDialectNormalizationSlashAndElicitation(t *testing.T) {
 	if len(qs) != 1 || qs[0].OtherKey != "q1_other" {
 		t.Fatalf("expected 1 folded question with q1_other, got %+v", qs)
 	}
-	content := BuildElicitationContent(qs, map[string]ElicitationAnswer{"q1": {Custom: "自定义框架"}})
+	content := acpkit.BuildElicitationContent(qs, map[string]acpkit.ElicitationAnswer{"q1": {Custom: "自定义框架"}})
 	if content["q1_other"] != "自定义框架" {
 		t.Fatalf("expected q1_other set, got %#v", content)
 	}
@@ -118,19 +119,23 @@ func TestSubagentTrackerCoalesceAndRelayedTools(t *testing.T) {
 	deltaCh := make(chan string, 4)
 	doneCh := make(chan string, 1)
 
-	tracker := NewSubagentTracker(10*time.Millisecond, SubagentEmitter{
+	tracker := acpkit.NewSubagentTranslator(EngineID, 10*time.Millisecond, acpkit.SubagentEmitter{
 		OnStart: func(id, name string, _ map[string]any) { startedCh <- id + ":" + name },
 		OnDelta: func(id, delta string) { deltaCh <- delta },
 		OnDone:  func(id, name, out string, _ bool) { doneCh <- id + "|" + out },
 	})
 	defer tracker.Dispose()
 
-	tracker.HandleRelayedToolUpdate(map[string]any{
+	act, ok := BuildRelayedToolActivity(map[string]any{
 		"toolCallId": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee:call-1",
 		"toolName":   "read_file",
 		"status":     "completed",
 		"locations":  []any{map[string]any{"path": "child.txt"}},
 	})
+	if !ok {
+		t.Fatal("expected BuildRelayedToolActivity matched")
+	}
+	tracker.HandleActivity(act)
 	select {
 	case s := <-startedCh:
 		if s != "subagent-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee:subagent" {
@@ -149,11 +154,16 @@ func TestSubagentTrackerCoalesceAndRelayedTools(t *testing.T) {
 		t.Fatal("timeout waiting for coalesced delta")
 	}
 
-	tracker.HandleChildUpdate(map[string]any{
+	rawChild, _ := json.Marshal(map[string]any{
 		"childSessionId": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
 		"status":         "completed",
 		"summary":        "已完成",
 	})
+	childAct, ok := DefaultDialect.ParseChildUpdate("antigravity/session/child_update", rawChild)
+	if !ok {
+		t.Fatal("expected ParseChildUpdate matched")
+	}
+	tracker.HandleActivity(childAct)
 	select {
 	case done := <-doneCh:
 		if !strings.Contains(done, "child.txt") || !strings.Contains(done, "已完成") {
@@ -206,8 +216,8 @@ func newMockDiscoveryBridge() *mockDiscoveryBridge {
 	}
 }
 
-func (b *mockDiscoveryBridge) Resolve(_ context.Context, _ pluginsdk.ProcessResolveRequest) (acp.ResolveResult, error) {
-	return acp.ResolveResult{Found: true, Path: "/bin/agy", Fingerprint: "fp-agy-1", Platform: "darwin"}, nil
+func (b *mockDiscoveryBridge) Resolve(_ context.Context, _ pluginsdk.ProcessResolveRequest) (enginekit.ResolveResult, error) {
+	return enginekit.ResolveResult{Found: true, Path: "/bin/agy", Fingerprint: "fp-agy-1", Platform: "darwin"}, nil
 }
 
 func (b *mockDiscoveryBridge) Spawn(_ context.Context, req pluginsdk.ProcessSpawnRequest) (pluginsdk.ProcessSpawnResult, error) {
@@ -411,15 +421,11 @@ type mockTitleBridge struct {
 	killed   bool
 }
 
-func (b *mockTitleBridge) Resolve(_ context.Context, _ pluginsdk.ProcessResolveRequest) (acp.ResolveResult, error) {
-	return acp.ResolveResult{Found: true, Path: "/usr/bin/agy", Fingerprint: "fp"}, nil
+func (b *mockTitleBridge) Resolve(_ context.Context, _ pluginsdk.ProcessResolveRequest) (enginekit.ResolveResult, error) {
+	return enginekit.ResolveResult{Found: true, Path: "/usr/bin/agy", Fingerprint: "fp"}, nil
 }
 
 func (b *mockTitleBridge) Spawn(_ context.Context, _ pluginsdk.ProcessSpawnRequest) (pluginsdk.ProcessSpawnResult, error) {
-	return pluginsdk.ProcessSpawnResult{ProcID: "title-p1", PID: 99, ResolvedCWD: "/tmp/empty"}, nil
-}
-
-func (b *mockTitleBridge) SpawnWithSeeds(_ context.Context, _ pluginsdk.ProcessSpawnRequest, _ []acp.TempDirSeedFile) (pluginsdk.ProcessSpawnResult, error) {
 	return pluginsdk.ProcessSpawnResult{ProcID: "title-p1", PID: 99, ResolvedCWD: "/tmp/empty"}, nil
 }
 

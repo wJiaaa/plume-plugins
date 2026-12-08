@@ -1,16 +1,16 @@
-// native_settings.go 构建 Antigravity 原生设置页（SlotNativeSettings），
-// 负责设置页顶层文档拼装、顶部 3-KPI 摘要与告警，以及「配额与模型」标签页的配额区块。
+// native_settings.go 将 Antigravity 插件状态映射为 enginekit.NativeSettingsSpec 并构建原生设置页文档。
 package ui
 
 import (
 	"fmt"
-	"math"
 	"strings"
 	"time"
 
-	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/acp"
+	"github.com/wJiaaa/plume-plugins/pkg/acpkit"
+	"github.com/wJiaaa/plume-plugins/pkg/enginekit"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/antigravity"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/quota"
+	"github.com/wJiaaa/plume/pkg/pluginapi"
 	"github.com/wJiaaa/plume/pkg/uischema"
 )
 
@@ -55,7 +55,7 @@ type NativeSettingsState struct {
 	UsageError       string
 	UsageLoading     bool
 	Models           []antigravity.DiscoveredModel
-	Commands         []acp.SlashCommand
+	Commands         []acpkit.SlashCommand
 	ModelsFromCache  bool
 	ModelsCachedAtMs int64
 	ModelsError      string
@@ -66,7 +66,7 @@ type NativeSettingsState struct {
 	Now              time.Time
 }
 
-// BuildNativeSettingsDocument 构建并通过所有长度、节点数、控件数与合法性约束的 native_settings 文档。
+// BuildNativeSettingsDocument 委托 enginekit.BuildNativeSettingsDocument 构建符合 uischema v2 契约的原生设置页文档。
 func BuildNativeSettingsDocument(st NativeSettingsState) uischema.Document {
 	m := messagesFor(st.Locale)
 	now := st.Now
@@ -74,293 +74,283 @@ func BuildNativeSettingsDocument(st NativeSettingsState) uischema.Document {
 		now = time.Now()
 	}
 
-	nodes := make([]uischema.Node, 0, 56)
-	nodes = append(nodes, buildPreambleSection(m, st)...)
-	nodes = append(nodes, buildPreferencesTab(m, st)...)
-	nodes = append(nodes, buildQuotaAndModelsTab(m, st, now)...)
-	nodes = append(nodes, buildDiagnosticsTab(m, st)...)
+	var fetchedAt time.Time
+	var quotaWins []enginekit.QuotaWindow
+	if st.UsageSnapshot != nil {
+		if st.UsageSnapshot.FetchedAtMs > 0 {
+			fetchedAt = time.UnixMilli(st.UsageSnapshot.FetchedAtMs)
+		}
+		quotaWins = make([]enginekit.QuotaWindow, 0, len(st.UsageSnapshot.Windows))
+		for _, w := range st.UsageSnapshot.Windows {
+			lbl := localizeWindowLabel(m, w, m.quotaWindowFallback)
+			group := localizeGroupName(m, w.Group)
+			quotaWins = append(quotaWins, enginekit.QuotaWindow{
+				Group:            group,
+				Label:            lbl,
+				RemainingPercent: w.RemainingPercent,
+				WindowHours:      w.WindowHours,
+				ResetAt:          parseResetTime(w.ResetAt),
+				Tooltip:          formatResetTooltip(st.Locale, w, now),
+			})
+		}
+	}
 
-	return uischema.Document{
-		SchemaVersion: uischema.SchemaVersion,
-		Slot:          uischema.SlotNativeSettings,
-		ID:            SettingsSlotID,
-		Title:         "Antigravity (ACP)",
-		Subtitle:      sanitizeTooltip(m.settingsSubtitle),
-		Icon:          "gemini",
-		Priority:      20,
-		Nodes:         nodes,
+	models := make([]pluginapi.EngineModel, 0, len(st.Models))
+	for _, mod := range st.Models {
+		opts := make([]pluginapi.EngineThinkingOption, 0, len(mod.ThinkingOptions))
+		for _, t := range mod.ThinkingOptions {
+			opts = append(opts, pluginapi.EngineThinkingOption{
+				ID:        t,
+				Label:     t,
+				IsDefault: t == mod.DefaultThinking,
+			})
+		}
+		models = append(models, pluginapi.EngineModel{
+			EngineID:         antigravity.EngineID,
+			ModelID:          mod.ID,
+			Name:             mod.Name,
+			ContextWindow:    mod.ContextWindow,
+			SupportsThinking: len(opts) > 0,
+			ThinkingOptions:  opts,
+			SupportsImages:   mod.SupportsVision,
+		})
+	}
+
+	return enginekit.BuildNativeSettingsDocument(enginekit.NativeSettingsSpec{
+		SlotID:           SettingsSlotID,
+		Title:            "Antigravity (ACP)",
+		Subtitle:         m.settingsSubtitle,
+		Icon:             "gemini",
+		Priority:         20,
+		Locale:           st.Locale,
+		Now:              now,
+		KPIs:             buildSettingsKPIs(m, st),
+		Alerts:           buildSettingsAlerts(m, st),
+		TopActionID:      ActionRecheck,
+		TopActionLabel:   m.btnRecheck,
+		TopActionTooltip: m.btnRecheckTip,
+		PreferenceNodes:  buildPreferenceNodes(m, st),
+		SaveActionID:     ActionSaveSettings,
+		FormError:        st.FormError,
+		FormSuccess:      st.FormSuccess,
+		Quota: &enginekit.QuotaSectionSpec{
+			ActionID:      ActionQueryUsage,
+			Loading:       st.UsageLoading,
+			Disabled:      !st.CLI.Supported,
+			CircuitOpen:   st.UsageCircuitOpen,
+			CircuitReason: st.UsageCircuitMsg,
+			Error:         st.UsageError,
+			FetchedAt:     fetchedAt,
+			Windows:       quotaWins,
+			MaxWindows:    maxDisplayUsageWindows,
+		},
+		Models:          models,
+		ModelsFromCache: st.ModelsFromCache,
+		ModelsLoading:   st.ModelsLoading,
+		ModelsDisabled:  !st.CLI.Supported,
+		ModelsError:     st.ModelsError,
+		RefreshActionID: ActionRefreshModels,
+		MaxModelsShown:  maxDisplayModels,
+		Diagnostics:     buildDiagnosticItems(m, st),
+		DiagnosticsHelp: &enginekit.CalloutSpec{
+			Title: m.diagLoginTitle,
+			Text:  fmt.Sprintf(m.diagLoginTextFmt, antigravity.AgyLoginCommand),
+			Tone:  uischema.ToneInfo,
+		},
+	})
+}
+
+func buildSettingsKPIs(m uiMessages, st NativeSettingsState) []enginekit.KPISpec {
+	cliVal := m.kpiCLINotFound
+	cliTone := uischema.ToneDanger
+	if st.CLI.Found {
+		ver := strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(st.CLI.Version), "v"), "V")
+		switch {
+		case ver != "":
+			cliVal = "v" + ver
+		case st.CLI.Supported:
+			cliVal = m.kpiCLIReady
+		default:
+			cliVal = m.kpiCLIOld
+		}
+		if !st.CLI.Supported || strings.TrimSpace(st.AuthWarning) != "" {
+			cliTone = uischema.ToneWarning
+		} else {
+			cliTone = uischema.ToneSuccess
+		}
+	}
+
+	quotaVal := m.kpiQuotaUnqueried
+	quotaTone := uischema.ToneNeutral
+	quotaTip := m.kpiQuotaManualOnly
+	switch {
+	case st.UsageCircuitOpen:
+		quotaVal = m.kpiQuotaBroken
+		quotaTone = uischema.ToneWarning
+	case st.UsageSnapshot != nil && len(st.UsageSnapshot.Windows) > 0:
+		w := pickMostConstrainedWindow(st.UsageSnapshot.Windows)
+		rem := enginekit.ClampPercent(w.RemainingPercent)
+		group := localizeGroupName(m, w.Group)
+		if group != "" {
+			quotaVal = fmt.Sprintf(m.kpiRemainingGroupFmt, group, rem)
+		} else {
+			quotaVal = fmt.Sprintf(m.kpiRemainingFmt, rem)
+		}
+		quotaTone = enginekit.ToneForRemainingPercent(rem)
+		if st.UsageSnapshot.FetchedAtMs > 0 {
+			quotaTip = time.UnixMilli(st.UsageSnapshot.FetchedAtMs).Local().Format("15:04")
+		}
+	}
+
+	modelsTip := m.kpiModelsUnprobed
+	modelsTone := uischema.ToneNeutral
+	if len(st.Models) > 0 {
+		modelsTone = uischema.ToneInfo
+		if st.ModelsFromCache {
+			modelsTip = m.kpiModelsCache
+		} else {
+			modelsTip = m.kpiModelsLive
+		}
+	}
+
+	return []enginekit.KPISpec{
+		{Key: m.kpiCLILabel, Value: cliVal, Tooltip: fmt.Sprintf(m.kpiCLITipFmt, st.ActiveProfiles, st.ActiveTurns), Tone: cliTone},
+		{Key: m.kpiQuotaLabel, Value: quotaVal, Tooltip: quotaTip, Tone: quotaTone},
+		{Key: m.kpiModelsLabel, Value: fmt.Sprintf("%d", len(st.Models)), Tooltip: modelsTip, Tone: modelsTone},
 	}
 }
 
-func buildPreambleSection(m uiMessages, st NativeSettingsState) []uischema.Node {
-	nodes := []uischema.Node{
-		buildCLIKPINode(m, st),
-		buildUsageKPINode(m, st),
-		buildModelsKPINode(m, st),
-	}
-
+func buildSettingsAlerts(m uiMessages, st NativeSettingsState) []enginekit.CalloutSpec {
+	var alerts []enginekit.CalloutSpec
 	cliErr := strings.TrimSpace(st.CLI.Error)
 	if cliErr == "" && !st.CLI.Found {
 		cliErr = m.cliMissingErr
 	}
 	if cliErr != "" {
-		nodes = append(nodes, uischema.Node{
-			Kind:  uischema.NodeCallout,
-			Tone:  uischema.ToneDanger,
-			Title: m.cliStatusErrTitle,
-			Text:  sanitizeText(cliErr, m.cliCheckHint),
-		})
+		alerts = append(alerts, enginekit.CalloutSpec{Title: m.cliStatusErrTitle, Text: cliErr, Tone: uischema.ToneDanger})
 	}
 	if warn := strings.TrimSpace(st.SSHWarning); warn != "" {
 		if !strings.Contains(warn, "`") {
 			warn = fmt.Sprintf(m.sshWarnLoginFmt, warn, antigravity.AgyLoginCommand)
 		}
-		nodes = append(nodes, uischema.Node{
-			Kind:  uischema.NodeCallout,
-			Tone:  uischema.ToneWarning,
-			Title: m.sshWarnTitle,
-			Text:  sanitizeText(warn, m.sshWarnFallback),
-		})
+		alerts = append(alerts, enginekit.CalloutSpec{Title: m.sshWarnTitle, Text: warn, Tone: uischema.ToneWarning})
 	}
 	if authWarn := strings.TrimSpace(st.AuthWarning); authWarn != "" {
 		if !strings.Contains(authWarn, "`") {
 			authWarn = fmt.Sprintf(m.authWarnLoginFmt, authWarn, antigravity.AgyLoginCommand)
 		}
-		nodes = append(nodes, uischema.Node{
-			Kind:  uischema.NodeCallout,
-			Tone:  uischema.ToneWarning,
-			Title: m.authWarnTitle,
-			Text:  sanitizeText(authWarn, m.authWarnFallback),
-		})
+		alerts = append(alerts, enginekit.CalloutSpec{Title: m.authWarnTitle, Text: authWarn, Tone: uischema.ToneWarning})
 	}
 	if st.UsageCircuitOpen {
 		msg := strings.TrimSpace(st.UsageCircuitMsg)
 		if msg == "" {
 			msg = m.circuitSettingsDefault
 		}
-		nodes = append(nodes, uischema.Node{
-			Kind:  uischema.NodeCallout,
-			Tone:  uischema.ToneWarning,
-			Title: m.circuitTitle,
-			Text:  sanitizeText(msg, m.circuitFallback),
-		})
+		alerts = append(alerts, enginekit.CalloutSpec{Title: m.circuitTitle, Text: msg, Tone: uischema.ToneWarning})
 	}
-
-	nodes = append(nodes, uischema.Node{
-		Kind:  uischema.NodeRow,
-		Align: "end",
-		Gap:   8,
-		Children: []uischema.Node{
-			{
-				Kind:    uischema.NodeButton,
-				ID:      ActionRecheck,
-				Label:   m.btnRecheck,
-				Style:   uischema.StyleGhost,
-				Tooltip: m.btnRecheckTip,
-			},
-		},
-	})
-	return nodes
+	return alerts
 }
 
-func buildCLIKPINode(m uiMessages, st NativeSettingsState) uischema.Node {
-	val := m.kpiCLINotFound
-	tone := uischema.ToneDanger
-	if st.CLI.Found {
-		ver := strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(st.CLI.Version), "v"), "V")
-		if ver != "" {
-			val = "v" + ver
-		} else if st.CLI.Supported {
-			val = m.kpiCLIReady
-		} else {
-			val = m.kpiCLIOld
-		}
-		switch {
-		case !st.CLI.Supported || strings.TrimSpace(st.AuthWarning) != "":
-			tone = uischema.ToneWarning
-		default:
-			tone = uischema.ToneSuccess
-		}
-	}
-	return uischema.Node{
-		Kind:    uischema.NodeKV,
-		Key:     m.kpiCLILabel,
-		Value:   sanitizeText(val, "-"),
-		Tooltip: sanitizeTooltip(fmt.Sprintf(m.kpiCLITipFmt, st.ActiveProfiles, st.ActiveTurns)),
-		Tone:    tone,
-	}
-}
+func buildPreferenceNodes(m uiMessages, st NativeSettingsState) []uischema.Node {
+	sandboxVal := normalizeSelectValue(st.Form.SandboxMode, []string{"workspace-write", "read-only", "none"}, "workspace-write")
+	policyVal := normalizeSelectValue(st.Form.PermissionPolicy, []string{"follow", "ask", "auto"}, "follow")
+	autoTitleVal := normalizeSelectValue(st.Form.AutoTitleMode, []string{"native_only", "dedicated"}, "native_only")
 
-func buildUsageKPINode(m uiMessages, st NativeSettingsState) uischema.Node {
-	val := m.kpiQuotaUnqueried
-	tone := uischema.ToneNeutral
-	tip := m.kpiQuotaNoPoll
-
-	switch {
-	case st.UsageCircuitOpen:
-		val = m.kpiQuotaBroken
-		tone = uischema.ToneWarning
-	case st.UsageSnapshot != nil && len(st.UsageSnapshot.Windows) > 0:
-		w := pickMostConstrainedWindow(st.UsageSnapshot.Windows)
-		rem := clampPercentValue(w.RemainingPercent)
-		group := localizeGroupName(m, w.Group)
-		if group != "" {
-			val = fmt.Sprintf(m.kpiRemainingGroupFmt, group, rem)
-		} else {
-			val = fmt.Sprintf(m.kpiRemainingFmt, rem)
-		}
-		tone = kpiToneForRemaining(rem)
-		if st.UsageSnapshot.FetchedAtMs > 0 {
-			tip = m.updatedAtPrefix + time.UnixMilli(st.UsageSnapshot.FetchedAtMs).Local().Format("15:04")
-		}
-	}
-
-	return uischema.Node{
-		Kind:    uischema.NodeKV,
-		Key:     m.kpiQuotaLabel,
-		Value:   sanitizeText(val, "-"),
-		Tooltip: sanitizeTooltip(tip),
-		Tone:    tone,
-	}
-}
-
-func buildModelsKPINode(m uiMessages, st NativeSettingsState) uischema.Node {
-	tip := m.kpiModelsUnprobed
-	tone := uischema.ToneNeutral
-	if len(st.Models) > 0 {
-		tone = uischema.ToneInfo
-		if st.ModelsFromCache {
-			tip = m.kpiModelsCache
-		} else {
-			tip = m.kpiModelsLive
-		}
-	}
-	return uischema.Node{
-		Kind:    uischema.NodeKV,
-		Key:     m.kpiModelsLabel,
-		Value:   fmt.Sprintf("%d", len(st.Models)),
-		Tooltip: sanitizeTooltip(tip),
-		Tone:    tone,
-	}
-}
-
-func buildQuotaAndModelsTab(m uiMessages, st NativeSettingsState, now time.Time) []uischema.Node {
-	nodes := []uischema.Node{
-		{Kind: uischema.NodeDivider, Label: m.tabQuotaModels},
-	}
-	nodes = append(nodes, buildUsageGroup(m, st, now)...)
-	nodes = append(nodes, uischema.Node{Kind: uischema.NodeDivider})
-	nodes = append(nodes, buildCatalogGroup(m, st)...)
-	return nodes
-}
-
-func buildUsageGroup(m uiMessages, st NativeSettingsState, now time.Time) []uischema.Node {
-	btnLabel := m.btnQueryQuota
-	if st.UsageLoading {
-		btnLabel = m.btnQuerying
-	}
-	statusText := m.quotaNoPollManual
-	if st.UsageCircuitOpen {
-		statusText = m.quotaBrokenShort
-	} else if st.UsageSnapshot != nil && len(st.UsageSnapshot.Windows) > 0 && st.UsageSnapshot.FetchedAtMs > 0 {
-		ts := time.UnixMilli(st.UsageSnapshot.FetchedAtMs).Local().Format("15:04")
-		statusText = fmt.Sprintf(m.quotaNoPollUpdatedFmt, ts)
-	}
-
-	nodes := []uischema.Node{
+	return []uischema.Node{
 		{
-			Kind:  uischema.NodeRow,
-			Align: "between",
-			Gap:   8,
-			Wrap:  true,
-			Children: []uischema.Node{
-				{Kind: uischema.NodeText, Text: sanitizeText(statusText, m.kpiQuotaNoPoll), Muted: true},
-				{
-					Kind:     uischema.NodeButton,
-					ID:       ActionQueryUsage,
-					Label:    btnLabel,
-					Style:    uischema.StyleSecondary,
-					Disabled: st.UsageCircuitOpen || st.UsageLoading || !st.CLI.Supported,
-				},
+			Kind:    uischema.NodeSelect,
+			ID:      FieldSandboxMode,
+			Label:   m.fieldSandbox,
+			Value:   sandboxVal,
+			Tooltip: sandboxModeTooltip(m, sandboxVal),
+			Options: []uischema.Option{
+				{ID: "workspace-write", Label: m.optSandboxWrite},
+				{ID: "read-only", Label: m.optSandboxReadOnly},
+				{ID: "none", Label: m.optSandboxNone},
 			},
 		},
+		{
+			Kind:    uischema.NodeSelect,
+			ID:      FieldPermissionPolicy,
+			Label:   m.fieldPolicy,
+			Value:   policyVal,
+			Tooltip: permissionPolicyTooltip(m, policyVal),
+			Options: []uischema.Option{
+				{ID: "follow", Label: m.optPolicyFollow},
+				{ID: "ask", Label: m.optPolicyAsk},
+				{ID: "auto", Label: m.optPolicyAuto},
+			},
+		},
+		{
+			Kind:    uischema.NodeSelect,
+			ID:      FieldAutoTitleMode,
+			Label:   m.fieldAutoTitle,
+			Value:   autoTitleVal,
+			Tooltip: autoTitleModeTooltip(m, autoTitleVal),
+			Options: []uischema.Option{
+				{ID: "native_only", Label: m.optAutoTitleNative},
+				{ID: "dedicated", Label: m.optAutoTitleDedicated},
+			},
+		},
+		{Kind: uischema.NodeDivider},
+		{
+			Kind:        uischema.NodeInput,
+			ID:          FieldOverridePath,
+			Label:       m.fieldOverridePath,
+			Placeholder: m.phOverridePath,
+			Tooltip:     m.tipOverridePath,
+			Value:       enginekit.SanitizeUIText(st.Form.OverridePath, ""),
+		},
+		{
+			Kind:        uischema.NodeInput,
+			ID:          FieldExtraBlockedRoots,
+			Label:       m.fieldBlockedRoots,
+			Placeholder: "/Users/me/private-keys",
+			Tooltip:     m.tipBlockedRoots,
+			Value:       enginekit.SanitizeUIText(st.Form.ExtraBlockedRoots, ""),
+			Multiline:   true,
+		},
 	}
-
-	if st.UsageCircuitOpen {
-		msg := strings.TrimSpace(st.UsageCircuitMsg)
-		if msg == "" {
-			msg = m.circuitSettingsDefault
-		}
-		nodes = append(nodes, uischema.Node{
-			Kind:  uischema.NodeCallout,
-			Tone:  uischema.ToneWarning,
-			Title: m.circuitTitle,
-			Text:  sanitizeText(msg, m.circuitFallback),
-		})
-	} else if errMsg := strings.TrimSpace(st.UsageError); errMsg != "" {
-		nodes = append(nodes, uischema.Node{
-			Kind:  uischema.NodeCallout,
-			Tone:  uischema.ToneWarning,
-			Title: m.quotaLastErrTitle,
-			Text:  sanitizeText(errMsg, m.retryLater),
-		})
-	}
-
-	if st.UsageSnapshot == nil || len(st.UsageSnapshot.Windows) == 0 {
-		nodes = append(nodes, uischema.Node{
-			Kind:  uischema.NodeText,
-			Text:  m.quotaUnqueriedText,
-			Muted: true,
-		})
-		return nodes
-	}
-
-	wins := st.UsageSnapshot.Windows
-	if len(wins) > maxDisplayUsageWindows {
-		wins = wins[:maxDisplayUsageWindows]
-	}
-	for i := range wins {
-		w := wins[i]
-		lbl := localizeWindowLabel(m, w, m.quotaWindowFallback)
-		group := localizeGroupName(m, w.Group)
-		if group != "" && !strings.Contains(lbl, group) {
-			lbl = fmt.Sprintf("%s · %s", group, lbl)
-		}
-		rem := clampPercentValue(w.RemainingPercent)
-		nodes = append(nodes, uischema.Node{
-			Kind:    uischema.NodeProgress,
-			Label:   sanitizeLabel(lbl, m.quotaWindowFallback),
-			Value:   rem,
-			Max:     100,
-			Tone:    toneForRemaining(rem),
-			Tooltip: sanitizeTooltip(formatResetTooltip(m, w, now)),
-		})
-	}
-	return nodes
 }
 
-func clampPercentValue(v float64) float64 {
-	if math.IsNaN(v) || math.IsInf(v, 0) {
-		return 0
+func buildDiagnosticItems(m uiMessages, st NativeSettingsState) []enginekit.KVItem {
+	pathVal := st.CLI.Path
+	if pathVal == "" {
+		pathVal = m.kpiCLINotFound
 	}
-	rem := math.Round(v*10) / 10
-	if rem < 0 {
-		return 0
+	verVal := st.CLI.Version
+	if verVal == "" {
+		verVal = m.diagUnknown
 	}
-	if rem > 100 {
-		return 100
-	}
-	return rem
-}
+	verVal = fmt.Sprintf(m.diagVersionFmt, verVal, antigravity.MinVersion)
 
-func kpiToneForRemaining(remPct float64) uischema.Tone {
-	switch {
-	case remPct <= 10:
-		return uischema.ToneDanger
-	case remPct <= 25:
-		return uischema.ToneWarning
-	default:
-		return uischema.ToneSuccess
+	platVal := st.CLI.Platform
+	if platVal == "" {
+		platVal = "unknown"
+	}
+	if st.CLI.Fingerprint != "" {
+		fp := st.CLI.Fingerprint
+		if len(fp) > 16 {
+			fp = fp[:16]
+		}
+		platVal = fmt.Sprintf("%s / %s", platVal, fp)
+	}
+
+	cmdSummary := m.diagCommandsNone
+	if len(st.Commands) > 0 {
+		names := make([]string, 0, len(st.Commands))
+		for _, c := range st.Commands {
+			names = append(names, "/"+strings.TrimLeft(c.Name, "/"))
+		}
+		cmdSummary = strings.Join(names, ", ") + m.diagCommandsSuffix
+	}
+
+	return []enginekit.KVItem{
+		{Key: m.diagCLIPath, Value: pathVal, Mono: true},
+		{Key: m.diagCLIVersion, Value: verVal, Mono: true},
+		{Key: m.diagPlatform, Value: platVal, Mono: true},
+		{Key: m.diagPool, Value: fmt.Sprintf(m.diagPoolFmt, st.ActiveProfiles, st.ActiveTurns), Mono: true},
+		{Key: m.diagCommands, Value: cmdSummary, Mono: true},
 	}
 }
 
@@ -372,4 +362,43 @@ func pickMostConstrainedWindow(windows []quota.UsageWindow) quota.UsageWindow {
 		}
 	}
 	return best
+}
+
+func sandboxModeTooltip(m uiMessages, mode string) string {
+	switch mode {
+	case "read-only":
+		return m.tipSandboxReadOnly
+	case "none":
+		return m.tipSandboxNone
+	default:
+		return m.tipSandboxWrite
+	}
+}
+
+func permissionPolicyTooltip(m uiMessages, policy string) string {
+	switch policy {
+	case "ask":
+		return m.tipPolicyAsk
+	case "auto":
+		return m.tipPolicyAuto
+	default:
+		return m.tipPolicyFollow
+	}
+}
+
+func autoTitleModeTooltip(m uiMessages, mode string) string {
+	if mode == "dedicated" {
+		return m.tipAutoTitleDedicated
+	}
+	return m.tipAutoTitleNative
+}
+
+func normalizeSelectValue(cur string, allowed []string, fallback string) string {
+	trimmed := strings.TrimSpace(cur)
+	for _, a := range allowed {
+		if trimmed == a {
+			return trimmed
+		}
+	}
+	return fallback
 }
