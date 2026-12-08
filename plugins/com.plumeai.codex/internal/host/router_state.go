@@ -282,6 +282,17 @@ func (h *AppServerHost) deliverChildFileChange(rootID, method string, params map
 	}
 }
 
+func (h *AppServerHost) deliverChildNotification(rootID, childID, method string, params map[string]any) {
+	h.mu.Lock()
+	sub := h.subscriptions[rootID]
+	h.mu.Unlock()
+	if sub != nil && sub.handlers.OnChildNotification != nil {
+		sub.deliverMu.Lock()
+		sub.handlers.OnChildNotification(childID, method, params)
+		sub.deliverMu.Unlock()
+	}
+}
+
 func (h *AppServerHost) broadcastTransportError(err error) {
 	h.mu.Lock()
 	subs := make([]*threadSubscription, 0, len(h.subscriptions))

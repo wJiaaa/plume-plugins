@@ -53,6 +53,10 @@ func (t *TurnTranslator) HasOpenCommandTools() bool {
 // CloseUnfinishedTools 在回合结束或中断时收口全部未闭合的工具卡，避免 UI 卡片永久转圈。
 // activeBackgroundItemIDs 可传入仍在后台存活的终端 itemId，在正常完结时以非错误说明闭合卡片。
 func (t *TurnTranslator) CloseUnfinishedTools(aborted bool, activeBackgroundItemIDs map[string]bool) error {
+	failedTurn := aborted || t.CompletionStatus == "interrupted" || t.CompletionStatus == "failed"
+	if err := t.closeUnfinishedSubagents(failedTurn); err != nil {
+		return err
+	}
 	if len(t.toolStates) == 0 {
 		return nil
 	}
@@ -63,7 +67,6 @@ func (t *TurnTranslator) CloseUnfinishedTools(aborted bool, activeBackgroundItem
 		}
 	}
 	sort.Strings(ids)
-	failedTurn := aborted || t.CompletionStatus == "interrupted" || t.CompletionStatus == "failed"
 	for _, id := range ids {
 		st := t.toolStates[id]
 		if st == nil || st.completed {

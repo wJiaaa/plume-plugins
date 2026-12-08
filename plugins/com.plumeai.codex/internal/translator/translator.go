@@ -57,6 +57,8 @@ type TurnTranslator struct {
 	reasoningEmittedLen    map[string]int
 	currentReasoningItemID string
 	toolStates             map[string]*toolCallState
+	subagents              map[string]*codexSubagentState
+	subagentOrder          []string
 	planUpdateSeq          int
 	compactionSeq          int
 	guardianSeq            int
@@ -81,6 +83,7 @@ func New(opts Options) *TurnTranslator {
 		agentMessageEmitted: make(map[string]string),
 		reasoningEmittedLen: make(map[string]int),
 		toolStates:          make(map[string]*toolCallState),
+		subagents:           make(map[string]*codexSubagentState),
 	}
 }
 

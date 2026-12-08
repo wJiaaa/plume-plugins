@@ -12,8 +12,6 @@ var ignoredItemTypes = map[string]bool{
 	"hookPrompt":        true,
 	"enteredReviewMode": true,
 	"exitedReviewMode":  true,
-	"subAgentActivity":  true,
-	"sleep":             true,
 }
 
 func (t *TurnTranslator) handleItemLifecycle(phase string, rec map[string]any) error {
@@ -52,12 +50,20 @@ func (t *TurnTranslator) handleItemLifecycle(phase string, rec map[string]any) e
 		return t.handleContextCompactionItem(phase, itemID, item)
 	case "collabAgentToolCall":
 		return t.handleCollabAgentItem(phase, itemID, item)
+	case "subAgentActivity":
+		return t.handleSubAgentActivityItem(phase, itemID, item)
 	case "imageView":
 		return t.handleImageViewItem(phase, itemID, item)
 	case "imageGeneration":
 		return t.handleImageGenerationItem(phase, itemID, item)
 	case "dynamicToolCall":
 		return t.handleDynamicToolCallItem(phase, itemID, item)
+	case "sleep":
+		return t.handleSleepItem(phase, itemID, item)
+	case "extension":
+		if asString(item["kind"]) == "clock.sleep" {
+			return t.handleSleepItem(phase, itemID, item)
+		}
 	}
 	return nil
 }
@@ -223,26 +229,6 @@ func (t *TurnTranslator) handleContextCompactionItem(phase, itemID string, item 
 	return t.finishTool(itemID, "context_compaction", summary, isError, nil)
 }
 
-func (t *TurnTranslator) handleCollabAgentItem(phase, itemID string, item map[string]any) error {
-	toolInput := map[string]any{}
-	if s := asString(item["tool"]); s != "" {
-		toolInput["tool"] = s
-	}
-	if s := asString(item["prompt"]); s != "" {
-		toolInput["prompt"] = s
-	}
-	if ids, ok := item["receiverThreadIds"].([]any); ok {
-		toolInput["receiverThreadIds"] = ids
-	}
-	if phase == "started" || phase == "updated" {
-		return t.ensureToolStarted(itemID, "collab_agent", toolInput)
-	}
-	if err := t.ensureToolStarted(itemID, "collab_agent", toolInput); err != nil {
-		return err
-	}
-	return t.finishTool(itemID, "collab_agent", SanitizeUTF8(formatCollabAgentOutput(item)), asString(item["status"]) == "failed", nil)
-}
-
 func (t *TurnTranslator) handleImageViewItem(phase, itemID string, item map[string]any) error {
 	p := asString(item["path"])
 	toolInput := map[string]any{}
@@ -295,6 +281,32 @@ func (t *TurnTranslator) handleDynamicToolCallItem(phase, itemID string, item ma
 	success, hasSuccess := item["success"].(bool)
 	isError := asString(item["status"]) == "failed" || (hasSuccess && !success)
 	return t.finishTool(itemID, toolName, SanitizeUTF8(formatDynamicToolOutput(item)), isError, nil)
+}
+
+func (t *TurnTranslator) handleSleepItem(phase, itemID string, item map[string]any) error {
+	ms, hasMS := asFiniteFloat(item["durationMs"])
+	if !hasMS {
+		ms, hasMS = asFiniteFloat(item["duration_ms"])
+	}
+	toolInput := map[string]any{}
+	if hasMS && ms > 0 {
+		toolInput["duration_ms"] = int(ms)
+	}
+	if err := t.ensureToolStarted(itemID, "sleep", toolInput); err != nil || phase == "started" || phase == "updated" {
+		return err
+	}
+	st := asString(item["status"])
+	isErr := st == "failed" || st == "declined" || st == "interrupted"
+	out := "Sleep completed."
+	switch {
+	case isErr:
+		out = "Sleep interrupted."
+	case hasMS && ms >= 1000 && int(ms)%1000 == 0:
+		out = fmt.Sprintf("Waited %ds.", int(ms)/1000)
+	case hasMS && ms > 0:
+		out = fmt.Sprintf("Waited %dms.", int(ms))
+	}
+	return t.finishTool(itemID, "sleep", out, isErr, nil)
 }
 
 func (t *TurnTranslator) ensureToolStarted(toolCallID, toolName string, toolInput map[string]any) error {

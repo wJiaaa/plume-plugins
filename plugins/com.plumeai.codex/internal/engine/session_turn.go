@@ -172,7 +172,8 @@ func (c *SessionCoordinator) executeTurnOnThread(
 	drainWork := workQueue.Drain
 
 	disposeSub := c.host.SubscribeThread(threadID, protocol.ThreadSubscriptionHandlers{
-		OnChildFileChange: fileChanges.RecordFromNotification,
+		OnChildFileChange:   fileChanges.RecordFromNotification,
+		OnChildNotification: makeChildNotificationCallback(enqueueWork, &transMu, trans, c.logger, threadID, req.TurnID),
 		OnNotification: func(method string, params map[string]any) {
 			if method == protocol.MethodServerRequestResolved {
 				if rid, ok := extractResolvedRequestID(params); ok {

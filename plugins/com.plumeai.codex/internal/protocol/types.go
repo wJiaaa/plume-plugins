@@ -209,9 +209,10 @@ type PluginSettings struct {
 	ExtraArgs     []string `json:"extraArgs"`
 }
 
-// ThreadSubscriptionHandlers 定义单个 Codex 线程订阅者接收通知、超限通知、子代理文件变更、反向请求与传输错误的回调。
+// ThreadSubscriptionHandlers 定义单个 Codex 线程订阅者接收通知、超限通知、子代理通知与文件变更、反向请求与传输错误的回调。
 type ThreadSubscriptionHandlers struct {
 	OnNotification          func(method string, params map[string]any)
+	OnChildNotification     func(childThreadID, method string, params map[string]any)
 	OnChildFileChange       func(method string, params map[string]any)
 	OnOversizedNotification func(ev OversizedNotification)
 	OnServerRequest         func(ctx context.Context, method string, params map[string]any, reqID RPCID) (any, error)

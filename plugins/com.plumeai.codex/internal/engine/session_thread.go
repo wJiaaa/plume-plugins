@@ -33,6 +33,7 @@ var (
 	reApprovalsReviewerError = regexp.MustCompile(`(?i)approvalsReviewer|approvals_reviewer`)
 	reAdditionalContextError = regexp.MustCompile(`(?i)additionalContext|additional_context`)
 	reSummaryParamError      = regexp.MustCompile(`(?i)\bsummary\b|reasoning_summary`)
+	reOmitToolsFromError     = regexp.MustCompile(`(?i)omit_tools_from|omitToolsFrom|tool_exposure`)
 	reTimeoutError           = regexp.MustCompile(`(?i)timed?\s*out`)
 )
 
@@ -254,11 +255,17 @@ func (c *SessionCoordinator) requestThreadWithConfigFallback(ctx context.Context
 			cur = stripParamKey(cur, "threadSource")
 			continue
 		}
+		if cur["config"] != nil && reOmitToolsFromError.MatchString(corpus) {
+			if stripped, changed := stripConfigOmitToolsFrom(cur); changed {
+				cur = stripped
+				continue
+			}
+		}
 		if cur["config"] != nil && strings.Contains(strings.ToLower(corpus), "config") {
 			cur = stripParamKey(cur, "config")
 			continue
 		}
-		// 通用 -32602 兜底严格按低损失到高损失剥离：threadSource -> approvalsReviewer -> config。
+		// 通用 -32602 兜底严格按低损失到高损失剥离：threadSource -> approvalsReviewer -> omit_tools_from -> config。
 		if cur["threadSource"] != nil {
 			cur = stripParamKey(cur, "threadSource")
 			continue
@@ -268,6 +275,10 @@ func (c *SessionCoordinator) requestThreadWithConfigFallback(ctx context.Context
 				c.logger.Warn("Codex CLI returned invalid params on thread RPC; stripping approvalsReviewer before config", "method", method)
 			}
 			cur = stripParamKey(cur, "approvalsReviewer")
+			continue
+		}
+		if stripped, changed := stripConfigOmitToolsFrom(cur); changed {
+			cur = stripped
 			continue
 		}
 		if cur["config"] != nil {
@@ -346,48 +357,4 @@ func (c *SessionCoordinator) tryResumeThread(ctx context.Context, threadID strin
 		return unarchiveAndRetry()
 	}
 	return handleTerminalErr(err)
-}
-
-func parseThreadResponse(raw json.RawMessage, fallbackID string) ensuredThreadResult {
-	var rec map[string]any
-	_ = json.Unmarshal(raw, &rec)
-	tid := ""
-	if thread, ok := rec["thread"].(map[string]any); ok {
-		tid = strings.TrimSpace(strVal(thread["id"]))
-	}
-	if tid == "" {
-		tid = strings.TrimSpace(strVal(rec["threadId"]))
-	}
-	if tid == "" {
-		tid = fallbackID
-	}
-	model := strings.TrimSpace(strVal(rec["model"]))
-	if model == "" {
-		if thread, ok := rec["thread"].(map[string]any); ok {
-			model = strings.TrimSpace(strVal(thread["model"]))
-		}
-	}
-	tier, hasTier := normalizeServiceTier(rec["serviceTier"])
-	return ensuredThreadResult{threadID: tid, model: model, serviceTier: tier, hasTier: hasTier}
-}
-
-func (c *SessionCoordinator) persistThreadState(ctx context.Context, store KVStore, threadID, cwd, model, effort, mcpFP string, mcpNames []string, devInstrHash string, briefingDelivered bool) {
-	if store == nil {
-		return
-	}
-	var existingTurnIDs []string
-	if raw, found, gerr := store.Get(ctx, SessionThreadStateKey); gerr == nil && found && len(raw) > 0 {
-		var prev StoredThreadState
-		if json.Unmarshal(raw, &prev) == nil && strings.TrimSpace(prev.ThreadID) == strings.TrimSpace(threadID) {
-			existingTurnIDs = prev.TurnIDs
-		}
-	}
-	if err := store.Set(ctx, SessionThreadStateKey, StoredThreadState{
-		ThreadID: threadID, CWD: cwd, Model: model, Effort: effort,
-		MCPFingerprint: mcpFP, MCPServerNames: append([]string(nil), mcpNames...),
-		DevInstrHash: devInstrHash, BriefingDelivered: briefingDelivered,
-		TurnIDs: append([]string(nil), existingTurnIDs...), UpdatedAtMs: time.Now().UnixMilli(),
-	}); err != nil && c.logger != nil {
-		c.logger.Warn("Failed to persist codex session thread state", "threadId", threadID, "error", err.Error())
-	}
 }

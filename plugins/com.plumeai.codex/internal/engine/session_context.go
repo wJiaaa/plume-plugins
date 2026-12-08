@@ -1,4 +1,4 @@
-// session_context.go 实现宿主上下文向 Codex 的适配：HTTP MCP 配置映射与指纹、首轮交接摘要拼装与 media.rw 分块读图。
+// session_context.go 实现宿主上下文向 Codex 的适配：首轮交接摘要拼装、media.rw 分块读图与回合辅助参数归一。
 package engine
 
 import (
@@ -7,8 +7,6 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
-	"sort"
-	"strconv"
 	"strings"
 	"time"
 
@@ -26,135 +24,6 @@ const (
 // MediaReader 抽象按 mediaURI 只读读取受控附件字节的能力（由 SDKTurnRun 通过 media.rw 实现）。
 type MediaReader interface {
 	ReadMedia(ctx context.Context, uri string) (data []byte, mime string, tooLarge bool, err error)
-}
-
-// BuildCodexMCPConfig 将宿主透传的 HTTP MCP 服务器列表映射为 Codex 点分键 `mcp_servers.<name>` 覆盖对象，
-// 仅增改指定服务器而不覆盖用户 ~/.codex/config.toml 中原有的其他 MCP 服务器，同时返回不含敏感头明文的指纹。
-func BuildCodexMCPConfig(servers []pluginapi.EngineMCPServer) (map[string]any, string) {
-	cfg, fp, _ := BuildCodexMCPConfigWithNames(servers)
-	return cfg, fp
-}
-
-// BuildCodexMCPConfigWithNames 与 BuildCodexMCPConfig 相同，并额外返回排序去重后的服务器名列表。
-func BuildCodexMCPConfigWithNames(servers []pluginapi.EngineMCPServer) (map[string]any, string, []string) {
-	if len(servers) == 0 {
-		return nil, "", nil
-	}
-	type normalizedServer struct {
-		key     string
-		rawURL  string
-		headers map[string]string
-	}
-	byName := make(map[string]normalizedServer, len(servers))
-	for _, srv := range servers {
-		name := strings.TrimSpace(srv.Name)
-		rawURL := strings.TrimSpace(srv.URL)
-		if name == "" || rawURL == "" {
-			continue
-		}
-		cfgKey, ok := formatMCPConfigKey(name)
-		if !ok {
-			continue
-		}
-		var hdrs map[string]string
-		if len(srv.Headers) > 0 {
-			hdrs = make(map[string]string, len(srv.Headers))
-			for k, v := range srv.Headers {
-				tk := strings.TrimSpace(k)
-				if tk != "" {
-					hdrs[tk] = v
-				}
-			}
-			if len(hdrs) == 0 {
-				hdrs = nil
-			}
-		}
-		byName[name] = normalizedServer{key: cfgKey, rawURL: rawURL, headers: hdrs}
-	}
-	if len(byName) == 0 {
-		return nil, "", nil
-	}
-	names := make([]string, 0, len(byName))
-	for name := range byName {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-
-	cfg := make(map[string]any, len(names))
-	fpEntries := make([]string, 0, len(names))
-	for _, name := range names {
-		item := byName[name]
-		entry := map[string]any{"url": item.rawURL}
-		var fpBuf strings.Builder
-		fpBuf.WriteString(name)
-		fpBuf.WriteByte('\x00')
-		fpBuf.WriteString(item.rawURL)
-		if len(item.headers) > 0 {
-			entry["http_headers"] = item.headers
-			hkeys := make([]string, 0, len(item.headers))
-			for k := range item.headers {
-				hkeys = append(hkeys, k)
-			}
-			sort.Strings(hkeys)
-			for _, k := range hkeys {
-				fpBuf.WriteByte('\x01')
-				fpBuf.WriteString(k)
-				fpBuf.WriteByte('\x02')
-				fpBuf.WriteString(item.headers[k])
-			}
-		}
-		cfg[item.key] = entry
-		fpEntries = append(fpEntries, fpBuf.String())
-	}
-	sum := sha256.Sum256([]byte(strings.Join(fpEntries, "\n")))
-	return cfg, hex.EncodeToString(sum[:8]), names
-}
-
-func formatMCPConfigKey(name string) (string, bool) {
-	if name == "" || containsControlChar(name) {
-		return "", false
-	}
-	bare := true
-	for i := 0; i < len(name); i++ {
-		c := name[i]
-		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-') {
-			bare = false
-			break
-		}
-	}
-	if bare {
-		return "mcp_servers." + name, true
-	}
-	return "mcp_servers." + strconv.Quote(name), true
-}
-
-func mergeDisabledMCPConfig(currentCfg map[string]any, currentNames, prevNames []string) (map[string]any, bool) {
-	if len(prevNames) == 0 {
-		return currentCfg, false
-	}
-	active := make(map[string]bool, len(currentNames))
-	for _, n := range currentNames {
-		active[n] = true
-	}
-	var removed []string
-	for _, old := range prevNames {
-		if old != "" && !active[old] {
-			removed = append(removed, old)
-		}
-	}
-	if len(removed) == 0 {
-		return currentCfg, false
-	}
-	merged := make(map[string]any, len(currentCfg)+len(removed))
-	for k, v := range currentCfg {
-		merged[k] = v
-	}
-	for _, old := range removed {
-		if key, ok := formatMCPConfigKey(old); ok {
-			merged[key] = map[string]any{"enabled": false}
-		}
-	}
-	return merged, true
 }
 
 func stripParamKey(params map[string]any, drop string) map[string]any {
@@ -393,5 +262,71 @@ func waitRetryDelay(ctx context.Context, transportErrCh <-chan struct{}, delay t
 		return false
 	case <-ctx.Done():
 		return false
+	}
+}
+
+func parseThreadResponse(raw json.RawMessage, fallbackID string) ensuredThreadResult {
+	var rec map[string]any
+	_ = json.Unmarshal(raw, &rec)
+	tid := ""
+	if thread, ok := rec["thread"].(map[string]any); ok {
+		tid = strings.TrimSpace(strVal(thread["id"]))
+	}
+	if tid == "" {
+		tid = strings.TrimSpace(strVal(rec["threadId"]))
+	}
+	if tid == "" {
+		tid = fallbackID
+	}
+	model := strings.TrimSpace(strVal(rec["model"]))
+	if model == "" {
+		if thread, ok := rec["thread"].(map[string]any); ok {
+			model = strings.TrimSpace(strVal(thread["model"]))
+		}
+	}
+	tier, hasTier := normalizeServiceTier(rec["serviceTier"])
+	return ensuredThreadResult{threadID: tid, model: model, serviceTier: tier, hasTier: hasTier}
+}
+
+func (c *SessionCoordinator) persistThreadState(ctx context.Context, store KVStore, threadID, cwd, model, effort, mcpFP string, mcpNames []string, devInstrHash string, briefingDelivered bool) {
+	if store == nil {
+		return
+	}
+	var existingTurnIDs []string
+	if raw, found, gerr := store.Get(ctx, SessionThreadStateKey); gerr == nil && found && len(raw) > 0 {
+		var prev StoredThreadState
+		if json.Unmarshal(raw, &prev) == nil && strings.TrimSpace(prev.ThreadID) == strings.TrimSpace(threadID) {
+			existingTurnIDs = prev.TurnIDs
+		}
+	}
+	if err := store.Set(ctx, SessionThreadStateKey, StoredThreadState{
+		ThreadID: threadID, CWD: cwd, Model: model, Effort: effort,
+		MCPFingerprint: mcpFP, MCPServerNames: append([]string(nil), mcpNames...),
+		DevInstrHash: devInstrHash, BriefingDelivered: briefingDelivered,
+		TurnIDs: append([]string(nil), existingTurnIDs...), UpdatedAtMs: time.Now().UnixMilli(),
+	}); err != nil && c.logger != nil {
+		c.logger.Warn("Failed to persist codex session thread state", "threadId", threadID, "error", err.Error())
+	}
+}
+
+func makeChildNotificationCallback(
+	enqueue func(func()),
+	transMu interface {
+		Lock()
+		Unlock()
+	},
+	trans *translator.TurnTranslator,
+	logger interface{ Warn(msg string, kv ...any) },
+	threadID, turnID string,
+) func(childTID, method string, params map[string]any) {
+	return func(childTID, method string, params map[string]any) {
+		enqueue(func() {
+			transMu.Lock()
+			err := trans.HandleChildNotification(childTID, method, params)
+			transMu.Unlock()
+			if err != nil && logger != nil {
+				logger.Warn("Codex child notification handler error", "threadId", threadID, "childThreadId", childTID, "turnId", turnID, "error", err.Error())
+			}
+		})
 	}
 }

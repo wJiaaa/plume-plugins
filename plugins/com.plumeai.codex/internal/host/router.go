@@ -171,7 +171,9 @@ func (h *AppServerHost) routeNotification(method string, params map[string]any) 
 		if tid != "" && parentID != "" {
 			h.mu.Lock()
 			h.registerChildLineageLocked(tid, parentID)
+			rootID := h.resolveRootThreadIDLocked(tid)
 			h.mu.Unlock()
+			h.deliverChildNotification(rootID, tid, method, params)
 			return
 		}
 		if tid != "" {
@@ -189,9 +191,17 @@ func (h *AppServerHost) routeNotification(method string, params map[string]any) 
 		delete(h.threadStatuses, tid)
 		h.notifyThreadClosedLocked(tid)
 		_, isChild := h.childToRoot[tid]
+		rootID := tid
+		if isChild {
+			rootID = h.resolveRootThreadIDLocked(tid)
+		}
 		sub := h.subscriptions[tid]
 		h.mu.Unlock()
-		if !isChild && sub != nil && sub.handlers.OnNotification != nil {
+		if isChild {
+			h.deliverChildNotification(rootID, tid, method, params)
+			return
+		}
+		if sub != nil && sub.handlers.OnNotification != nil {
 			sub.deliverMu.Lock()
 			sub.handlers.OnNotification(method, params)
 			sub.deliverMu.Unlock()
@@ -234,9 +244,12 @@ func (h *AppServerHost) routeNotification(method string, params map[string]any) 
 	if isChild {
 		if method == protocol.MethodServerRequestResolved {
 			h.deliverOrBufferNotification(rootID, method, params)
-		} else if isFileChangeNotification(method, params) {
+			return
+		}
+		if isFileChangeNotification(method, params) {
 			h.deliverChildFileChange(rootID, method, params)
 		}
+		h.deliverChildNotification(rootID, tid, method, params)
 		return
 	}
 	h.deliverOrBufferNotification(tid, method, params)
