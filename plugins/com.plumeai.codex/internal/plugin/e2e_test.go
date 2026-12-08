@@ -457,15 +457,6 @@ func TestCodexPluginE2EEngineNativeUIAndRPC(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for steered turn completion")
 	}
-
-	// 7. 向后兼容 ui.rpc 方法校验（codex.getStatus）。
-	rpcResp, err := h.CallUIRPC(pluginapi.UIRPCRequest{
-		SurfaceID: NativeSettingsID,
-		Method:    "codex.getStatus",
-	})
-	if err != nil || !strings.Contains(string(rpcResp.Result), `"cli"`) {
-		t.Fatalf("codex.getStatus ui.rpc failed: resp=%s err=%v", rpcResp.Result, err)
-	}
 }
 
 func latestPublishedDoc(t *testing.T, h *plugintest.Harness, surfaceID string) (uischema.Document, uint64) {

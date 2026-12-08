@@ -1,5 +1,5 @@
 // engine_branch_test.go 验证标准 ACP session/fork 能力：
-// 末轮无损分叉并绑定目标会话、中间轮次截断保护拒绝泄漏、未宣告 fork 能力拒绝及 ui.rpc forkSession 闭环。
+// 末轮无损分叉并绑定目标会话、中间轮次截断保护拒绝泄漏、未宣告 fork 能力拒绝及 action=fork 路由闭环。
 package app
 
 import (
@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -15,7 +16,6 @@ import (
 	"time"
 
 	"github.com/wJiaaa/plume-plugins/pkg/acpkit"
-	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/ui"
 	"github.com/wJiaaa/plume/pkg/pluginapi"
 	"github.com/wJiaaa/plume/pkg/pluginsdk"
 	"github.com/wJiaaa/plume/pkg/pluginsdk/plugintest"
@@ -189,20 +189,18 @@ func TestSessionForkTailSuccessMidTurnGuardAndResume(t *testing.T) {
 	}
 
 	// 2. 中间轮次分叉（keepTurns=1 < CompletedTurns=2）必须拒绝，且不得发送 session/fork。
-	midArgs, _ := json.Marshal(map[string]any{
-		"sourceSessionId": "sess-src",
-		"targetSessionId": "sess-mid-fork",
-		"cwd":             workDir,
-		"keepTurns":       1,
+	_, _, midErr := h.RunEngineTurn(pluginapi.EngineTurnRequest{
+		EngineID:        "antigravity",
+		Action:          "fork",
+		SourceSessionID: "sess-src",
+		SessionID:       "sess-mid-fork",
+		TurnID:          "turn-mid-fork",
+		CWD:             workDir,
+		KeepTurns:       1,
 	})
-	midResp, err := h.CallUIRPC(pluginapi.UIRPCRequest{SurfaceID: ui.SettingsSlotID, Method: "forkSession", Args: midArgs})
-	if err != nil {
-		t.Fatalf("ui.rpc forkSession mid call error: %v", err)
-	}
-	var midOut map[string]any
-	_ = json.Unmarshal(midResp.Result, &midOut)
-	if midOut["ok"] == true || !strings.Contains(fmt.Sprint(midOut["error"]), "不支持从中间轮次截断") {
-		t.Fatalf("expected mid-turn fork rejected safely, got %+v", midOut)
+	var midPErr *pluginapi.Error
+	if !errors.As(midErr, &midPErr) || midPErr.Code != pluginapi.CodeUnsupported || !strings.Contains(midPErr.Message, "不支持从中间轮次截断") {
+		t.Fatalf("expected mid-turn fork rejected safely with CodeUnsupported, got %v", midErr)
 	}
 	mu.Lock()
 	if len(forkCalls) != 0 {
@@ -212,20 +210,17 @@ func TestSessionForkTailSuccessMidTurnGuardAndResume(t *testing.T) {
 	mu.Unlock()
 
 	// 3. 末轮无损分叉（keepTurns=2 == CompletedTurns=2）走原生 session/fork 并绑定目标会话。
-	tailArgs, _ := json.Marshal(map[string]any{
-		"sourceSessionId": "sess-src",
-		"targetSessionId": "sess-dst",
-		"cwd":             workDir,
-		"keepTurns":       2,
+	tailRes, _, err := h.RunEngineTurn(pluginapi.EngineTurnRequest{
+		EngineID:        "antigravity",
+		Action:          "fork",
+		SourceSessionID: "sess-src",
+		SessionID:       "sess-dst",
+		TurnID:          "turn-tail-fork",
+		CWD:             workDir,
+		KeepTurns:       2,
 	})
-	tailResp, err := h.CallUIRPC(pluginapi.UIRPCRequest{SurfaceID: ui.SettingsSlotID, Method: "forkSession", Args: tailArgs})
-	if err != nil {
-		t.Fatalf("ui.rpc forkSession tail call error: %v", err)
-	}
-	var tailOut map[string]any
-	_ = json.Unmarshal(tailResp.Result, &tailOut)
-	if tailOut["ok"] != true || tailOut["nativeSessionId"] != "native-forked-2" {
-		t.Fatalf("expected tail fork succeeded with native-forked-2, got %+v", tailOut)
+	if err != nil || tailRes.StopReason != "done" {
+		t.Fatalf("action=fork tail call failed: err=%v res=%+v", err, tailRes)
 	}
 
 	rawDst, ok := h.SessionStoreValue("sess-dst", SessionKeyACPSession)

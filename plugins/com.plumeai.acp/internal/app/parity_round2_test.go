@@ -20,8 +20,8 @@ func newParityTestServer(t *testing.T, runTurn func(context.Context, pluginsdk.E
 		API:     pluginapi.V2_2Range,
 	})
 	if err := srv.Engine(antigravity.EngineID, pluginsdk.EngineHandler{
-		ListModels: func(_ context.Context, _ *pluginsdk.Host) ([]pluginapi.EngineModel, error) {
-			return nil, nil
+		ListModels: func(_ context.Context, _ pluginapi.EngineModelsRequest, _ *pluginsdk.Host) (pluginapi.EngineModelsResponse, error) {
+			return pluginapi.EngineModelsResponse{}, nil
 		},
 		RunTurn: runTurn,
 	}); err != nil {

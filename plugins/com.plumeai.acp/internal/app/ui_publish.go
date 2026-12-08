@@ -145,3 +145,65 @@ func (p *Plugin) buildSettingsState(ctx context.Context, host *pluginsdk.Host) u
 	p.mu.Unlock()
 	return st
 }
+
+type saveSettingsInput struct {
+	OverridePath      string
+	SandboxMode       string
+	PermissionPolicy  string
+	AutoTitleMode     string
+	ExtraBlockedRoots any
+}
+
+func (p *Plugin) applySaveSettings(ctx context.Context, host *pluginsdk.Host, in saveSettingsInput) (NormalizedSettings, int, error) {
+	prev := p.getSettings(ctx, host)
+	overridePath, err := ValidateOverridePath(in.OverridePath)
+	if err != nil {
+		return NormalizedSettings{}, 0, err
+	}
+	sandboxMode, err := ValidateSandboxMode(in.SandboxMode)
+	if err != nil {
+		return NormalizedSettings{}, 0, err
+	}
+	policy, err := ValidatePermissionPolicy(in.PermissionPolicy)
+	if err != nil {
+		return NormalizedSettings{}, 0, err
+	}
+	autoTitleMode, err := ValidateAutoTitleMode(in.AutoTitleMode)
+	if err != nil {
+		return NormalizedSettings{}, 0, err
+	}
+	roots, err := ParseExtraBlockedRootsInput(in.ExtraBlockedRoots)
+	if err != nil {
+		return NormalizedSettings{}, 0, err
+	}
+
+	next := NormalizedSettings{
+		OverridePath:      overridePath,
+		SandboxMode:       sandboxMode,
+		PermissionPolicy:  policy,
+		AutoTitleMode:     autoTitleMode,
+		ExtraBlockedRoots: roots,
+	}
+	if err := PersistNormalizedSettings(ctx, host, next); err != nil {
+		return NormalizedSettings{}, 0, err
+	}
+	p.setCachedSettings(next)
+
+	retired := 0
+	if prev.OverridePath != next.OverridePath || prev.SandboxMode != next.SandboxMode {
+		retired = p.retireAllPools()
+		p.invalidateVersionCache()
+		_ = p.catalogCache.Invalidate(ctx)
+		_ = host.NotifyProviderChanged(ctx, "settings_changed")
+	}
+	return next, retired, nil
+}
+
+func firstPresent(m map[string]any, keys ...string) (any, bool) {
+	for _, k := range keys {
+		if v, exists := m[k]; exists {
+			return v, true
+		}
+	}
+	return nil, false
+}

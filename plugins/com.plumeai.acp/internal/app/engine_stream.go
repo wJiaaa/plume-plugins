@@ -22,6 +22,7 @@ const maxStreamBufBytes = pluginapi.MaxPayloadBytes + 4096
 type turnStreamState struct {
 	ctx              context.Context
 	interactCtx      context.Context
+	nativeSessionID  string
 	cancelCheck      func() bool
 	onCommandsUpdate func([]acpkit.SlashCommand)
 	run              pluginsdk.EngineTurnRun
@@ -209,6 +210,17 @@ func (s *turnStreamState) verificationChallenge(err error) (string, bool) {
 }
 
 func (s *turnStreamState) handleNotification(method string, params json.RawMessage) {
+	// 配合 acpkit 池级单播做纵深归属校验：明确绑定原生会话时拒绝无归属或跨会话通知。
+	if s.nativeSessionID != "" {
+		var payload map[string]any
+		if len(params) == 0 || json.Unmarshal(params, &payload) != nil {
+			return
+		}
+		owner := strings.TrimSpace(strField(payload, "rootSessionId", "parentSessionId", "sessionId"))
+		if owner == "" || owner != s.nativeSessionID {
+			return
+		}
+	}
 	if act, ok := s.dialect.ParseChildUpdate(method, params); ok {
 		s.subagent.HandleActivity(act)
 	}

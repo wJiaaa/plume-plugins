@@ -300,7 +300,11 @@ func NormalizeToolUpdate(rec map[string]any) NormalizedTool {
 		}
 	}
 	rawOutput, hasOut := formatRawOutput(outSrc)
-	diffs := extractToolDiffs(rec, locations, rawInput)
+	fbLoc := ""
+	if len(locations) > 0 {
+		fbLoc = strings.TrimSpace(locations[0].Path)
+	}
+	diffs := acpkit.ExtractToolDiffs(rec, fbLoc, stringVal(rawInput["path"]))
 	var firstDiff *NormalizedToolDiff
 	if len(diffs) > 0 {
 		cp := diffs[0]

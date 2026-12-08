@@ -27,11 +27,27 @@ func abortOrErrorTurnResult(ctx context.Context, err error) pluginapi.EngineTurn
 	return pluginapi.EngineTurnResult{StopReason: "error", ErrorMessage: translator.FormatErrorMessage(err)}
 }
 
+// RunRevertTurn 执行 action="revert" 原生会话回合回退动作。
+func (c *SessionCoordinator) RunRevertTurn(ctx context.Context, run TurnRun) pluginapi.EngineTurnResult {
+	if _, early := c.probeReadyCLI(ctx); early != nil {
+		return *early
+	}
+	return c.runRevertTurn(ctx, run)
+}
+
 func (c *SessionCoordinator) runRevertTurn(ctx context.Context, run TurnRun) pluginapi.EngineTurnResult {
 	if err := c.RevertSession(ctx, run.SessionStore(), run.Request().KeepTurns); err != nil {
 		return abortOrErrorTurnResult(ctx, err)
 	}
 	return pluginapi.EngineTurnResult{StopReason: "done"}
+}
+
+// RunForkTurn 执行 action="fork" 原生会话分叉动作。
+func (c *SessionCoordinator) RunForkTurn(ctx context.Context, run TurnRun) pluginapi.EngineTurnResult {
+	if _, early := c.probeReadyCLI(ctx); early != nil {
+		return *early
+	}
+	return c.runForkTurn(ctx, run)
 }
 
 func (c *SessionCoordinator) runForkTurn(ctx context.Context, run TurnRun) pluginapi.EngineTurnResult {

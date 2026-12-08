@@ -11,6 +11,7 @@ import (
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/ui"
 	"github.com/wJiaaa/plume/pkg/pluginapi"
 	"github.com/wJiaaa/plume/pkg/pluginsdk/plugintest"
+	"github.com/wJiaaa/plume/pkg/uischema"
 )
 
 func TestComputeTurnSandboxWorkspaceAndReadOnlyIsolation(t *testing.T) {
@@ -106,10 +107,22 @@ func TestHostStdioAdapterSpawnWithSeedsEncodesWirePayload(t *testing.T) {
 	}
 
 	// 显式切为 dedicated 后验证 TempDirSeedFiles 线协议透传。
-	if _, err := h.CallUIRPC(pluginapi.UIRPCRequest{
+	savePayload, _ := json.Marshal(uischema.ActionEvent{
+		DocumentID: ui.SettingsSlotID,
+		Slot:       uischema.SlotNativeSettings,
+		Revision:   1,
+		ActionID:   ui.ActionSaveSettings,
+		Values: map[string]json.RawMessage{
+			ui.FieldSandboxMode:      json.RawMessage(`"workspace-write"`),
+			ui.FieldPermissionPolicy: json.RawMessage(`"follow"`),
+			ui.FieldAutoTitleMode:    json.RawMessage(`"dedicated"`),
+		},
+	})
+	if err := h.TriggerUIAction(pluginapi.UIActionRequest{
 		SurfaceID: ui.SettingsSlotID,
-		Method:    "saveSettings",
-		Args:      json.RawMessage(`{"autoTitleMode":"dedicated"}`),
+		SlotID:    ui.SettingsSlotID,
+		ActionID:  ui.ActionSaveSettings,
+		Payload:   savePayload,
 	}); err != nil {
 		t.Fatalf("saveSettings(dedicated) failed: %v", err)
 	}

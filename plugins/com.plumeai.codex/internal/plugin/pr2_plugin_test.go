@@ -122,10 +122,10 @@ func TestPR5PluginExtV1HandshakeCWDCommandsAndBranchActions(t *testing.T) {
 		t.Fatalf("expected FeatureEngineExtV1 in Hello.Features, got %v", hello.Features)
 	}
 
-	// 验证按目录 ListCommandsForCWD 接线。
-	cmds, err := p.handleListCommandsForCWD(context.Background(), "/ws/proj-x", nil)
-	if err != nil || len(cmds) != 1 || cmds[0].Name != "proj-x-skill" {
-		t.Fatalf("handleListCommandsForCWD failed: cmds=%+v err=%v", cmds, err)
+	// 验证按目录 engine.models(cwd) 斜杠命令接线。
+	modelsResp, err := p.handleListModels(context.Background(), pluginapi.EngineModelsRequest{EngineID: EngineID, CWD: "/ws/proj-x"}, nil)
+	if err != nil || len(modelsResp.Commands) != 1 || modelsResp.Commands[0].Name != "proj-x-skill" {
+		t.Fatalf("handleListModels(CWD) failed: resp=%+v err=%v", modelsResp, err)
 	}
 	mu.Lock()
 	if len(gotSkillsCWDs) != 1 || gotSkillsCWDs[0] != "/ws/proj-x" {

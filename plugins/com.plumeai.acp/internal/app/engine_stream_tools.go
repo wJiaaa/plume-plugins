@@ -142,6 +142,7 @@ func (s *turnStreamState) handleToolEvent(upd acpkit.RawSessionUpdate) {
 	}
 	for _, pw := range willWrites {
 		if wwEv, err := acpkit.BuildFileWillWriteEvent(s.run.Request.TurnID, s.run.Request.SessionID, pw.path, pw.state); err == nil {
+			wwEv.ToolCallID = rawID
 			s.emit(wwEv)
 		}
 	}
@@ -152,6 +153,7 @@ func (s *turnStreamState) handleToolEvent(upd acpkit.RawSessionUpdate) {
 		if !norm.IsError && len(mergedDiffs) > 0 {
 			for _, fd := range acpkit.MergeToolDiffs(nil, mergedDiffs) {
 				if fcEv, err := acpkit.BuildFileChangedEvent(s.run.Request.TurnID, s.run.Request.SessionID, fd); err == nil {
+					fcEv.ToolCallID = rawID
 					s.emit(fcEv)
 				}
 			}

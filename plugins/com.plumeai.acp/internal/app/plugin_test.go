@@ -553,20 +553,27 @@ func TestPluginEndToEndEngineAndNativeUI(t *testing.T) {
 	}
 
 	// 显式开启 dedicated 模式不重建主对话进程池，且允许隔离起标题。
-	saveAutoTitleResp, err := h.CallUIRPC(pluginapi.UIRPCRequest{
-		SurfaceID: ui.SettingsSlotID,
-		Method:    "saveSettings",
-		Args:      json.RawMessage(`{"autoTitleMode":"dedicated"}`),
+	fake.mu.Lock()
+	procsBefore := len(fake.procs)
+	fake.mu.Unlock()
+	dedPayload, _ := json.Marshal(uischema.ActionEvent{
+		DocumentID: ui.SettingsSlotID, Slot: uischema.SlotNativeSettings, Revision: 1, ActionID: ui.ActionSaveSettings,
+		Values: map[string]json.RawMessage{
+			ui.FieldSandboxMode:      json.RawMessage(`"workspace-write"`),
+			ui.FieldPermissionPolicy: json.RawMessage(`"follow"`),
+			ui.FieldAutoTitleMode:    json.RawMessage(`"dedicated"`),
+		},
 	})
-	if err != nil {
+	if err := h.TriggerUIAction(pluginapi.UIActionRequest{
+		SurfaceID: ui.SettingsSlotID, SlotID: ui.SettingsSlotID, ActionID: ui.ActionSaveSettings, Payload: dedPayload,
+	}); err != nil {
 		t.Fatalf("saveSettings autoTitleMode=dedicated failed: %v", err)
 	}
-	var saveAutoTitleOut struct {
-		OK          bool `json:"ok"`
-		RetiredPool int  `json:"retiredPool"`
-	}
-	if err := json.Unmarshal(saveAutoTitleResp.Result, &saveAutoTitleOut); err != nil || !saveAutoTitleOut.OK || saveAutoTitleOut.RetiredPool != 0 {
-		t.Fatalf("expected autoTitleMode update ok with 0 retired pools, got %s err=%v", string(saveAutoTitleResp.Result), err)
+	fake.mu.Lock()
+	procsAfter := len(fake.procs)
+	fake.mu.Unlock()
+	if procsAfter < procsBefore {
+		t.Fatalf("expected autoTitleMode update not to retire pools: procs %d -> %d", procsBefore, procsAfter)
 	}
 	titleRes, titleEvs, err := h.RunEngineTurn(pluginapi.EngineTurnRequest{EngineID: "antigravity", Action: "title", Text: "帮我查 bug"})
 	if err != nil || titleRes.Text != "沙箱隔离标题" || len(titleEvs) != 1 || titleEvs[0].Kind != "session_title" {
@@ -680,15 +687,13 @@ func TestPluginEndToEndEngineAndNativeUI(t *testing.T) {
 		}
 	}
 
-	// 兼容 ui.rpc 全部核心方法。
-	for _, method := range []string{"getStatus", "recheck", "refreshModels", "queryUsage", "resetSession"} {
-		resp, err := h.CallUIRPC(pluginapi.UIRPCRequest{SurfaceID: ui.SettingsSlotID, Method: method})
-		if err != nil || len(resp.Result) == 0 {
-			t.Fatalf("ui.rpc %s failed: err=%v resp=%+v", method, err, resp)
-		}
+	// 确认纯原生 UI 路径已彻底移除旧 ui.rpc 兼容层，且手动侧栏刷新触发 `agy usage --json`。
+	if _, rpcErr := h.CallUIRPC(pluginapi.UIRPCRequest{SurfaceID: ui.SettingsSlotID, Method: "getStatus"}); rpcErr == nil {
+		t.Fatal("expected legacy ui.rpc getStatus to be unsupported after removing compat layer")
 	}
-	if _, ok := h.SessionStoreValue("sess-e2e", "acp_session"); ok {
-		t.Fatal("resetSession should have cleared acp_session")
+	deadline := time.Now().Add(3 * time.Second)
+	for fake.usageSubcmdCount.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(15 * time.Millisecond)
 	}
 	if fake.usageSubcmdCount.Load() == 0 {
 		t.Fatal("expected agy >= 1.5.22 to invoke `agy usage --json` subcommand")

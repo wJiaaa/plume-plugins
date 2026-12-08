@@ -4,6 +4,7 @@ package antigravity
 import (
 	"context"
 	"errors"
+	"fmt"
 	"regexp"
 	"strings"
 	"sync"
@@ -17,7 +18,6 @@ import (
 const (
 	DefaultTitleTimeout   = 15 * time.Second
 	DefaultOneshotTimeout = 60 * time.Second
-	maxTitleInputRunes    = 500
 	maxTitleOutputRunes   = 30
 	minTitleOutputRunes   = 2
 	maxTitleRawBytes      = 4096
@@ -67,18 +67,9 @@ type TitleGenOptions struct {
 	Timeout          time.Duration
 }
 
-// BuildTitlePrompt 构造用于隔离标题生成的精简提示词。
+// BuildTitlePrompt 委托 enginekit.BuildTitlePrompt 构造用于隔离标题生成的精简提示词。
 func BuildTitlePrompt(userMsg, assistantMsg string) string {
-	u := truncateRunes(strings.TrimSpace(userMsg), maxTitleInputRunes)
-	a := truncateRunes(strings.TrimSpace(assistantMsg), maxTitleInputRunes)
-	var b strings.Builder
-	b.WriteString("请根据以下对话内容生成一个简短的纯文本对话标题（不超过 18 个字，与用户语言一致）。只输出标题文本，不要加引号、序号、Markdown 或任何解释；严禁调用任何工具、读取文件或执行命令。\n\n用户：")
-	b.WriteString(u)
-	if a != "" {
-		b.WriteString("\n\n助手：")
-		b.WriteString(a)
-	}
-	return b.String()
+	return enginekit.BuildTitlePrompt(userMsg, assistantMsg)
 }
 
 // CleanSessionTitle 清洗模型输出的标题：去思考块、代码围栏、前缀、成对引号括号与末尾标点，限制在 2..30 字符。
@@ -133,14 +124,6 @@ func stripWrappingPairs(s string) string {
 		}
 	}
 	return s
-}
-
-func truncateRunes(s string, max int) string {
-	r := []rune(s)
-	if len(r) <= max {
-		return s
-	}
-	return string(r[:max])
 }
 
 // RunOneshot 拉起隔离临时 agy 子进程执行单轮纯文本推理：
@@ -262,8 +245,9 @@ func RunOneshot(ctx context.Context, opts OneshotOptions) (OneshotResult, error)
 		return OneshotResult{}, err
 	}
 	if modelID := strings.TrimSpace(opts.ModelID); modelID != "" {
-		// 指定模型切换失败时回退默认模型继续完成单轮推理。
-		_, _ = conn.SessionSetConfigOption(tctx, sess.SessionID, "model", modelID, 5*time.Second)
+		if _, err := conn.SessionSetConfigOption(tctx, sess.SessionID, "model", modelID, 5*time.Second); err != nil {
+			return OneshotResult{}, fmt.Errorf("failed to select model %q for oneshot: %w", modelID, err)
+		}
 	}
 
 	rawPrompt := opts.Prompt

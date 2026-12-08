@@ -5,7 +5,6 @@ package app
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -23,9 +22,6 @@ import (
 const (
 	PluginID      = "com.plumeai.acp"
 	PluginVersion = "0.2.0"
-
-	versionSuccessTTL = 60 * time.Second
-	versionFailureTTL = 10 * time.Second
 )
 
 // Options 允许测试覆写连接池空闲超时或探测等待时长。
@@ -140,12 +136,10 @@ func NewServer(opts Options) (*pluginsdk.Server, *Plugin, error) {
 	p := NewPlugin(opts)
 
 	if err := srv.Engine(antigravity.EngineID, pluginsdk.EngineHandler{
-		ListModelsForRequest: p.listModelsForRequest,
-		ListModels:           p.listModels,
-		ListCommands:         p.listCommands,
-		RunTurn:              p.runTurn,
-		SteerTurn:            p.steerTurn,
-		CancelTurn:           p.cancelTurn,
+		ListModels: p.listModels,
+		RunTurn:    p.runTurn,
+		SteerTurn:  p.steerTurn,
+		CancelTurn: p.cancelTurn,
 	}); err != nil {
 		return nil, nil, err
 	}
@@ -165,9 +159,6 @@ func NewServer(opts Options) (*pluginsdk.Server, *Plugin, error) {
 		return nil, nil, err
 	}
 	if err := srv.OnUIAction(p.handleUIAction); err != nil {
-		return nil, nil, err
-	}
-	if err := srv.OnUIRPC(p.handleUIRPC); err != nil {
 		return nil, nil, err
 	}
 	return srv, p, nil
@@ -265,274 +256,7 @@ func (p *Plugin) retireAllPools() int {
 	return n
 }
 
-func (p *Plugin) checkCLIVersion(ctx context.Context, host *pluginsdk.Host, overridePath string, force bool) (antigravity.VersionCheckResult, error) {
-	p.bindHost(host)
-	normOver := strings.TrimSpace(overridePath)
-	if !force {
-		p.mu.Lock()
-		if p.cachedCLI != nil && p.cachedCLIOver == normOver {
-			ttl := versionFailureTTL
-			if p.cachedCLI.Found && p.cachedCLI.Supported {
-				ttl = versionSuccessTTL
-			}
-			if time.Since(p.cachedCLIAt) < ttl {
-				cached := *p.cachedCLI
-				p.mu.Unlock()
-				return cached, nil
-			}
-		}
-		p.mu.Unlock()
-	}
-
-	res, err := antigravity.CheckVersion(ctx, antigravity.VersionCheckOptions{
-		Bridge:       p.bridge,
-		OverridePath: normOver,
-	})
-	if err != nil {
-		return antigravity.VersionCheckResult{}, err
-	}
-	p.mu.Lock()
-	cp := res
-	p.cachedCLI = &cp
-	p.cachedCLIOver = normOver
-	p.cachedCLIAt = time.Now()
-	p.mu.Unlock()
-	return res, nil
-}
-
-func (p *Plugin) invalidateVersionCache() {
-	p.mu.Lock()
-	p.cachedCLI = nil
-	p.cachedCLIAt = time.Time{}
-	p.mu.Unlock()
-}
-
-// runDiscovery 使用 enginekit.ModelCatalogCache 管理模型目录缓存：
-// Force=true 时穿透版本与模型缓存并实时重探 CLI 与模型；任何报错原样冒泡且绝不写正缓存，空模型列表亦不写正缓存。
-func (p *Plugin) runDiscovery(ctx context.Context, host *pluginsdk.Host, force bool) (antigravity.DiscoverModelsResult, error) {
-	p.bindHost(host)
-	settings := p.getSettings(ctx, host)
-
-	var (
-		fingerprint string
-		resolvedCLI antigravity.VersionCheckResult
-		hasCLI      bool
-	)
-	if force {
-		cli, err := p.checkCLIVersion(ctx, host, settings.OverridePath, true)
-		if err != nil {
-			p.recordDiscoveryFailure(err, antigravity.VersionCheckResult{}, settings.OverridePath)
-			return antigravity.DiscoverModelsResult{}, err
-		}
-		if !cli.Found || !cli.Supported {
-			msg := strings.TrimSpace(cli.Error)
-			if msg == "" {
-				msg = fmt.Sprintf("agy CLI 不可用或版本低于 %s。", antigravity.MinVersion)
-			}
-			err := pluginapi.NewError(pluginapi.CodeDependencyMissing, msg)
-			p.recordDiscoveryFailure(err, cli, settings.OverridePath)
-			return antigravity.DiscoverModelsResult{CLI: cli}, err
-		}
-		resolvedCLI = cli
-		fingerprint = cli.Fingerprint
-		hasCLI = true
-	} else {
-		resolved, err := p.bridge.Resolve(ctx, pluginsdk.ProcessResolveRequest{
-			Binary:       antigravity.BinaryName,
-			OverridePath: strings.TrimSpace(settings.OverridePath),
-		})
-		if err != nil {
-			p.recordDiscoveryFailure(err, antigravity.VersionCheckResult{}, settings.OverridePath)
-			return antigravity.DiscoverModelsResult{}, err
-		}
-		if !resolved.Found {
-			msg := fmt.Sprintf("未在本机找到 agy CLI，请安装 Antigravity CLI (>= %s) 并确认已加入 PATH。", antigravity.MinVersion)
-			cli := antigravity.VersionCheckResult{Found: false, Error: msg}
-			err := pluginapi.NewError(pluginapi.CodeDependencyMissing, msg)
-			p.recordDiscoveryFailure(err, cli, settings.OverridePath)
-			return antigravity.DiscoverModelsResult{CLI: cli}, err
-		}
-		fingerprint = resolved.Fingerprint
-		resolvedCLI = antigravity.VersionCheckResult{
-			Found:         true,
-			Path:          resolved.Path,
-			Fingerprint:   resolved.Fingerprint,
-			SSHEnvVar:     resolved.SSHEnvVar,
-			Platform:      resolved.Platform,
-			ProtectedDirs: resolved.ProtectedDirs,
-		}
-	}
-
-	var (
-		liveCatalog *antigravity.DiscoveredCatalog
-		liveCLI     *antigravity.VersionCheckResult
-	)
-	catRes, err := p.catalogCache.GetOrFetch(ctx, fingerprint, force, func(fctx context.Context) (enginekit.CatalogSnapshot, error) {
-		cli := resolvedCLI
-		if !hasCLI {
-			checked, cerr := p.checkCLIVersion(fctx, host, settings.OverridePath, false)
-			if cerr != nil {
-				return enginekit.CatalogSnapshot{}, cerr
-			}
-			if !checked.Found || !checked.Supported {
-				msg := strings.TrimSpace(checked.Error)
-				if msg == "" {
-					msg = fmt.Sprintf("agy CLI 不可用或版本低于 %s。", antigravity.MinVersion)
-				}
-				cliCp := checked
-				liveCLI = &cliCp
-				return enginekit.CatalogSnapshot{}, pluginapi.NewError(pluginapi.CodeDependencyMissing, msg)
-			}
-			cli = checked
-		}
-		cliCp := cli
-		liveCLI = &cliCp
-
-		cat, derr := antigravity.DiscoverModelsLive(fctx, antigravity.DiscoverModelsOptions{
-			Bridge:        p.bridge,
-			OverridePath:  settings.OverridePath,
-			ClientName:    PluginID,
-			ClientVersion: PluginVersion,
-			CommandsWait:  p.opts.CommandsWait,
-			UsageWait:     p.opts.UsageWait,
-		}, cli)
-		if derr != nil {
-			return enginekit.CatalogSnapshot{}, derr
-		}
-		catCp := cat
-		liveCatalog = &catCp
-		return enginekit.CatalogSnapshot{
-			SchemaVersion: antigravity.CatalogCacheSchemaVersion,
-			Fingerprint:   cli.Fingerprint,
-			Version:       cli.Version,
-			Models:        toEngineModels(cat.Models),
-			Commands:      toEngineSlashCommands(cat.Commands),
-			FetchedAtMs:   cat.FetchedAtMs,
-		}, nil
-	})
-	if err != nil {
-		errCLI := resolvedCLI
-		if liveCLI != nil {
-			errCLI = *liveCLI
-		}
-		p.recordDiscoveryFailure(err, errCLI, settings.OverridePath)
-		return antigravity.DiscoverModelsResult{CLI: errCLI}, err
-	}
-
-	// 兼容从持久缓存命中的旧版本记录：若版本号低于最低要求则穿透重探。
-	if catRes.FromCache {
-		if cmp, cerr := antigravity.CompareSemver(catRes.Snapshot.Version, antigravity.MinVersion); cerr != nil || cmp < 0 {
-			return p.runDiscovery(ctx, host, true)
-		}
-	}
-
-	finalCLI := resolvedCLI
-	if liveCLI != nil {
-		finalCLI = *liveCLI
-	} else {
-		finalCLI.Version = catRes.Snapshot.Version
-		finalCLI.Supported = true
-	}
-
-	var finalCat antigravity.DiscoveredCatalog
-	if liveCatalog != nil {
-		finalCat = *liveCatalog
-	} else {
-		finalCat = catalogFromSnapshot(catRes.Snapshot)
-	}
-	res := antigravity.DiscoverModelsResult{
-		Catalog:   finalCat,
-		CLI:       finalCLI,
-		FromCache: catRes.FromCache,
-	}
-
-	p.mu.Lock()
-	p.modelsError = ""
-	cp := res
-	p.lastDiscovery = &cp
-	cliCp := finalCLI
-	p.cachedCLI = &cliCp
-	p.cachedCLIOver = settings.OverridePath
-	p.cachedCLIAt = time.Now()
-	p.mu.Unlock()
-	return res, nil
-}
-
-func (p *Plugin) recordDiscoveryFailure(err error, cli antigravity.VersionCheckResult, overridePath string) {
-	p.mu.Lock()
-	p.modelsError = err.Error()
-	if cli.Found || cli.Error != "" {
-		cp := cli
-		p.cachedCLI = &cp
-		p.cachedCLIOver = overridePath
-		p.cachedCLIAt = time.Now()
-	}
-	p.mu.Unlock()
-}
-
-func (p *Plugin) listModelsForRequest(ctx context.Context, req pluginapi.EngineModelsRequest, host *pluginsdk.Host) (pluginapi.EngineModelsResponse, error) {
-	force := req.Force || pluginsdk.EngineModelsForceFromContext(ctx)
-	res, err := p.runDiscovery(ctx, host, force)
-	if err != nil {
-		return pluginapi.EngineModelsResponse{}, err
-	}
-	return pluginapi.EngineModelsResponse{
-		Models:   toEngineModels(res.Catalog.Models),
-		Commands: toEngineSlashCommands(res.Catalog.Commands),
-	}, nil
-}
-
-func (p *Plugin) listModels(ctx context.Context, host *pluginsdk.Host) ([]pluginapi.EngineModel, error) {
-	resp, err := p.listModelsForRequest(ctx, pluginapi.EngineModelsRequest{
-		EngineID: antigravity.EngineID,
-		Force:    pluginsdk.EngineModelsForceFromContext(ctx),
-	}, host)
-	if err != nil {
-		return nil, err
-	}
-	return resp.Models, nil
-}
-
-func (p *Plugin) listCommands(ctx context.Context, host *pluginsdk.Host) ([]pluginapi.EngineSlashCommand, error) {
-	cmds := p.resolveKnownSlashCommands(ctx, host)
-	return toEngineSlashCommands(cmds), nil
-}
-
-func (p *Plugin) resolveKnownSlashCommands(ctx context.Context, host *pluginsdk.Host) []acpkit.SlashCommand {
-	p.bindHost(host)
-	p.mu.Lock()
-	if p.lastDiscovery != nil && len(p.lastDiscovery.Catalog.Commands) > 0 {
-		cmds := append([]acpkit.SlashCommand(nil), p.lastDiscovery.Catalog.Commands...)
-		p.mu.Unlock()
-		return antigravity.FilterSlashCommands(cmds)
-	}
-	p.mu.Unlock()
-
-	if snap, ok := p.catalogCache.Peek(); ok && len(snap.Commands) > 0 {
-		return antigravity.FilterSlashCommands(slashCommandsFromEngine(snap.Commands))
-	}
-	if host != nil {
-		if raw, found, err := host.Store().Get(ctx, antigravity.CatalogCacheStoreKey); err == nil && found && len(raw) > 0 {
-			var snap enginekit.CatalogSnapshot
-			if json.Unmarshal(raw, &snap) == nil && len(snap.Commands) > 0 {
-				return antigravity.FilterSlashCommands(slashCommandsFromEngine(snap.Commands))
-			}
-		}
-	}
-	return nil
-}
-
-func (p *Plugin) updateCachedSlashCommands(cmds []acpkit.SlashCommand) {
-	filtered := antigravity.FilterSlashCommands(cmds)
-	p.mu.Lock()
-	if p.lastDiscovery == nil {
-		p.lastDiscovery = &antigravity.DiscoverModelsResult{}
-	}
-	p.lastDiscovery.Catalog.Commands = filtered
-	p.mu.Unlock()
-}
-
-func (p *Plugin) handleStateSync(ctx context.Context, body pluginapi.StateSyncBody) error {
+func (p *Plugin) handleStateSync(_ context.Context, body pluginapi.StateSyncBody) error {
 	switch body.Scope {
 	case "sessionStore":
 		p.sessionStore.HandleStateSync(body)
@@ -541,6 +265,16 @@ func (p *Plugin) handleStateSync(ctx context.Context, body pluginapi.StateSyncBo
 		p.cachedSettings = nil
 		p.mu.Unlock()
 		p.invalidateVersionCache()
+	case "store":
+		var data struct {
+			Key string `json:"key"`
+		}
+		_ = json.Unmarshal(body.Data, &data)
+		key := strings.TrimSpace(data.Key)
+		// 仅驱逐内存镜像，绝不反向删除已落盘的宿主 KV 缓存。
+		if key == "" || key == antigravity.CatalogCacheStoreKey {
+			p.catalogCache.EvictMemory()
+		}
 	}
 	return nil
 }

@@ -106,8 +106,27 @@ func (c *SessionCoordinator) resolveProtectedDirs(cli CLIInfo) []string {
 	return enginekit.MergeBlockedRoots(cli.ProtectedDirs, extra)
 }
 
+// RunOneshotTurn 执行 v2.2 action="oneshot" 无工具纯文本隔离单轮生成。
+func (c *SessionCoordinator) RunOneshotTurn(ctx context.Context, run TurnRun) pluginapi.EngineTurnResult {
+	cli, early := c.probeReadyCLI(ctx)
+	if early != nil {
+		return *early
+	}
+	return c.runOneshotTurn(ctx, run, cli)
+}
+
+func isOneshotForbiddenToolEvent(kind string) bool {
+	switch kind {
+	case "tool_use_start", "tool_use_delta", "tool_start", "tool_output_delta", "tool_done", "file_will_write", "file_changed":
+		return true
+	default:
+		return false
+	}
+}
+
 // runOneshotTurn 执行 v2.2 action="oneshot" 无工具纯文本隔离单轮生成：
 // - 使用 ephemeral + read-only 临时线程，拒绝任何反向工具审批/问答请求；
+// - 一旦检测到实际工具活动事件立即中止回合并返回失败，绝不吞掉工具事件报成功；
 // - 绝不读取或写入 run.SessionStore()，不污染或新建持久化会话绑定；
 // - 返回真实正文、思考与 token 用量，失败或取消时原样返回真实停止原因与错误。
 func (c *SessionCoordinator) runOneshotTurn(ctx context.Context, run TurnRun, cli CLIInfo) pluginapi.EngineTurnResult {
@@ -171,22 +190,58 @@ func (c *SessionCoordinator) runOneshotTurn(ctx context.Context, run TurnRun, cl
 	}()
 
 	var (
-		transMu     sync.Mutex
-		turnIDMu    sync.Mutex
-		codexTurnID string
-		doneCh      = make(chan turnTerminalState, 1)
-		settleOnce  sync.Once
-		trans       = translator.New(translator.Options{
-			Emit: func(ev pluginapi.EngineTurnEvent) error {
-				// oneshot 为无工具纯文本单轮生成，仅透传文本与思考增量。
-				if ev.Kind != "text" && ev.Kind != "thinking" {
-					return nil
-				}
-				return run.Emit(ctx, ev)
-			},
-		})
+		transMu       sync.Mutex
+		turnIDMu      sync.Mutex
+		violationMu   sync.Mutex
+		toolViolation string
+		codexTurnID   string
+		doneCh        = make(chan turnTerminalState, 1)
+		settleOnce    sync.Once
+		interruptOnce sync.Once
 	)
 	settle := func(st turnTerminalState) { settleOnce.Do(func() { doneCh <- st }) }
+	interruptTurn := func() {
+		interruptOnce.Do(func() {
+			turnIDMu.Lock()
+			target := codexTurnID
+			turnIDMu.Unlock()
+			if target == "" {
+				return
+			}
+			ictx, icancel := context.WithTimeout(context.Background(), turnInterruptTimeout)
+			_, _ = c.host.Request(ictx, protocol.MethodTurnInterrupt, map[string]any{
+				"threadId": thr.threadID,
+				"turnId":   target,
+			}, turnInterruptTimeout, ver)
+			icancel()
+		})
+	}
+	trans := translator.New(translator.Options{
+		Emit: func(ev pluginapi.EngineTurnEvent) error {
+			// oneshot 严禁任何工具调用或文件写操作：一旦产生工具活动事件立即判失败并中止回合。
+			if isOneshotForbiddenToolEvent(ev.Kind) {
+				msg := "oneshot turn aborted: tool activity is forbidden (" + ev.Kind + ")"
+				violationMu.Lock()
+				if toolViolation == "" {
+					toolViolation = msg
+				}
+				violationMu.Unlock()
+				go interruptTurn()
+				settle(turnTerminalState{kind: "completed", status: "failed", errorMsg: msg})
+				return nil
+			}
+			if ev.Kind != "text" && ev.Kind != "thinking" {
+				return nil
+			}
+			violationMu.Lock()
+			violated := toolViolation != ""
+			violationMu.Unlock()
+			if violated {
+				return nil
+			}
+			return run.Emit(ctx, ev)
+		},
+	})
 
 	disposeSub := c.host.SubscribeThread(thr.threadID, protocol.ThreadSubscriptionHandlers{
 		OnNotification: func(method string, params map[string]any) {
@@ -255,22 +310,20 @@ func (c *SessionCoordinator) runOneshotTurn(ctx context.Context, run TurnRun, cl
 	select {
 	case terminal = <-doneCh:
 	case <-ctx.Done():
-		turnIDMu.Lock()
-		target := codexTurnID
-		turnIDMu.Unlock()
-		if target != "" {
-			ictx, icancel := context.WithTimeout(context.Background(), turnInterruptTimeout)
-			_, _ = c.host.Request(ictx, protocol.MethodTurnInterrupt, map[string]any{
-				"threadId": thr.threadID,
-				"turnId":   target,
-			}, turnInterruptTimeout, ver)
-			icancel()
-		}
+		interruptTurn()
 		return pluginapi.EngineTurnResult{StopReason: "aborted"}
 	}
 
 	aborted := ctx.Err() != nil
-	return finalizeTurnResult(&transMu, trans, terminal, aborted, nil)
+	res := finalizeTurnResult(&transMu, trans, terminal, aborted, nil)
+	violationMu.Lock()
+	violation := toolViolation
+	violationMu.Unlock()
+	if violation != "" {
+		res.StopReason = "error"
+		res.ErrorMessage = violation
+	}
+	return res
 }
 
 func (c *SessionCoordinator) requestEphemeralTurnWithFallback(ctx context.Context, params map[string]any, codexVersion string) (json.RawMessage, error) {

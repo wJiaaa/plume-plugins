@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -415,10 +416,11 @@ func TestDiscoverModelsLiveAndFingerprintCache(t *testing.T) {
 }
 
 type mockTitleBridge struct {
-	mu       sync.Mutex
-	listener func(pluginapi.ProcessStdioEvent)
-	onPrompt func(emit func(any), rid any)
-	killed   bool
+	mu          sync.Mutex
+	listener    func(pluginapi.ProcessStdioEvent)
+	onSetConfig func(emit func(any), rid any)
+	onPrompt    func(emit func(any), rid any)
+	killed      bool
 }
 
 func (b *mockTitleBridge) Resolve(_ context.Context, _ pluginsdk.ProcessResolveRequest) (enginekit.ResolveResult, error) {
@@ -460,6 +462,12 @@ func (b *mockTitleBridge) Write(_ context.Context, procID string, data []byte) (
 			go emit(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"protocolVersion": 1}})
 		case "session/new":
 			go emit(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"sessionId": "title-s1"}})
+		case "session/set_config_option":
+			if b.onSetConfig != nil {
+				go b.onSetConfig(emit, id)
+			} else {
+				go emit(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{}})
+			}
 		case "session/prompt":
 			if b.onPrompt != nil {
 				go b.onPrompt(emit, id)
@@ -563,7 +571,36 @@ func TestGenerateSessionTitleCapsRawOutput(t *testing.T) {
 	if got != "连接池泄漏排查" {
 		t.Fatalf("expected clean first-line title under raw byte cap, got %q", got)
 	}
-	if !strings.Contains(BuildTitlePrompt("排查连接池", ""), "严禁调用任何工具") {
+	if !strings.Contains(BuildTitlePrompt("排查连接池", ""), "Do not invoke any tools") {
 		t.Fatal("BuildTitlePrompt must explicitly forbid tool calls")
+	}
+}
+
+func TestRunOneshotFailsWhenExplicitModelSelectionFails(t *testing.T) {
+	var promptCalled atomic.Bool
+	br := &mockTitleBridge{
+		onSetConfig: func(emit func(any), rid any) {
+			emit(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      rid,
+				"error":   map[string]any{"code": -32000, "message": "model_unavailable: unknown model"},
+			})
+		},
+		onPrompt: func(emit func(any), rid any) {
+			promptCalled.Store(true)
+			emit(map[string]any{"jsonrpc": "2.0", "id": rid, "result": map[string]any{"stopReason": "end_turn"}})
+		},
+	}
+	_, err := RunOneshot(context.Background(), OneshotOptions{
+		Bridge:  br,
+		ModelID: "gemini-3-pro",
+		Prompt:  "hello",
+		Timeout: 2 * time.Second,
+	})
+	if err == nil || !strings.Contains(err.Error(), "gemini-3-pro") {
+		t.Fatalf("expected explicit model selection failure error, got err=%v", err)
+	}
+	if promptCalled.Load() {
+		t.Fatal("RunOneshot must NOT fall back to default model and invoke session/prompt when explicit model selection fails")
 	}
 }

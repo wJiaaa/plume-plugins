@@ -121,7 +121,17 @@ func (d *DiscoveryService) PeekCachedCatalog() (enginekit.CatalogSnapshot, bool)
 	return d.catalogCache.Peek()
 }
 
-// InvalidateModelCache 立即失效模型目录缓存（如收到宿主 state.sync store 清理通知）。
+// EvictModelCacheMemory 仅失效内存中的模型与元数据缓存，绝不删除持久化 KVStore（供 state.sync 回推响应使用）。
+func (d *DiscoveryService) EvictModelCacheMemory() {
+	if d.catalogCache != nil {
+		d.catalogCache.EvictMemory()
+	}
+	d.mu.Lock()
+	d.metaHydrated = false
+	d.mu.Unlock()
+}
+
+// InvalidateModelCache 立即失效内存与持久化模型目录缓存，迫使下次查询重新拉取。
 func (d *DiscoveryService) InvalidateModelCache(ctx context.Context) {
 	if d.catalogCache != nil {
 		_ = d.catalogCache.Invalidate(ctx)

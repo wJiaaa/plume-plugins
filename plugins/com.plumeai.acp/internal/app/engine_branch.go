@@ -4,7 +4,6 @@ package app
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -141,35 +140,21 @@ func (p *Plugin) ForkSession(ctx context.Context, host *pluginsdk.Host, in ForkS
 	return nextState, nil
 }
 
-func (p *Plugin) handleForkSessionRPC(ctx context.Context, req pluginapi.UIRPCRequest, host *pluginsdk.Host) (pluginapi.UIRPCResponse, error) {
-	var args struct {
-		SourceSessionID string `json:"sourceSessionId"`
-		TargetSessionID string `json:"targetSessionId"`
-		CWD             string `json:"cwd"`
-		KeepTurns       int    `json:"keepTurns"`
-	}
-	if len(req.Args) > 0 {
-		if err := json.Unmarshal(req.Args, &args); err != nil {
-			return marshalRPCResult(map[string]any{"ok": false, "error": "分叉参数 JSON 格式无效。"})
-		}
-	}
-	if strings.TrimSpace(args.TargetSessionID) == "" {
-		args.TargetSessionID = strings.TrimSpace(req.SessionID)
-	}
-	st, err := p.ForkSession(ctx, host, ForkSessionInput{
-		SourceSessionID: args.SourceSessionID,
-		TargetSessionID: args.TargetSessionID,
-		CWD:             args.CWD,
-		KeepTurns:       args.KeepTurns,
+func (p *Plugin) runForkTurn(ctx context.Context, run pluginsdk.EngineTurnRun) (pluginapi.EngineTurnResult, error) {
+	req := run.Request
+	_, err := p.ForkSession(ctx, run.Host, ForkSessionInput{
+		SourceSessionID: req.SourceSessionID,
+		TargetSessionID: req.SessionID,
+		CWD:             req.CWD,
+		KeepTurns:       req.KeepTurns,
+		MCPServers:      req.MCPServers,
 	})
 	if err != nil {
-		return marshalRPCResult(map[string]any{"ok": false, "error": err.Error()})
+		var perr *pluginapi.Error
+		if errors.As(err, &perr) {
+			return pluginapi.EngineTurnResult{}, perr
+		}
+		return pluginapi.EngineTurnResult{StopReason: "error", ErrorMessage: err.Error()}, nil
 	}
-	return marshalRPCResult(map[string]any{
-		"ok":              true,
-		"sourceSessionId": strings.TrimSpace(args.SourceSessionID),
-		"targetSessionId": strings.TrimSpace(args.TargetSessionID),
-		"nativeSessionId": st.NativeSessionID,
-		"completedTurns":  st.CompletedTurns,
-	})
+	return pluginapi.EngineTurnResult{StopReason: "done"}, nil
 }

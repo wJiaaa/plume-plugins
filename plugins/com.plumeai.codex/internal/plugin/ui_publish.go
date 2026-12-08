@@ -257,3 +257,43 @@ func equalStringSlice(a, b []string) bool {
 	}
 	return true
 }
+
+func (p *Plugin) readSettings(ctx context.Context) (protocol.PluginSettings, error) {
+	h := p.bridge.currentHost()
+	out := protocol.PluginSettings{DefaultEffort: "auto"}
+	if h == nil {
+		return out, nil
+	}
+	rawMap := map[string]json.RawMessage{}
+	if res, err := h.Capability(ctx, pluginapi.CapSettingsRead, "all", "", "", json.RawMessage(`{}`)); err == nil && len(res.Data) > 0 {
+		var parsed struct {
+			Values map[string]json.RawMessage `json:"values"`
+		}
+		if json.Unmarshal(res.Data, &parsed) == nil && parsed.Values != nil {
+			rawMap = parsed.Values
+		}
+	} else {
+		sc := h.Settings()
+		for _, k := range []string{engine.SettingsKeyOverridePath, engine.SettingsKeyDefaultEffort, engine.SettingsKeyFastMode, engine.SettingsKeyExtraArgs} {
+			if raw, ok, err := sc.Get(ctx, k); err == nil && ok {
+				rawMap[k] = raw
+			}
+		}
+	}
+	if raw := rawMap[engine.SettingsKeyOverridePath]; len(raw) > 0 {
+		_ = json.Unmarshal(raw, &out.OverridePath)
+	}
+	if raw := rawMap[engine.SettingsKeyDefaultEffort]; len(raw) > 0 {
+		var s string
+		if json.Unmarshal(raw, &s) == nil && s != "" {
+			out.DefaultEffort = s
+		}
+	}
+	if raw := rawMap[engine.SettingsKeyFastMode]; len(raw) > 0 {
+		_ = json.Unmarshal(raw, &out.FastMode)
+	}
+	if raw := rawMap[engine.SettingsKeyExtraArgs]; len(raw) > 0 {
+		_ = json.Unmarshal(raw, &out.ExtraArgs)
+	}
+	return out, nil
+}

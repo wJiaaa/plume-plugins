@@ -78,73 +78,29 @@ func establishSession(
 	conn *acpkit.Connection,
 	persisted *acpkit.PersistedSessionState,
 	sessCWD string,
-	canonicalCWD string,
+	_ string,
 	mcpServers []acpkit.HTTPMCPServer,
 	mcpKeys []string,
 	mcpFP string,
 	sysDelivery acpkit.SystemPromptDelivery,
 	resetSession bool,
 ) (acpkit.SessionNewResult, bool, error) {
-	// 当服务端宣告标准 sessionCapabilities.resume / load 时直接委托 acpkit.EstablishSession 状态机；
-	// 对旧版 v1 服务端（initialize 省略 sessionCapabilities）保留平滑 resume -> load -> new 兼容。
-	if conn.SupportsSessionResume() || conn.SupportsSessionLoad() || conn.ProtocolVersion() >= 2 {
-		est, err := acpkit.EstablishSession(ctx, conn, acpkit.EstablishSessionInput{
-			CWD:            sessCWD,
-			MCPServers:     mcpServers,
-			MCPServerKeys:  mcpKeys,
-			MCPFingerprint: mcpFP,
-			SystemPrompt:   sysDelivery.V2Param,
-			Meta:           sysDelivery.SessionMeta,
-			PrevState:      persisted,
-			ResetSession:   resetSession,
-			Timeout:        20 * time.Second,
-			IsFatalAuthErr: func(e error) bool { return antigravity.IsUnauthorizedError(e) },
-		})
-		if err != nil {
-			return acpkit.SessionNewResult{}, false, err
-		}
-		return est.Session, est.Action == "created", nil
+	est, err := acpkit.EstablishSession(ctx, conn, acpkit.EstablishSessionInput{
+		CWD:            sessCWD,
+		MCPServers:     mcpServers,
+		MCPServerKeys:  mcpKeys,
+		MCPFingerprint: mcpFP,
+		SystemPrompt:   sysDelivery.V2Param,
+		Meta:           sysDelivery.SessionMeta,
+		PrevState:      persisted,
+		ResetSession:   resetSession,
+		Timeout:        20 * time.Second,
+		IsFatalAuthErr: func(e error) bool { return antigravity.IsUnauthorizedError(e) },
+	})
+	if err != nil {
+		return acpkit.SessionNewResult{}, false, err
 	}
-
-	mcpOK := canReuseMCPServers(persisted, mcpKeys, mcpFP)
-	canReuse := !resetSession && persisted != nil && !persisted.Poisoned &&
-		persisted.NativeSessionID != "" && persisted.CanonicalCWD == canonicalCWD && mcpOK
-	if canReuse {
-		resumeParams := acpkit.SessionResumeParams{
-			SessionID:    persisted.NativeSessionID,
-			CWD:          sessCWD,
-			MCPServers:   mcpServers,
-			SystemPrompt: sysDelivery.V2Param,
-			Meta:         sysDelivery.SessionMeta,
-		}
-		res, err := conn.SessionResume(ctx, resumeParams, 20*time.Second)
-		if err == nil {
-			if res.SessionID == "" {
-				res.SessionID = persisted.NativeSessionID
-			}
-			return res, false, nil
-		}
-		if ctx.Err() != nil || antigravity.IsUnauthorizedError(err) {
-			return acpkit.SessionNewResult{}, false, err
-		}
-		res, err = conn.SessionLoad(ctx, resumeParams, 20*time.Second)
-		if err == nil {
-			if res.SessionID == "" {
-				res.SessionID = persisted.NativeSessionID
-			}
-			return res, false, nil
-		}
-		if ctx.Err() != nil || antigravity.IsUnauthorizedError(err) {
-			return acpkit.SessionNewResult{}, false, err
-		}
-	}
-	res, err := conn.SessionNew(ctx, acpkit.SessionNewParams{
-		CWD:          sessCWD,
-		MCPServers:   mcpServers,
-		SystemPrompt: sysDelivery.V2Param,
-		Meta:         sysDelivery.SessionMeta,
-	}, 20*time.Second)
-	return res, true, err
+	return est.Session, est.Action == "created", nil
 }
 
 type orderedConfigUpdate struct {
@@ -318,38 +274,22 @@ func (p *Plugin) saveSessionState(sessionID string, ss *pluginsdk.SessionKVClien
 	_ = p.sessionStore.Save(ctx, sessionID, ss, st)
 }
 
-func truncateRunes(s string, max int) string {
-	r := []rune(strings.TrimSpace(s))
-	if len(r) <= max {
-		return string(r)
-	}
-	return string(r[:max-1]) + "…"
+func (p *Plugin) registerActiveTurn(rec *activeTurnRecord) {
+	p.mu.Lock()
+	p.activeTurns[rec.turnID] = rec
+	p.mu.Unlock()
 }
 
-func findOptionByKind(opts []acpkit.PermissionOption, kinds ...string) (acpkit.PermissionOption, bool) {
-	for _, want := range kinds {
-		for _, opt := range opts {
-			if strings.EqualFold(opt.Kind, want) || (want == "allow" && strings.HasPrefix(strings.ToLower(opt.Kind), "allow")) ||
-				(want == "reject" && strings.HasPrefix(strings.ToLower(opt.Kind), "reject")) {
-				return opt, true
-			}
-		}
-	}
-	return acpkit.PermissionOption{}, false
+func (p *Plugin) unregisterActiveTurn(turnID string) {
+	p.mu.Lock()
+	delete(p.activeTurns, turnID)
+	p.mu.Unlock()
 }
 
-func riskLevelForReason(reason string) string {
-	switch reason {
-	case "security_warning", "sensitive_path", "path_outside_workspace", "execute_requires_approval":
-		return "high"
-	default:
-		if strings.Contains(strings.ToLower(reason), "sensitive") ||
-			strings.Contains(strings.ToLower(reason), "outside workspace") ||
-			strings.Contains(strings.ToLower(reason), "command execution") {
-			return "high"
-		}
-		return "medium"
-	}
+func (r *activeTurnRecord) wasCancelled() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.cancelRequested
 }
 
 func containsExact(list []string, target string) bool {

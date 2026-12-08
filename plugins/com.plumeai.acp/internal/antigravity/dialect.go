@@ -5,8 +5,6 @@ package antigravity
 import (
 	"encoding/json"
 	"fmt"
-	"regexp"
-	"strconv"
 	"strings"
 
 	"github.com/wJiaaa/plume-plugins/pkg/acpkit"
@@ -34,9 +32,6 @@ var (
 	}
 	FixedLaunchArgs  = []string{"acp", "--process-per-session", "--disable-telemetry"}
 	WithheldCommands = []string{"logout"}
-
-	semverExtractRe = regexp.MustCompile(`(?:^|[^0-9A-Za-z._-])v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)`)
-	semverExactRe   = regexp.MustCompile(`^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$`)
 )
 
 // Dialect 嵌入 acpkit.BaseDialect，提供 Antigravity 专属的薄协议方言扩展。
@@ -302,26 +297,9 @@ func HasSecurityWarning(req acpkit.PermissionRequest) bool {
 	return false
 }
 
-// ExtractSecurityWarningText 提取 req/toolCall/options 中携带的 AGY 安全警告说明供审批卡或提问卡展示。
+// ExtractSecurityWarningText 委托 acpkit.ExtractSecurityWarningText 提取 req/toolCall/options 中的安全警告文本。
 func ExtractSecurityWarningText(req acpkit.PermissionRequest) string {
-	var parts []string
-	seen := map[string]bool{}
-	collect := func(meta map[string]any) {
-		for _, s := range extractWarningStrings(meta, 0) {
-			if !seen[s] {
-				seen[s] = true
-				parts = append(parts, s)
-			}
-		}
-	}
-	collect(req.Meta)
-	if req.ToolCall != nil {
-		collect(req.ToolCall.Meta)
-	}
-	for _, opt := range req.Options {
-		collect(opt.Meta)
-	}
-	return strings.Join(parts, "\n")
+	return acpkit.ExtractSecurityWarningText(req)
 }
 
 func hasWarningKey(meta map[string]any, depth int) bool {
@@ -340,40 +318,6 @@ func hasWarningKey(meta map[string]any, depth int) bool {
 		}
 	}
 	return false
-}
-
-func extractWarningStrings(meta map[string]any, depth int) []string {
-	if depth > 4 || len(meta) == 0 {
-		return nil
-	}
-	var out []string
-	for k, v := range meta {
-		lk := strings.ToLower(k)
-		if lk == "agy.security.warning" || strings.Contains(lk, "security.warning") {
-			switch x := v.(type) {
-			case string:
-				if t := strings.TrimSpace(x); t != "" {
-					out = append(out, t)
-				}
-			case map[string]any:
-				title := strings.TrimSpace(firstString(x, "title"))
-				msg := strings.TrimSpace(firstString(x, "message", "detail", "reason"))
-				switch {
-				case title != "" && msg != "":
-					out = append(out, title+": "+msg)
-				case msg != "":
-					out = append(out, msg)
-				case title != "":
-					out = append(out, title)
-				}
-			}
-			continue
-		}
-		if sub, ok := v.(map[string]any); ok {
-			out = append(out, extractWarningStrings(sub, depth+1)...)
-		}
-	}
-	return out
 }
 
 func hasAnyCommandInput(tc *acpkit.PermissionToolCall) bool {
@@ -414,108 +358,4 @@ func isTrustedAGYMCPCall(tc *acpkit.PermissionToolCall, trusted []string) bool {
 		}
 	}
 	return false
-}
-
-// ParseVersionOutput 从 agy --version 输出中提取 SemVer 字符串。
-func ParseVersionOutput(output string) string {
-	if strings.TrimSpace(output) == "" {
-		return ""
-	}
-	m := semverExtractRe.FindStringSubmatchIndex(output)
-	if len(m) < 4 {
-		return ""
-	}
-	end := m[3]
-	if end < len(output) {
-		next := output[end]
-		if (next >= '0' && next <= '9') || (next >= 'A' && next <= 'Z') || (next >= 'a' && next <= 'z') || next == '.' {
-			return ""
-		}
-	}
-	return output[m[2]:m[3]]
-}
-
-type parsedSemver struct {
-	major, minor, patch int
-	pre                 []string
-}
-
-func parseSemverParts(v string) (parsedSemver, bool) {
-	m := semverExactRe.FindStringSubmatch(strings.TrimSpace(v))
-	if len(m) < 4 {
-		return parsedSemver{}, false
-	}
-	maj, _ := strconv.Atoi(m[1])
-	min, _ := strconv.Atoi(m[2])
-	pat, _ := strconv.Atoi(m[3])
-	var pre []string
-	if len(m) > 4 && m[4] != "" {
-		pre = strings.Split(m[4], ".")
-	}
-	return parsedSemver{major: maj, minor: min, patch: pat, pre: pre}, true
-}
-
-// CompareSemver 按 SemVer 2.0.0 语义比较版本号，返回 -1、0 或 1。
-func CompareSemver(a, b string) (int, error) {
-	pa, okA := parseSemverParts(a)
-	pb, okB := parseSemverParts(b)
-	if !okA || !okB {
-		return 0, fmt.Errorf("invalid semver comparison: %q vs %q", a, b)
-	}
-	if pa.major != pb.major {
-		return cmpInt(pa.major, pb.major), nil
-	}
-	if pa.minor != pb.minor {
-		return cmpInt(pa.minor, pb.minor), nil
-	}
-	if pa.patch != pb.patch {
-		return cmpInt(pa.patch, pb.patch), nil
-	}
-	if len(pa.pre) == 0 && len(pb.pre) == 0 {
-		return 0, nil
-	}
-	if len(pa.pre) == 0 {
-		return 1, nil
-	}
-	if len(pb.pre) == 0 {
-		return -1, nil
-	}
-	for i := 0; i < len(pa.pre) || i < len(pb.pre); i++ {
-		if i >= len(pa.pre) {
-			return -1, nil
-		}
-		if i >= len(pb.pre) {
-			return 1, nil
-		}
-		sa, sb := pa.pre[i], pb.pre[i]
-		if sa == sb {
-			continue
-		}
-		na, errA := strconv.Atoi(sa)
-		nb, errB := strconv.Atoi(sb)
-		if errA == nil && errB == nil {
-			if na != nb {
-				return cmpInt(na, nb), nil
-			}
-			continue
-		}
-		if (errA == nil) != (errB == nil) {
-			if errA == nil {
-				return -1, nil
-			}
-			return 1, nil
-		}
-		if sa < sb {
-			return -1, nil
-		}
-		return 1, nil
-	}
-	return 0, nil
-}
-
-func cmpInt(a, b int) int {
-	if a < b {
-		return -1
-	}
-	return 1
 }

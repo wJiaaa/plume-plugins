@@ -181,12 +181,12 @@ func TestEngineModelsForceBypassReprobesCLIAndBubblesRealError(t *testing.T) {
 	if host == nil {
 		t.Fatal("expected bound host after ListEngineModels")
 	}
-	resp3, err := plug.listModelsForRequest(context.Background(), pluginapi.EngineModelsRequest{
+	resp3, err := plug.listModels(context.Background(), pluginapi.EngineModelsRequest{
 		EngineID: antigravity.EngineID,
 		Force:    true,
 	}, host)
 	if err != nil {
-		t.Fatalf("Force=true listModelsForRequest failed: %v", err)
+		t.Fatalf("Force=true listModels failed: %v", err)
 	}
 	if len(resp3.Models) != 1 || resp3.Models[0].ModelID != "gemini-3-pro" {
 		t.Fatalf("expected refreshed model gemini-3-pro, got %+v", resp3.Models)
@@ -199,7 +199,7 @@ func TestEngineModelsForceBypassReprobesCLIAndBubblesRealError(t *testing.T) {
 	mu.Lock()
 	failDiscovery = true
 	mu.Unlock()
-	_, err = plug.listModelsForRequest(context.Background(), pluginapi.EngineModelsRequest{
+	_, err = plug.listModels(context.Background(), pluginapi.EngineModelsRequest{
 		EngineID: antigravity.EngineID,
 		Force:    true,
 	}, host)
@@ -583,8 +583,16 @@ func TestPreImageFileEventsAllFiveStatesAndDecoderValidation(t *testing.T) {
 		"/repo/deleted.go": pluginapi.EngineFilePreImageDeleted,
 		"/repo/unknown.go": pluginapi.EngineFilePreImageUnknown,
 	}
+	wantID := map[string]string{
+		"/repo/present.go": "tc-present",
+		"/repo/missing.go": "tc-missing",
+		"/repo/empty.go":   "tc-empty",
+		"/repo/deleted.go": "tc-deleted",
+		"/repo/unknown.go": "tc-unknown",
+	}
 	willWriteIdx := map[string]int{}
 	changedEv := map[string]pluginapi.EngineTurnEvent{}
+	doneIDByPath := map[string]string{}
 
 	for i, ev := range evs {
 		raw, err := json.Marshal(ev)
@@ -597,6 +605,9 @@ func TestPreImageFileEventsAllFiveStatesAndDecoderValidation(t *testing.T) {
 		switch ev.Kind {
 		case "file_will_write":
 			willWriteIdx[ev.DiffPath] = i
+			if ev.ToolCallID != wantID[ev.DiffPath] {
+				t.Fatalf("file_will_write(%s) toolCallId=%q, want %q", ev.DiffPath, ev.ToolCallID, wantID[ev.DiffPath])
+			}
 			if ev.PreImageState != want[ev.DiffPath] {
 				t.Fatalf("file_will_write(%s) state=%q, want %q", ev.DiffPath, ev.PreImageState, want[ev.DiffPath])
 			}
@@ -605,7 +616,14 @@ func TestPreImageFileEventsAllFiveStatesAndDecoderValidation(t *testing.T) {
 			if !ok || wwIdx >= i {
 				t.Fatalf("file_will_write must precede file_changed for %s (ww=%v changed=%d)", ev.DiffPath, ok, i)
 			}
+			if ev.ToolCallID != wantID[ev.DiffPath] {
+				t.Fatalf("file_changed(%s) toolCallId=%q, want %q", ev.DiffPath, ev.ToolCallID, wantID[ev.DiffPath])
+			}
 			changedEv[ev.DiffPath] = ev
+		case "tool_done":
+			if ev.DiffPath != "" {
+				doneIDByPath[ev.DiffPath] = ev.ToolCallID
+			}
 		}
 	}
 
@@ -613,6 +631,9 @@ func TestPreImageFileEventsAllFiveStatesAndDecoderValidation(t *testing.T) {
 		ev, ok := changedEv[p]
 		if !ok {
 			t.Fatalf("missing file_changed for %s", p)
+		}
+		if doneIDByPath[p] != ev.ToolCallID {
+			t.Fatalf("file_changed(%s) toolCallId=%q must match tool_done toolCallId=%q", p, ev.ToolCallID, doneIDByPath[p])
 		}
 		if ev.PreImageState != wantState {
 			t.Fatalf("file_changed(%s) state=%q, want %q", p, ev.PreImageState, wantState)

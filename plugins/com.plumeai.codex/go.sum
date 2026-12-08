@@ -1,4 +1,4 @@
-github.com/wJiaaa/plume-plugins/pkg v0.0.0-20261208191056-d54e953bb718 h1:2edLo1XO2E/KvGt4PQCE7qVpAJ6A+yNbAZF+r3Cj1+8=
-github.com/wJiaaa/plume-plugins/pkg v0.0.0-20261208191056-d54e953bb718/go.mod h1:uatgAiNYLuQkWICDwLOHvEHTUdTpT5g5c3M6ta7/Pjw=
-github.com/wJiaaa/plume/pkg v0.0.0-20261208191641-1ffdfb449b67 h1:LBgPqXuVyCop3H2I1o8satAecfYVz7qXmQeUbvabd48=
-github.com/wJiaaa/plume/pkg v0.0.0-20261208191641-1ffdfb449b67/go.mod h1:kVW9ORq+SolKKowNpZilwFqRhS9UuBLNZSGtw4OJ8FM=
+github.com/wJiaaa/plume-plugins/pkg v0.0.0-20261208210931-012c1a30e19b h1:wAua+m0zH3WT66NM470UPzQst4x3GGGr1jdD8/FJAdc=
+github.com/wJiaaa/plume-plugins/pkg v0.0.0-20261208210931-012c1a30e19b/go.mod h1:gqQXeZb8+iO7uilxvCytjq1f5rIo+RDnSN5YKuSvOeA=
+github.com/wJiaaa/plume/pkg v0.0.0-20261208205540-82eb53e28e6e h1:iRr+nfXl7yty4vXDq9BaJ1R+Gk8H2BHle3XA5AzrZDM=
+github.com/wJiaaa/plume/pkg v0.0.0-20261208205540-82eb53e28e6e/go.mod h1:kVW9ORq+SolKKowNpZilwFqRhS9UuBLNZSGtw4OJ8FM=

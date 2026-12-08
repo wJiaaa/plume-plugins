@@ -267,6 +267,67 @@ func TestV22OneshotActionIsolationTokenUsageAndNoSessionPollution(t *testing.T) 
 	}
 }
 
+func TestV22OneshotFailsWhenToolActivityOccurs(t *testing.T) {
+	sh := newStubSessionHost()
+	var interrupted atomic.Bool
+	sh.onRequest = func(method string, params map[string]any) (json.RawMessage, error) {
+		switch method {
+		case protocol.MethodThreadStart:
+			return json.RawMessage(`{"thread":{"id":"thr-oneshot-tool","model":"gpt-5-codex"}}`), nil
+		case protocol.MethodTurnStart:
+			tid := "thr-oneshot-tool"
+			go func() {
+				sh.emitNotif(tid, "turn/started", map[string]any{"turn": map[string]any{"id": "ot-tool"}})
+				sh.emitNotif(tid, "item/started", map[string]any{
+					"turnId": "ot-tool",
+					"item": map[string]any{
+						"id":      "cmd-1",
+						"type":    "commandExecution",
+						"command": "ls -la",
+					},
+				})
+				sh.emitNotif(tid, "turn/completed", map[string]any{"turn": map[string]any{"id": "ot-tool", "status": "completed"}})
+			}()
+			return json.RawMessage(`{"turn":{"id":"ot-tool"}}`), nil
+		case protocol.MethodTurnInterrupt:
+			interrupted.Store(true)
+			return json.RawMessage(`{}`), nil
+		}
+		return json.RawMessage(`{}`), nil
+	}
+
+	ds := NewDiscoveryService(DiscoveryOptions{
+		ProcessStdio: &stubDiscoveryStdio{found: true, path: "/usr/bin/codex", fp: "fp-one-tool", ver: "0.180.0"},
+		Host:         sh,
+	})
+	coord := NewSessionCoordinator(SessionOptions{Host: sh, Discovery: ds})
+	run := &fakeTurnRun{
+		req: pluginapi.EngineTurnRequest{
+			TurnID:    "turn-oneshot-tool",
+			SessionID: "sess-tool",
+			EngineID:  "codex",
+			ModelID:   "gpt-5-codex",
+			Action:    "oneshot",
+			Text:      "Summarize",
+			CWD:       "/repo",
+		},
+		store: newMemKV(),
+	}
+	res := coord.RunOneshotTurn(context.Background(), run)
+	if res.StopReason != "error" || !strings.Contains(res.ErrorMessage, "tool activity is forbidden") {
+		t.Fatalf("expected oneshot to fail on tool activity, got %+v", res)
+	}
+	run.mu.Lock()
+	evs := append([]pluginapi.EngineTurnEvent(nil), run.evs...)
+	run.mu.Unlock()
+	for _, ev := range evs {
+		if isOneshotForbiddenToolEvent(ev.Kind) {
+			t.Fatalf("oneshot must not forward tool event %+v", ev)
+		}
+	}
+	_ = interrupted.Load()
+}
+
 func TestV22StateSyncClearsSessionBindingAndForcesNewThread(t *testing.T) {
 	sh := newStubSessionHost()
 	sessStore := newMemKV()

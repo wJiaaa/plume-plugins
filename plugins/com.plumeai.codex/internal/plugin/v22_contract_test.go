@@ -71,7 +71,7 @@ func TestV22ManifestContractAndIdentityParity(t *testing.T) {
 		MCPBridge:           true,
 		NativeSubagents:     true,
 		ContextEstimate:     true,
-		IdleCompaction:      true,
+		IdleCompaction:      false,
 		SessionLock:         true,
 		ApprovalGranularity: pluginapi.EngineApprovalTurnOnly,
 	}
@@ -388,5 +388,32 @@ func TestV22RailMeterManualOnlyAndStateSyncAndOneshotE2E(t *testing.T) {
 	}
 	if _, cached := p.sessions.CachedSessionBinding("s-manual"); cached {
 		t.Fatal("expected state.sync to evict s-manual cached session binding")
+	}
+
+	// 5. state.sync(scope="store") 收到自身缓存键回推时仅清内存缓存，绝不反向删除已落盘宿主 KV。
+	if _, err := h.ListEngineModels(EngineID); err != nil {
+		t.Fatalf("ListEngineModels failed: %v", err)
+	}
+	if _, persisted := h.StoreValue(engine.ModelCacheStoreKey); !persisted {
+		t.Fatal("expected model catalog persisted in host store")
+	}
+	if err := h.EmitStateSync(pluginapi.StateSyncBody{
+		Scope: "store",
+		Data:  json.RawMessage(`{"key":"` + engine.ModelCacheStoreKey + `","found":true}`),
+	}); err != nil {
+		t.Fatalf("EmitStateSync(store) failed: %v", err)
+	}
+	storeSyncDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(storeSyncDeadline) {
+		if _, ok := p.discovery.PeekCachedCatalog(); !ok {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if _, ok := p.discovery.PeekCachedCatalog(); ok {
+		t.Fatal("expected state.sync(store) to evict in-memory model catalog cache")
+	}
+	if _, persisted := h.StoreValue(engine.ModelCacheStoreKey); !persisted {
+		t.Fatal("state.sync(store) must NOT delete persisted host KV model catalog")
 	}
 }

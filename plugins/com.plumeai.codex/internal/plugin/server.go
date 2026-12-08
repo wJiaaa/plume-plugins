@@ -1,4 +1,4 @@
-// server.go 装配 Codex 纯 Go 原生插件服务端，统一接入 enginekit 桥接、动作路由、Force 模型探测与 state.sync 响应。
+// server.go 装配 Codex 纯 Go 原生插件服务端，统一接入 enginekit 桥接、单轨模型/命令发现、动作直达路由与 state.sync 响应。
 package plugin
 
 import (
@@ -127,27 +127,24 @@ func (b *hostBridge) OnAnyEvent(fn func(pluginapi.ProcessStdioEvent)) func() {
 }
 
 func (b *hostBridge) Get(ctx context.Context, key string) (json.RawMessage, bool, error) {
-	h := b.currentHost()
-	if h == nil {
-		return nil, false, nil
+	if h := b.currentHost(); h != nil {
+		return h.Store().Get(ctx, key)
 	}
-	return h.Store().Get(ctx, key)
+	return nil, false, nil
 }
 
 func (b *hostBridge) Set(ctx context.Context, key string, value any) error {
-	h := b.currentHost()
-	if h == nil {
-		return nil
+	if h := b.currentHost(); h != nil {
+		return h.Store().Set(ctx, key, value)
 	}
-	return h.Store().Set(ctx, key, value)
+	return nil
 }
 
 func (b *hostBridge) Delete(ctx context.Context, key string) error {
-	h := b.currentHost()
-	if h == nil {
-		return nil
+	if h := b.currentHost(); h != nil {
+		return h.Store().Delete(ctx, key)
 	}
-	return h.Store().Delete(ctx, key)
+	return nil
 }
 
 // Plugin 封装 Codex CLI 原生插件的全部运行时组件与状态。
@@ -191,11 +188,7 @@ func New(opts Options) (*Plugin, error) {
 		logger = protocol.NewStderrLogger(PluginID)
 	}
 	bridge := newHostBridge(opts.ProcessStdio)
-
-	p := &Plugin{
-		bridge: bridge,
-		logger: logger,
-	}
+	p := &Plugin{bridge: bridge, logger: logger}
 
 	p.hostPool = host.New(host.Options{
 		ProcessStdio:       bridge,
@@ -223,16 +216,18 @@ func New(opts Options) (*Plugin, error) {
 		Logger:                  logger,
 		SteerReadyWait:          opts.SteerReadyWait,
 	})
-	dispatchTurn := func(ctx context.Context, run pluginsdk.EngineTurnRun) (pluginapi.EngineTurnResult, error) {
-		return p.sessions.RunTurn(ctx, engine.SDKTurnRun{Run: run}), nil
+	wrapTurn := func(fn func(context.Context, engine.TurnRun) pluginapi.EngineTurnResult) enginekit.TurnActionFunc {
+		return func(ctx context.Context, run pluginsdk.EngineTurnRun) (pluginapi.EngineTurnResult, error) {
+			return fn(ctx, engine.SDKTurnRun{Run: run}), nil
+		}
 	}
 	p.turnRouter = enginekit.ActionRouter{
-		Default: dispatchTurn,
-		Oneshot: dispatchTurn,
-		Title:   dispatchTurn,
-		Compact: dispatchTurn,
-		Revert:  dispatchTurn,
-		Fork:    dispatchTurn,
+		Default: wrapTurn(p.sessions.RunStandardTurn),
+		Oneshot: wrapTurn(p.sessions.RunOneshotTurn),
+		Title:   wrapTurn(p.sessions.RunTitleTurn),
+		Compact: wrapTurn(p.sessions.RunCompactTurn),
+		Revert:  wrapTurn(p.sessions.RunRevertTurn),
+		Fork:    wrapTurn(p.sessions.RunForkTurn),
 	}
 
 	srv := pluginsdk.New(pluginapi.Identity{
@@ -241,13 +236,10 @@ func New(opts Options) (*Plugin, error) {
 		API:     pluginapi.V2_2Range,
 	})
 	if err := srv.Engine(EngineID, pluginsdk.EngineHandler{
-		ListModelsForRequest: p.handleListModelsForRequest,
-		ListModels:           p.handleListModels,
-		ListCommands:         p.handleListCommands,
-		ListCommandsForCWD:   p.handleListCommandsForCWD,
-		RunTurn:              p.handleRunTurn,
-		SteerTurn:            p.handleSteerTurn,
-		CancelTurn:           p.handleCancelTurn,
+		ListModels: p.handleListModels,
+		RunTurn:    p.handleRunTurn,
+		SteerTurn:  p.handleSteerTurn,
+		CancelTurn: p.handleCancelTurn,
 	}); err != nil {
 		return nil, err
 	}
@@ -258,9 +250,6 @@ func New(opts Options) (*Plugin, error) {
 		return nil, err
 	}
 	if err := srv.OnUIAction(p.handleUIAction); err != nil {
-		return nil, err
-	}
-	if err := srv.OnUIRPC(p.handleUIRPC); err != nil {
 		return nil, err
 	}
 	if err := srv.OnLocaleChanged(p.handleLocaleChanged); err != nil {
@@ -283,10 +272,9 @@ func (p *Plugin) Shutdown(reason string) {
 	}
 }
 
-func (p *Plugin) handleListModelsForRequest(ctx context.Context, req pluginapi.EngineModelsRequest, h *pluginsdk.Host) (pluginapi.EngineModelsResponse, error) {
+func (p *Plugin) handleListModels(ctx context.Context, req pluginapi.EngineModelsRequest, h *pluginsdk.Host) (pluginapi.EngineModelsResponse, error) {
 	p.bridge.bind(h)
-	force := req.Force || pluginsdk.EngineModelsForceFromContext(ctx)
-	res, err := p.discovery.ListModels(ctx, force)
+	res, err := p.discovery.ListModels(ctx, req.Force)
 	p.recordModelsDiscovery(ctx, h, res, err)
 	if err != nil {
 		return pluginapi.EngineModelsResponse{}, wrapModelDiscoveryError(err, res.Error)
@@ -298,17 +286,6 @@ func (p *Plugin) handleListModelsForRequest(ctx context.Context, req pluginapi.E
 		cmds = p.discovery.ListCommands(ctx)
 	}
 	return pluginapi.EngineModelsResponse{Models: res.Models, Commands: cmds}, nil
-}
-
-func (p *Plugin) handleListModels(ctx context.Context, h *pluginsdk.Host) ([]pluginapi.EngineModel, error) {
-	p.bridge.bind(h)
-	force := pluginsdk.EngineModelsForceFromContext(ctx)
-	res, err := p.discovery.ListModels(ctx, force)
-	p.recordModelsDiscovery(ctx, h, res, err)
-	if err != nil {
-		return nil, wrapModelDiscoveryError(err, res.Error)
-	}
-	return res.Models, nil
 }
 
 // wrapModelDiscoveryError 将模型探测原始错误封装为结构化 pluginapi.Error，避免被 pluginsdk 脱敏成笼统的 handler_error。
@@ -352,16 +329,6 @@ func (p *Plugin) recordModelsDiscovery(ctx context.Context, h *pluginsdk.Host, r
 	}
 }
 
-func (p *Plugin) handleListCommands(ctx context.Context, h *pluginsdk.Host) ([]pluginapi.EngineSlashCommand, error) {
-	p.bridge.bind(h)
-	return p.discovery.ListCommands(ctx), nil
-}
-
-func (p *Plugin) handleListCommandsForCWD(ctx context.Context, cwd string, h *pluginsdk.Host) ([]pluginapi.EngineSlashCommand, error) {
-	p.bridge.bind(h)
-	return p.discovery.ListCommandsForCWD(ctx, cwd), nil
-}
-
 func (p *Plugin) handleRunTurn(ctx context.Context, run pluginsdk.EngineTurnRun) (pluginapi.EngineTurnResult, error) {
 	p.bridge.bind(run.Host)
 	return p.turnRouter.Dispatch(ctx, run)
@@ -378,7 +345,7 @@ func (p *Plugin) handleCancelTurn(_ context.Context, body pluginapi.EngineTurnCa
 	return nil
 }
 
-func (p *Plugin) handleStateSync(ctx context.Context, body pluginapi.StateSyncBody) error {
+func (p *Plugin) handleStateSync(_ context.Context, body pluginapi.StateSyncBody) error {
 	if body.Scope == "sessionStore" {
 		p.sessions.HandleStateSync(body)
 		return nil
@@ -389,8 +356,9 @@ func (p *Plugin) handleStateSync(ctx context.Context, body pluginapi.StateSyncBo
 		}
 		_ = json.Unmarshal(body.Data, &data)
 		key := strings.TrimSpace(data.Key)
+		// 仅驱逐内存镜像，绝不反向删除刚刚落盘的宿主 KV 持久化缓存。
 		if key == "" || key == engine.ModelCacheStoreKey || key == engine.ModelMetaStoreKey {
-			p.discovery.InvalidateModelCache(ctx)
+			p.discovery.EvictModelCacheMemory()
 		}
 	}
 	return nil
@@ -409,57 +377,7 @@ func (p *Plugin) onRateLimitsPush(snap *protocol.AccountRateLimitSnapshot) {
 		p.ratePushRunning = true
 	}
 	p.mu.Unlock()
-
 	if shouldStart {
 		go p.drainRateLimitsPush()
 	}
-}
-
-func (p *Plugin) readSettings(ctx context.Context) (protocol.PluginSettings, error) {
-	h := p.bridge.currentHost()
-	out := protocol.PluginSettings{DefaultEffort: "auto"}
-	if h == nil {
-		return out, nil
-	}
-	rawMap := map[string]json.RawMessage{}
-	if res, err := h.Capability(ctx, pluginapi.CapSettingsRead, "all", "", "", json.RawMessage(`{}`)); err == nil && len(res.Data) > 0 {
-		var parsed struct {
-			Values map[string]json.RawMessage `json:"values"`
-		}
-		if json.Unmarshal(res.Data, &parsed) == nil && parsed.Values != nil {
-			rawMap = parsed.Values
-		}
-	} else {
-		sc := h.Settings()
-		for _, k := range []string{engine.SettingsKeyOverridePath, engine.SettingsKeyDefaultEffort, engine.SettingsKeyFastMode, engine.SettingsKeyExtraArgs} {
-			if raw, ok, err := sc.Get(ctx, k); err == nil && ok {
-				rawMap[k] = raw
-			}
-		}
-	}
-	if raw := rawMap[engine.SettingsKeyOverridePath]; len(raw) > 0 {
-		var s string
-		if json.Unmarshal(raw, &s) == nil {
-			out.OverridePath = s
-		}
-	}
-	if raw := rawMap[engine.SettingsKeyDefaultEffort]; len(raw) > 0 {
-		var s string
-		if json.Unmarshal(raw, &s) == nil && s != "" {
-			out.DefaultEffort = s
-		}
-	}
-	if raw := rawMap[engine.SettingsKeyFastMode]; len(raw) > 0 {
-		var b bool
-		if json.Unmarshal(raw, &b) == nil {
-			out.FastMode = b
-		}
-	}
-	if raw := rawMap[engine.SettingsKeyExtraArgs]; len(raw) > 0 {
-		var list []string
-		if json.Unmarshal(raw, &list) == nil {
-			out.ExtraArgs = list
-		}
-	}
-	return out, nil
 }

@@ -96,25 +96,6 @@ func (p *Plugin) runOneshotTurn(ctx context.Context, run pluginsdk.EngineTurnRun
 	return sanitizeTurnResult(out), nil
 }
 
-func (p *Plugin) runForkTurn(ctx context.Context, run pluginsdk.EngineTurnRun) (pluginapi.EngineTurnResult, error) {
-	req := run.Request
-	_, err := p.ForkSession(ctx, run.Host, ForkSessionInput{
-		SourceSessionID: req.SourceSessionID,
-		TargetSessionID: req.SessionID,
-		CWD:             req.CWD,
-		KeepTurns:       req.KeepTurns,
-		MCPServers:      req.MCPServers,
-	})
-	if err != nil {
-		var perr *pluginapi.Error
-		if errors.As(err, &perr) {
-			return pluginapi.EngineTurnResult{}, perr
-		}
-		return pluginapi.EngineTurnResult{StopReason: "error", ErrorMessage: err.Error()}, nil
-	}
-	return pluginapi.EngineTurnResult{StopReason: "done"}, nil
-}
-
 func (p *Plugin) executeTurnAttempt(
 	ctx context.Context,
 	run pluginsdk.EngineTurnRun,
@@ -214,6 +195,7 @@ func (p *Plugin) executeTurnAttempt(
 	rec.mu.Lock()
 	rec.nativeSessionID = sessRes.SessionID
 	rec.mu.Unlock()
+	stream.nativeSessionID = sessRes.SessionID
 	stream.seedPeakTokens(persistedPeak(persisted, isFirstTurn))
 
 	unreg, err := pool.RegisterSession(profileKey, sessRes.SessionID, acpkit.SessionHandlers{
@@ -390,24 +372,6 @@ func (p *Plugin) classifyTurnError(err error, sshEnvVar string) pluginapi.Engine
 		return pluginapi.EngineTurnResult{StopReason: "error", ErrorMessage: guidance}
 	}
 	return pluginapi.EngineTurnResult{StopReason: "error", ErrorMessage: msg}
-}
-
-func (p *Plugin) registerActiveTurn(rec *activeTurnRecord) {
-	p.mu.Lock()
-	p.activeTurns[rec.turnID] = rec
-	p.mu.Unlock()
-}
-
-func (p *Plugin) unregisterActiveTurn(turnID string) {
-	p.mu.Lock()
-	delete(p.activeTurns, turnID)
-	p.mu.Unlock()
-}
-
-func (r *activeTurnRecord) wasCancelled() bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.cancelRequested
 }
 
 func mapStopReason(raw string) string {

@@ -24,6 +24,15 @@ const (
 	minTitleOutputRunes  = 2
 )
 
+// RunCompactTurn 执行 action="compact" 原生上下文压缩动作。
+func (c *SessionCoordinator) RunCompactTurn(ctx context.Context, run TurnRun) pluginapi.EngineTurnResult {
+	cli, early := c.probeReadyCLI(ctx)
+	if early != nil {
+		return *early
+	}
+	return c.runCompactTurn(ctx, run, cli)
+}
+
 func (c *SessionCoordinator) runCompactTurn(ctx context.Context, run TurnRun, cli CLIInfo) pluginapi.EngineTurnResult {
 	store := run.SessionStore()
 	sid := run.Request().SessionID
@@ -211,6 +220,15 @@ func (c *SessionCoordinator) runCompactTurn(ctx context.Context, run TurnRun, cl
 		WindowTokens: w,
 	})
 	return pluginapi.EngineTurnResult{StopReason: "done", Text: "Context compacted.", InputTokens: u}
+}
+
+// RunTitleTurn 执行 action="title" 自动会话标题生成动作。
+func (c *SessionCoordinator) RunTitleTurn(ctx context.Context, run TurnRun) pluginapi.EngineTurnResult {
+	cli, early := c.probeReadyCLI(ctx)
+	if early != nil {
+		return *early
+	}
+	return c.runTitleTurn(ctx, run, cli)
 }
 
 func (c *SessionCoordinator) runTitleTurn(ctx context.Context, run TurnRun, cli CLIInfo) pluginapi.EngineTurnResult {

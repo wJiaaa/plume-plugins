@@ -183,36 +183,52 @@ func (c *SessionCoordinator) GetActiveTurnCount() int {
 	return len(c.activeTurns)
 }
 
-// RunTurn 执行单次 Codex 外部引擎回合。
+// RunTurn 根据 req.Action 路由单次 Codex 外部引擎回合（供引擎层单测直接调用）。
 func (c *SessionCoordinator) RunTurn(ctx context.Context, run TurnRun) pluginapi.EngineTurnResult {
-	if ctx.Err() != nil {
-		return pluginapi.EngineTurnResult{StopReason: "aborted"}
+	switch strings.TrimSpace(run.Request().Action) {
+	case enginekit.ActionOneshot:
+		return c.RunOneshotTurn(ctx, run)
+	case enginekit.ActionCompact:
+		return c.RunCompactTurn(ctx, run)
+	case enginekit.ActionTitle:
+		return c.RunTitleTurn(ctx, run)
+	case enginekit.ActionRevert:
+		return c.RunRevertTurn(ctx, run)
+	case enginekit.ActionFork:
+		return c.RunForkTurn(ctx, run)
+	default:
+		return c.RunStandardTurn(ctx, run)
 	}
-	req := run.Request()
+}
 
+func (c *SessionCoordinator) probeReadyCLI(ctx context.Context) (CLIInfo, *pluginapi.EngineTurnResult) {
+	if ctx.Err() != nil {
+		res := pluginapi.EngineTurnResult{StopReason: "aborted"}
+		return CLIInfo{}, &res
+	}
 	cli, err := c.discovery.ProbeCLI(ctx, false)
 	if err != nil {
-		return abortOrErrorTurnResult(ctx, err)
+		res := abortOrErrorTurnResult(ctx, err)
+		return CLIInfo{}, &res
 	}
 	if !cli.Found {
 		msg := cli.Error
 		if msg == "" {
 			msg = cliNotFoundError
 		}
-		return pluginapi.EngineTurnResult{StopReason: "error", ErrorMessage: msg}
+		res := pluginapi.EngineTurnResult{StopReason: "error", ErrorMessage: msg}
+		return CLIInfo{}, &res
 	}
-	switch strings.TrimSpace(req.Action) {
-	case enginekit.ActionOneshot:
-		return c.runOneshotTurn(ctx, run, cli)
-	case enginekit.ActionCompact:
-		return c.runCompactTurn(ctx, run, cli)
-	case enginekit.ActionTitle:
-		return c.runTitleTurn(ctx, run, cli)
-	case enginekit.ActionRevert:
-		return c.runRevertTurn(ctx, run)
-	case enginekit.ActionFork:
-		return c.runForkTurn(ctx, run)
+	return cli, nil
+}
+
+// RunStandardTurn 执行常规对话回合。
+func (c *SessionCoordinator) RunStandardTurn(ctx context.Context, run TurnRun) pluginapi.EngineTurnResult {
+	cli, early := c.probeReadyCLI(ctx)
+	if early != nil {
+		return *early
 	}
+	req := run.Request()
 	ver := derefStr(cli.Version)
 	if _, err := c.host.EnsureStarted(ctx, ver); err != nil {
 		return abortOrErrorTurnResult(ctx, err)

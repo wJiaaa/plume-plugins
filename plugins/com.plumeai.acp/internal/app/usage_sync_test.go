@@ -266,7 +266,7 @@ func TestQuotaManualOnlyZeroAutoSpawnOnMountAndTurnEnd(t *testing.T) {
 		t.Fatalf("turn completion after stale quota snapshot must trigger 0 auto usage queries, got %d", got)
 	}
 
-	// 5. 设置页手动查询与 ui.rpc queryUsage 均按需触发查询。
+	// 5. 设置页手动查询按需触发查询。
 	if err := h.TriggerUIAction(pluginapi.UIActionRequest{
 		SurfaceID: ui.SettingsSlotID,
 		SlotID:    ui.SettingsSlotID,
@@ -280,18 +280,6 @@ func TestQuotaManualOnlyZeroAutoSpawnOnMountAndTurnEnd(t *testing.T) {
 		plug.mu.Unlock()
 		return ok
 	}, "manual settings ActionQueryUsage completed")
-
-	rpcResp, err := h.CallUIRPC(pluginapi.UIRPCRequest{SurfaceID: ui.SettingsSlotID, Method: "queryUsage"})
-	if err != nil {
-		t.Fatalf("ui.rpc queryUsage: %v", err)
-	}
-	var out map[string]any
-	if err := json.Unmarshal(rpcResp.Result, &out); err != nil || out["ok"] != true {
-		t.Fatalf("expected ui.rpc queryUsage ok=true, got %+v err=%v", out, err)
-	}
-	if got := usageCalls.Load(); got != 3 {
-		t.Fatalf("expected 3 total manual usage queries, got %d", got)
-	}
 }
 
 func TestQuotaManualRefreshErrorSurfacesAndRecoversOnlyOnManualClick(t *testing.T) {

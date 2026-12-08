@@ -7,7 +7,6 @@ import (
 	"strings"
 
 	"github.com/wJiaaa/plume-plugins/pkg/acpkit"
-	"github.com/wJiaaa/plume/pkg/pluginapi"
 )
 
 // NormalizedToolDiff 复用标准 acpkit.FileDiff，携带 5 态前像枚举（present/missing/empty/deleted/unknown）。
@@ -18,98 +17,6 @@ var (
 	cmdShellWrapperRe   = regexp.MustCompile(`(?is)^(?:[a-z]:\\[^\s]*\\)?cmd(?:\.exe)?(?:\s+/[a-z])*\s+/c\s+(.+)$`)
 	psShellWrapperRe    = regexp.MustCompile(`(?is)^(?:[a-z]:\\[^\s]*\\)?(?:pwsh|powershell)(?:\.exe)?(?:\s+(?:-[a-z]+(?:\s+[^\s-]+)?))*\s+-(?:command|c)\s+(.+)$`)
 )
-
-func extractToolDiffs(rec map[string]any, locs []acpkit.ToolLocation, rawInput map[string]any) []NormalizedToolDiff {
-	fbLoc := ""
-	if len(locs) > 0 {
-		fbLoc = strings.TrimSpace(locs[0].Path)
-	}
-	fbIn := strings.TrimSpace(stringVal(rawInput["path"]))
-
-	var out []NormalizedToolDiff
-	collect := func(raw any) {
-		arr, ok := raw.([]any)
-		if !ok || len(arr) == 0 {
-			return
-		}
-		for _, item := range arr {
-			entry, ok := item.(map[string]any)
-			if !ok {
-				continue
-			}
-			var block map[string]any
-			if strings.EqualFold(strings.TrimSpace(stringVal(entry["type"])), "diff") {
-				block = entry
-			} else if sub, ok := entry["content"].(map[string]any); ok && strings.EqualFold(strings.TrimSpace(stringVal(sub["type"])), "diff") {
-				block = sub
-			}
-			if block == nil {
-				continue
-			}
-			p := strings.TrimSpace(firstString(block, "path", "filePath", "file_path"))
-			if p == "" {
-				p = fbLoc
-			}
-			if p == "" {
-				p = fbIn
-			}
-			if p == "" {
-				continue
-			}
-
-			oldRaw, oldKeyPresent := lookupDiffField(block, "oldText", "old_text", "before", "old")
-			newRaw, newKeyPresent := lookupDiffField(block, "newText", "new_text", "after", "new")
-			deleted, _ := block["deleted"].(bool)
-			explicitState := pluginapi.EngineFilePreImageState(strings.TrimSpace(stringVal(block["preImageState"])))
-
-			diff := acpkit.FileDiff{
-				Path:    p,
-				Deleted: deleted,
-			}
-			if oldKeyPresent && oldRaw != nil {
-				if s, ok := oldRaw.(string); ok {
-					diff.HasOld = true
-					diff.OldText = acpkit.TruncateDiffText(s, DiffMaxBytes)
-				}
-			}
-			if newKeyPresent && newRaw != nil {
-				if s, ok := newRaw.(string); ok {
-					diff.HasNew = true
-					diff.NewText = acpkit.TruncateDiffText(s, DiffMaxBytes)
-				}
-			}
-			if !diff.HasOld && !diff.HasNew && !diff.Deleted && !pluginapi.ValidEngineFilePreImageState(explicitState) {
-				continue
-			}
-			switch {
-			case pluginapi.ValidEngineFilePreImageState(explicitState):
-				diff.PreImageState = explicitState
-			case diff.Deleted:
-				diff.PreImageState = pluginapi.EngineFilePreImageDeleted
-			case !diff.HasOld && oldKeyPresent && oldRaw == nil && diff.HasNew:
-				// ACP 显式传 oldText: null 且给出 newText 表示新建文件（前像 missing）。
-				diff.PreImageState = pluginapi.EngineFilePreImageMissing
-			default:
-				diff.PreImageState = acpkit.InferPreImageState(diff)
-			}
-			out = append(out, diff)
-		}
-	}
-	collect(rec["content"])
-	if rawOut, ok := rec["rawOutput"].(map[string]any); ok {
-		collect(rawOut["content"])
-	}
-	return out
-}
-
-func lookupDiffField(m map[string]any, keys ...string) (any, bool) {
-	for _, k := range keys {
-		if v, exists := m[k]; exists {
-			return v, true
-		}
-	}
-	return nil, false
-}
 
 // MergeToolDiffs 将同一工具产生的多块 Diff 合并为符合单 DiffPath 契约的主 Diff 与跨文件补充摘要。
 func MergeToolDiffs(diffs []NormalizedToolDiff) (*NormalizedToolDiff, string) {
