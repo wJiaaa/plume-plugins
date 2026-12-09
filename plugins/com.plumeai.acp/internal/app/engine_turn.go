@@ -111,7 +111,8 @@ func (p *Plugin) executeTurnAttempt(
 
 	canonicalCWD := CanonicalizeWorkspaceCWD(req.CWD)
 	blockedRoots := MergeBlockedRoots(settings.ExtraBlockedRoots, cli.ProtectedDirs)
-	sandboxMode, allowWrite, profileKey := computeTurnSandbox(settings, canonicalCWD, blockedRoots, req.ReadOnly)
+	effectivePermMode := EffectivePermissionMode(settings.PermissionPolicy, req.PermissionMode)
+	sandboxMode, allowWrite, profileKey := computeTurnSandboxForMode(settings, canonicalCWD, blockedRoots, req.ReadOnly, effectivePermMode)
 
 	entry, err := pool.Acquire(ctx, profileKey, antigravity.BuildLaunchSpec(antigravity.LaunchOptions{
 		OverridePath:   settings.OverridePath,
@@ -127,7 +128,6 @@ func (p *Plugin) executeTurnAttempt(
 	defer promptCancel()
 	interactCtx, interactCancel := context.WithCancel(promptCtx)
 	defer interactCancel()
-	effectivePermMode := EffectivePermissionMode(settings.PermissionPolicy, req.PermissionMode)
 	promptDone := make(chan struct{})
 	flight := newTurnFlight()
 	rec := &activeTurnRecord{

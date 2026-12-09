@@ -69,6 +69,50 @@ func TestPermissionOptionSecurityWarningAndTrustedHostMCP(t *testing.T) {
 	}); d.Decision != "ask" {
 		t.Fatalf("expected spoofed MCP with CommandLine to stay ask, got %+v", d)
 	}
+
+	// 4. full 模式下普通命令与工作区外非敏感读写自动放行，但敏感目标、安全警告、多选器与只读模式仍严格拦截。
+	execReq := acpkit.PermissionRequest{
+		ToolCall: &acpkit.PermissionToolCall{
+			ToolCallID: "tc-exec-1",
+			Title:      `ls -la internal/app/state && rg -n "Runtime" internal/app/state`,
+			Kind:       "execute",
+			RawInput:   map[string]any{"command": `ls -la internal/app/state && rg -n "Runtime" internal/app/state`},
+		},
+		Options: []acpkit.PermissionOption{
+			{OptionID: "allow", Name: "Allow", Kind: "allow_once"},
+			{OptionID: "deny", Name: "Deny", Kind: "reject_once"},
+		},
+	}
+	if d := antigravity.EvaluatePermission(execReq, acpkit.PermissionEvalContext{
+		Dialect: antigravity.DefaultDialect, WorkspaceCWD: "/repo", PermissionMode: "full",
+	}); d.Decision != "auto_approve" || d.OptionID != "allow" {
+		t.Fatalf("expected full mode non-sensitive execute auto_approve, got %+v", d)
+	}
+	sensExec := acpkit.PermissionRequest{
+		ToolCall: &acpkit.PermissionToolCall{
+			ToolCallID: "tc-exec-sens", Title: "cat ~/.ssh/id_rsa", Kind: "execute",
+			RawInput: map[string]any{"command": "cat ~/.ssh/id_rsa"},
+		},
+		Options: []acpkit.PermissionOption{
+			{OptionID: "allow", Name: "Allow", Kind: "allow_once"},
+			{OptionID: "deny", Name: "Deny", Kind: "reject_once"},
+		},
+	}
+	if d := antigravity.EvaluatePermission(sensExec, acpkit.PermissionEvalContext{
+		Dialect: antigravity.DefaultDialect, WorkspaceCWD: "/repo", PermissionMode: "full",
+	}); d.Decision != "ask" || d.Risk != "high" {
+		t.Fatalf("expected sensitive command to stay ask(high) in full mode, got %+v", d)
+	}
+	if d := antigravity.EvaluatePermission(warnReq, acpkit.PermissionEvalContext{
+		Dialect: antigravity.DefaultDialect, WorkspaceCWD: "/repo", PermissionMode: "full",
+	}); d.Decision != "ask" || d.Reason != "security_warning" {
+		t.Fatalf("expected security warning to stay ask in full mode, got %+v", d)
+	}
+	if d := antigravity.EvaluatePermission(execReq, acpkit.PermissionEvalContext{
+		Dialect: antigravity.DefaultDialect, WorkspaceCWD: "/repo", PermissionMode: "full", ReadOnly: true,
+	}); d.Decision != "deny" {
+		t.Fatalf("expected ReadOnly hard deny even in full mode, got %+v", d)
+	}
 }
 
 func TestFatalNoticesPoisonDetectionAndToolAliases(t *testing.T) {

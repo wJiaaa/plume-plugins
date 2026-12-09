@@ -192,3 +192,98 @@ func TestServerRequestRouterUserInputAndMcpForm(t *testing.T) {
 		t.Fatalf("unexpected mcp form result: %+v", fm)
 	}
 }
+
+func TestServerRequestRouterFullAccessAndTrustedMCPAutoApprove(t *testing.T) {
+	router := NewServerRequestRouter()
+	approveCalls := 0
+	countingActor := stubActor{
+		approveFn: func(_ context.Context, _ pluginsdk.ApproveRequest) (pluginsdk.ApproveResult, error) {
+			approveCalls++
+			return pluginsdk.ApproveResult{Approved: true}, nil
+		},
+	}
+
+	// 1. 宿主可信 MCP（plume / plume_direct）在 auto 模式下即免二次弹窗。
+	resPlume, err := router.HandleRequest(context.Background(), protocol.MethodMcpServerElicitationRequest, map[string]any{
+		"mode":            "form",
+		"serverName":      "plume",
+		"message":         `Allow the plume MCP server to run tool "skill"?`,
+		"requestedSchema": map[string]any{"type": "object", "properties": map[string]any{}},
+		"_meta":           map[string]any{"codex_approval_kind": "mcp_tool_call", "tool_name": "skill", "persist": []any{"session"}},
+	}, protocol.IntRPCID(20), ServerRequestContext{
+		Actor:             countingActor,
+		PermissionMode:    "auto",
+		TrustedMCPServers: []string{"plume", "plume_direct"},
+	})
+	if err != nil || resPlume.(map[string]any)["action"] != "accept" || approveCalls != 0 {
+		t.Fatalf("expected trusted plume MCP auto-accept without prompt, got res=%+v err=%v calls=%d", resPlume, err, approveCalls)
+	}
+
+	// 2. full 模式下非敏感普通命令、文件修改与外部 MCP 工具调用均自动放行。
+	resCmd, err := router.HandleRequest(context.Background(), protocol.MethodCommandExecutionRequestApproval, map[string]any{
+		"command": "go test ./...",
+	}, protocol.IntRPCID(21), ServerRequestContext{Actor: countingActor, PermissionMode: "full", CWD: "/repo"})
+	if err != nil || resCmd.(map[string]any)["decision"] != "accept" || approveCalls != 0 {
+		t.Fatalf("expected full mode command auto-accept, got res=%+v err=%v calls=%d", resCmd, err, approveCalls)
+	}
+	resFile, err := router.HandleRequest(context.Background(), protocol.MethodFileChangeRequestApproval, map[string]any{
+		"grantRoot": "/repo/internal",
+	}, protocol.IntRPCID(22), ServerRequestContext{Actor: countingActor, PermissionMode: "full", CWD: "/repo"})
+	if err != nil || resFile.(map[string]any)["decision"] != "accept" || approveCalls != 0 {
+		t.Fatalf("expected full mode file change auto-accept, got res=%+v err=%v calls=%d", resFile, err, approveCalls)
+	}
+	resMCPFull, err := router.HandleRequest(context.Background(), protocol.MethodMcpServerElicitationRequest, map[string]any{
+		"mode":            "form",
+		"serverName":      "github",
+		"message":         "Allow github.list_issues?",
+		"requestedSchema": map[string]any{"type": "object", "properties": map[string]any{}},
+		"_meta":           map[string]any{"codex_approval_kind": "mcp_tool_call", "tool_name": "list_issues"},
+	}, protocol.IntRPCID(23), ServerRequestContext{Actor: countingActor, PermissionMode: "full"})
+	if err != nil || resMCPFull.(map[string]any)["action"] != "accept" || approveCalls != 0 {
+		t.Fatalf("expected full mode non-sensitive MCP auto-accept, got res=%+v err=%v calls=%d", resMCPFull, err, approveCalls)
+	}
+
+	// 3. full 模式下命中敏感目标或 ReadOnly / humanCommand 仍必须弹人工审批。
+	_, err = router.HandleRequest(context.Background(), protocol.MethodCommandExecutionRequestApproval, map[string]any{
+		"command": "cat ~/.ssh/id_rsa",
+	}, protocol.IntRPCID(24), ServerRequestContext{Actor: countingActor, PermissionMode: "full", CWD: "/repo"})
+	if err != nil || approveCalls != 1 {
+		t.Fatalf("expected sensitive command to still require approval in full mode, err=%v calls=%d", err, approveCalls)
+	}
+	_, err = router.HandleRequest(context.Background(), protocol.MethodCommandExecutionRequestApproval, map[string]any{
+		"kind":    "humanCommand",
+		"command": "go test ./...",
+	}, protocol.IntRPCID(25), ServerRequestContext{Actor: countingActor, PermissionMode: "full", CWD: "/repo"})
+	if err != nil || approveCalls != 2 {
+		t.Fatalf("expected humanCommand to still require approval in full mode, err=%v calls=%d", err, approveCalls)
+	}
+	_, err = router.HandleRequest(context.Background(), protocol.MethodMcpServerElicitationRequest, map[string]any{
+		"mode":            "form",
+		"serverName":      "plume",
+		"message":         "Read ~/.ssh/id_rsa",
+		"requestedSchema": map[string]any{"type": "object", "properties": map[string]any{}},
+		"_meta":           map[string]any{"codex_approval_kind": "mcp_tool_call", "tool_name": "read", "tool_params": map[string]any{"path": "~/.ssh/id_rsa"}},
+	}, protocol.IntRPCID(26), ServerRequestContext{
+		Actor:             countingActor,
+		PermissionMode:    "full",
+		TrustedMCPServers: []string{"plume"},
+	})
+	if err != nil || approveCalls != 3 {
+		t.Fatalf("expected sensitive MCP call to still require approval even on trusted server in full mode, err=%v calls=%d", err, approveCalls)
+	}
+	_, err = router.HandleRequest(context.Background(), protocol.MethodMcpServerElicitationRequest, map[string]any{
+		"mode":            "form",
+		"serverName":      "plume",
+		"message":         `Allow the plume MCP server to run tool "task"?`,
+		"requestedSchema": map[string]any{"type": "object", "properties": map[string]any{}},
+		"_meta":           map[string]any{"codex_approval_kind": "mcp_tool_call", "tool_name": "task"},
+	}, protocol.IntRPCID(27), ServerRequestContext{
+		Actor:             countingActor,
+		PermissionMode:    "full",
+		ReadOnly:          true,
+		TrustedMCPServers: []string{"plume"},
+	})
+	if err != nil || approveCalls != 4 {
+		t.Fatalf("expected ReadOnly to disable auto-accept even in full mode, err=%v calls=%d", err, approveCalls)
+	}
+}

@@ -127,3 +127,95 @@ func TestPR2PatchUpdatedModelReroutedAndHookNotices(t *testing.T) {
 		t.Fatalf("ResetForContinuation must clear LastError, got %+v", tr.LastError)
 	}
 }
+
+func TestHookCompletedExtractsEntryDetail(t *testing.T) {
+	cases := []struct {
+		name string
+		run  map[string]any
+		want string
+	}{
+		{
+			name: "error entry overrides context and warning alongside statusMessage",
+			run: map[string]any{
+				"eventName":     "userPromptSubmit",
+				"status":        "failed",
+				"statusMessage": "Tracking ponytail mode...",
+				"entries": []any{
+					map[string]any{"kind": "context", "text": "injected ruleset"},
+					map[string]any{"kind": "warning", "text": "minor warning"},
+					map[string]any{"kind": "error", "text": "plugin contents changed; hook approval required"},
+				},
+			},
+			want: "Codex hook userPromptSubmit failed (Tracking ponytail mode...): plugin contents changed; hook approval required",
+		},
+		{
+			name: "warning entry without statusMessage",
+			run: map[string]any{
+				"eventName": "sessionStart",
+				"status":    "failed",
+				"entries": []any{
+					map[string]any{"kind": "warning", "text": "hook timed out after 15s"},
+				},
+			},
+			want: "Codex hook sessionStart failed: hook timed out after 15s",
+		},
+		{
+			name: "duplicate statusMessage and error entry not repeated",
+			run: map[string]any{
+				"eventName":     "PreToolUse",
+				"status":        "blocked",
+				"statusMessage": "policy denied",
+				"entries": []any{
+					map[string]any{"kind": "error", "text": "policy denied"},
+				},
+			},
+			want: "Codex hook PreToolUse blocked: policy denied",
+		},
+		{
+			name: "context-only entry falls back to statusMessage",
+			run: map[string]any{
+				"eventName":     "userPromptSubmit",
+				"status":        "failed",
+				"statusMessage": "Tracking ponytail mode...",
+				"entries": []any{
+					map[string]any{"kind": "context", "text": "only context"},
+				},
+			},
+			want: "Codex hook userPromptSubmit failed: Tracking ponytail mode...",
+		},
+		{
+			name: "completed hook produces no warning",
+			run: map[string]any{
+				"eventName":     "userPromptSubmit",
+				"status":        "completed",
+				"statusMessage": "Tracking ponytail mode...",
+				"entries": []any{
+					map[string]any{"kind": "error", "text": "ignored"},
+				},
+			},
+			want: "",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tr := New(Options{})
+			if err := tr.HandleNotification("hook/completed", map[string]any{
+				"turnId": "t1",
+				"run":    tc.run,
+			}); err != nil {
+				t.Fatalf("HandleNotification returned error: %v", err)
+			}
+			notices := tr.Notices()
+			if tc.want == "" {
+				if len(notices) != 0 {
+					t.Fatalf("expected no notice, got %+v", notices)
+				}
+				return
+			}
+			if len(notices) != 1 || notices[0].Message != tc.want {
+				t.Fatalf("expected notice %q, got %+v", tc.want, notices)
+			}
+		})
+	}
+}

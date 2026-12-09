@@ -265,20 +265,33 @@ func EvaluatePermission(req acpkit.PermissionRequest, evalCtx acpkit.PermissionE
 	if dec.Decision != "ask" || dec.Reason != "Manual approval required" {
 		return dec
 	}
-	if strings.EqualFold(strings.TrimSpace(evalCtx.PermissionMode), "auto") &&
+	mode := strings.ToLower(strings.TrimSpace(evalCtx.PermissionMode))
+	if (mode == "auto" || mode == "full") &&
 		!hasAnyCommandInput(req.ToolCall) &&
 		isTrustedAGYMCPCall(req.ToolCall, evalCtx.TrustedMCPServers) {
-		for _, opt := range req.Options {
-			if opt.OptionID != "" && strings.EqualFold(strings.TrimSpace(opt.Kind), "allow_once") {
-				return acpkit.PermissionDecision{
-					Decision: "auto_approve",
-					OptionID: opt.OptionID,
-					Reason:   "auto_approve_host_mcp",
-				}
+		if optID, ok := findAllowOptionID(req.Options); ok {
+			return acpkit.PermissionDecision{
+				Decision: "auto_approve",
+				OptionID: optID,
+				Reason:   "auto_approve_host_mcp",
 			}
 		}
 	}
 	return dec
+}
+
+func findAllowOptionID(options []acpkit.PermissionOption) (string, bool) {
+	for _, opt := range options {
+		if opt.OptionID != "" && strings.EqualFold(strings.TrimSpace(opt.Kind), "allow_once") {
+			return opt.OptionID, true
+		}
+	}
+	for _, opt := range options {
+		if opt.OptionID != "" && strings.HasPrefix(strings.ToLower(strings.TrimSpace(opt.Kind)), "allow") {
+			return opt.OptionID, true
+		}
+	}
+	return "", false
 }
 
 // HasSecurityWarning 检测 req._meta、toolCall._meta 或任一 option._meta 是否携带 agy.security.warning。

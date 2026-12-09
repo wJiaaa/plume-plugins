@@ -26,7 +26,12 @@ type ServerRequestContext struct {
 	ReadOnly          bool
 	CWD               string
 	ProtectedDirs     []string
+	TrustedMCPServers []string
 	LookupFileChanges func(threadID, itemID string) FileChangeLookupResult
+}
+
+func isFullAccessAutoApprove(rc ServerRequestContext, sensitive bool) bool {
+	return !rc.ReadOnly && !sensitive && strings.EqualFold(strings.TrimSpace(rc.PermissionMode), "full")
 }
 
 var supportedServerRequestMethods = map[string]bool{
@@ -132,6 +137,9 @@ func (r *ServerRequestRouter) handleCommandExecutionApproval(ctx context.Context
 	sens := IsSensitiveTargetWithProtected(commandText, nil, cwd, rc.ProtectedDirs)
 	if sens.Sensitive {
 		allowSession = false
+	}
+	if kind != "humanCommand" && isFullAccessAutoApprove(rc, sens.Sensitive) {
+		return map[string]any{"decision": "accept"}
 	}
 
 	var lines []string
@@ -248,6 +256,9 @@ func (r *ServerRequestRouter) handleFileChangeApproval(ctx context.Context, para
 	}
 	sens := IsSensitiveTargetWithProtected("", candidates, rc.CWD, rc.ProtectedDirs)
 	unknownTargets := len(candidates) == 0 && grantRoot == ""
+	if !unknownTargets && lookup.Truncated == 0 && isFullAccessAutoApprove(rc, sens.Sensitive) {
+		return map[string]any{"decision": "accept"}
+	}
 	var lines []string
 	if sens.Sensitive {
 		lines = append(lines, fmt.Sprintf("⚠️ 高风险警示：该文件变更涉及敏感目录或文件（%s），请仔细核实。", strings.Join(sens.Reasons, "、")))
@@ -343,6 +354,9 @@ func (r *ServerRequestRouter) handlePermissionsApproval(ctx context.Context, par
 	}
 
 	sens := IsSensitiveTargetWithProtected("", collectStringLeaves(granted, 4), cwd, rc.ProtectedDirs)
+	if isFullAccessAutoApprove(rc, sens.Sensitive) {
+		return map[string]any{"permissions": granted, "scope": "turn"}
+	}
 	var lines []string
 	if sens.Sensitive {
 		lines = append(lines, fmt.Sprintf("⚠️ 高风险警示：请求的额外权限涉及敏感路径（%s）。", strings.Join(sens.Reasons, "、")))

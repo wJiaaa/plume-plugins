@@ -308,9 +308,15 @@ func TestInteractionApproveAlwaysAndElicitationStructuredAnswersAndSkip(t *testi
 }
 
 func TestSettingsFullPermissionModeWindowsPathsAndBriefingAfterSlash(t *testing.T) {
-	// P1-4: EffectivePermissionMode("follow", "full") -> "auto"
-	if got := EffectivePermissionMode("follow", "full"); got != "auto" {
-		t.Fatalf("EffectivePermissionMode(follow, full) = %q, want auto", got)
+	// EffectivePermissionMode("follow", "full") 必须保留 "full"，显式锁定 ask/auto 时仍遵守插件策略。
+	if got := EffectivePermissionMode("follow", "full"); got != "full" {
+		t.Fatalf("EffectivePermissionMode(follow, full) = %q, want full", got)
+	}
+	if got := EffectivePermissionMode("auto", "full"); got != "auto" {
+		t.Fatalf("EffectivePermissionMode(auto, full) = %q, want auto", got)
+	}
+	if got := EffectivePermissionMode("ask", "full"); got != "ask" {
+		t.Fatalf("EffectivePermissionMode(ask, full) = %q, want ask", got)
 	}
 
 	// P1-14: USERPROFILE + Windows CWD + ~\ & // blocked roots

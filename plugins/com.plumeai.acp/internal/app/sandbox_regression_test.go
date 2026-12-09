@@ -68,6 +68,20 @@ func TestComputeTurnSandboxWorkspaceAndReadOnlyIsolation(t *testing.T) {
 	if modeStrictRO != "read-only" || len(dirsStrictRO) != 0 {
 		t.Fatalf("expected read-only with empty dirs, got mode=%q dirs=%v", modeStrictRO, dirsStrictRO)
 	}
+
+	// 5. full 权限模式（非只读、默认 workspace-write）自动切至 none 沙箱并独立分池，但 ReadOnly 与显式 read-only 沙箱仍严格保留。
+	modeFull, dirsFull, keyFull := computeTurnSandboxForMode(settings, ws, nil, false, "full")
+	if modeFull != "none" || len(dirsFull) != 0 || keyFull == keyRW {
+		t.Fatalf("expected full mode to switch workspace-write to none with distinct pool key, got mode=%q dirs=%v key=%q (rw=%q)", modeFull, dirsFull, keyFull, keyRW)
+	}
+	modeFullRO, dirsFullRO, _ := computeTurnSandboxForMode(settings, ws, nil, true, "full")
+	if modeFullRO != "workspace-write" || slices.Contains(dirsFullRO, ws) {
+		t.Fatalf("ReadOnly must override full mode sandbox relaxation, got mode=%q dirs=%v", modeFullRO, dirsFullRO)
+	}
+	modeFullStrictRO, _, _ := computeTurnSandboxForMode(NormalizedSettings{SandboxMode: "read-only"}, ws, nil, false, "full")
+	if modeFullStrictRO != "read-only" {
+		t.Fatalf("explicit read-only sandbox setting must be respected even in full mode, got %q", modeFullStrictRO)
+	}
 }
 
 func TestHostStdioAdapterSpawnWithSeedsEncodesWirePayload(t *testing.T) {

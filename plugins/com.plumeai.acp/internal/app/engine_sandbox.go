@@ -9,6 +9,16 @@ import (
 
 var resolveAgyAppDataAllowDirs = func() string { return antigravity.AgyAppDataAllowWriteDir }
 
+// computeTurnSandboxForMode 在遵循 computeTurnSandbox 隔离规则的前提下，于非只读 full 权限且未显式锁定 read-only 沙箱时切至 none 并独立分池。
+func computeTurnSandboxForMode(settings NormalizedSettings, canonicalCWD string, blockedRoots []string, readOnly bool, effectivePermMode string) (string, []string, string) {
+	if !readOnly && strings.EqualFold(strings.TrimSpace(effectivePermMode), "full") && settings.SandboxMode != "read-only" {
+		fullSettings := settings
+		fullSettings.SandboxMode = "none"
+		return computeTurnSandbox(fullSettings, canonicalCWD, blockedRoots, false)
+	}
+	return computeTurnSandbox(settings, canonicalCWD, blockedRoots, readOnly)
+}
+
 // computeTurnSandbox 按统一规则计算回合沙箱、写白名单与进程池隔离键：
 // 默认 workspace-write 始终放行 ~/.gemini/antigravity-cli（由宿主安全展开）供 agy 落盘会话，
 // 既不放开桌面版 ~/.gemini/antigravity 也不依赖沙箱内失真的 $HOME；

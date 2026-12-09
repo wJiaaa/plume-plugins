@@ -182,12 +182,59 @@ func (t *TurnTranslator) handleHookCompleted(rec map[string]any) error {
 	if status == "" || status == "completed" || status == "passed" || status == "ok" || status == "skipped" {
 		return nil
 	}
+	detail := extractHookEntryDetail(run)
 	msg := fmt.Sprintf("Codex hook %s %s", firstNonEmptyStr(eventName, "run"), status)
-	if statusMsg != "" {
+	switch {
+	case detail != "" && statusMsg != "" && !strings.Contains(detail, statusMsg):
+		msg += fmt.Sprintf(" (%s): %s", statusMsg, detail)
+	case detail != "":
+		msg += ": " + detail
+	case statusMsg != "":
 		msg += ": " + statusMsg
 	}
 	t.recordNotice("hook_completed", "warning", msg, rec)
 	return nil
+}
+
+// extractHookEntryDetail 从 Codex hook/completed 的 run.entries 提取最高优先级诊断文本（error > warning > feedback），跳过 context。
+func extractHookEntryDetail(run map[string]any) string {
+	entries, _ := run["entries"].([]any)
+	if len(entries) == 0 {
+		return ""
+	}
+	bestRank := 99
+	bestText := ""
+	for _, item := range entries {
+		entry, _ := item.(map[string]any)
+		if entry == nil {
+			continue
+		}
+		kind := strings.ToLower(strings.TrimSpace(asString(entry["kind"])))
+		if kind == "context" {
+			continue
+		}
+		text := strings.TrimSpace(asString(entry["text"]))
+		if text == "" {
+			continue
+		}
+		rank := 4
+		switch kind {
+		case "error":
+			rank = 1
+		case "warning":
+			rank = 2
+		case "feedback":
+			rank = 3
+		}
+		if rank < bestRank {
+			bestRank = rank
+			bestText = text
+			if rank == 1 {
+				break
+			}
+		}
+	}
+	return bestText
 }
 
 func (t *TurnTranslator) handleTypedWarningNotification(source string, rec map[string]any) {

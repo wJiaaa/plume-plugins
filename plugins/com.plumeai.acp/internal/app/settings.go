@@ -287,7 +287,9 @@ func EffectivePermissionMode(policy, hostMode string) string {
 		return "auto"
 	default:
 		switch strings.ToLower(strings.TrimSpace(hostMode)) {
-		case "auto", "full":
+		case "full":
+			return "full"
+		case "auto":
 			return "auto"
 		default:
 			return "ask"

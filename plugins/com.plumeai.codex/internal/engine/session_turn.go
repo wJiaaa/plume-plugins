@@ -237,6 +237,7 @@ func (c *SessionCoordinator) executeTurnOnThread(
 				ReadOnly:          req.ReadOnly,
 				CWD:               cwd,
 				ProtectedDirs:     protectedDirs,
+				TrustedMCPServers: mcpNames,
 				LookupFileChanges: fileChanges.LookupWithThread,
 			})
 		},

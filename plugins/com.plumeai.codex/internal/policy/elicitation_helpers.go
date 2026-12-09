@@ -20,7 +20,7 @@ func (r *ServerRequestRouter) handleMcpToolCallApproval(
 	rc ServerRequestContext,
 ) map[string]any {
 	cancelResp := map[string]any{"action": "cancel", "content": nil, "_meta": nil}
-	if ctx.Err() != nil || rc.Actor == nil {
+	if ctx.Err() != nil {
 		return cancelResp
 	}
 	toolName := firstNonEmpty(
@@ -39,6 +39,17 @@ func (r *ServerRequestRouter) handleMcpToolCallApproval(
 	}
 
 	sens := IsSensitiveTargetWithProtected(message, collectStringLeaves(meta, 6), rc.CWD, rc.ProtectedDirs)
+	allowPersist := supportsMcpPersist(meta)
+	if !rc.ReadOnly && !sens.Sensitive && (isTrustedMCPServer(serverName, rc.TrustedMCPServers) || isFullAccessAutoApprove(rc, false)) {
+		return map[string]any{
+			"action":  "accept",
+			"content": map[string]any{},
+			"_meta":   resolveMcpPersistMeta(meta, allowPersist),
+		}
+	}
+	if rc.Actor == nil {
+		return cancelResp
+	}
 	var lines []string
 	if sens.Sensitive {
 		lines = append(lines, fmt.Sprintf("⚠️ 高风险警示：该 MCP 工具调用涉及敏感目标（%s），请确认不会泄露或破坏凭据后再批准。", strings.Join(sens.Reasons, "、")))
@@ -82,7 +93,6 @@ func (r *ServerRequestRouter) handleMcpToolCallApproval(
 		"sensitive":        sens.Sensitive,
 		"sensitiveReasons": sens.Reasons,
 	})
-	allowPersist := supportsMcpPersist(meta)
 	res, err := rc.Actor.Approve(ctx, pluginsdk.ApproveRequest{
 		Title:       title,
 		Description: desc,
@@ -104,6 +114,19 @@ func (r *ServerRequestRouter) handleMcpToolCallApproval(
 		}
 	}
 	return map[string]any{"action": "decline", "content": nil, "_meta": nil}
+}
+
+func isTrustedMCPServer(serverName string, trusted []string) bool {
+	target := strings.ToLower(strings.TrimSpace(serverName))
+	if target == "" || len(trusted) == 0 {
+		return false
+	}
+	for _, srv := range trusted {
+		if strings.ToLower(strings.TrimSpace(srv)) == target {
+			return true
+		}
+	}
+	return false
 }
 
 func resolveMcpPersistMeta(meta map[string]any, always bool) any {
