@@ -271,13 +271,50 @@ func TestPermissionPolicyAndBridge(t *testing.T) {
 		t.Fatalf("expected sensitive path ask(high), got %+v", dec)
 	}
 
-	// auto 模式下工作区内 edit 自动放行。
+	// auto 模式下工作区内 edit 自动放行，但命令执行仍须人工审批。
 	dec = EvaluatePermission(PermissionRequest{
 		ToolCall: &PermissionToolCall{Kind: "edit", Locations: []ToolLocation{{Path: filepath.Join(ws, "main.go")}}},
 		Options:  stdOpts,
 	}, PermissionEvalContext{WorkspaceCWD: ws, PermissionMode: "auto"})
 	if dec.Decision != "auto_approve" || dec.OptionID != "once" {
 		t.Fatalf("expected auto_approve for in-workspace edit, got %+v", dec)
+	}
+	dec = EvaluatePermission(PermissionRequest{
+		ToolCall: &PermissionToolCall{Kind: "execute", RawInput: map[string]any{"command": "ls -la && rg -n foo"}},
+		Options:  stdOpts,
+	}, PermissionEvalContext{WorkspaceCWD: ws, PermissionMode: "auto"})
+	if dec.Decision != "ask" {
+		t.Fatalf("expected ask for execute in auto mode, got %+v", dec)
+	}
+
+	// full 模式下普通命令与工作区外非敏感路径自动放行，但敏感目标与只读模式仍严格拦截。
+	dec = EvaluatePermission(PermissionRequest{
+		ToolCall: &PermissionToolCall{Kind: "execute", RawInput: map[string]any{"command": "ls -la && rg -n foo"}},
+		Options:  stdOpts,
+	}, PermissionEvalContext{WorkspaceCWD: ws, PermissionMode: "full"})
+	if dec.Decision != "auto_approve" || dec.OptionID != "once" {
+		t.Fatalf("expected auto_approve for non-sensitive execute in full mode, got %+v", dec)
+	}
+	dec = EvaluatePermission(PermissionRequest{
+		ToolCall: &PermissionToolCall{Kind: "edit", Locations: []ToolLocation{{Path: filepath.Join(t.TempDir(), "other.go")}}},
+		Options:  stdOpts,
+	}, PermissionEvalContext{WorkspaceCWD: ws, PermissionMode: "full"})
+	if dec.Decision != "auto_approve" || dec.OptionID != "once" {
+		t.Fatalf("expected auto_approve for non-sensitive outside-workspace edit in full mode, got %+v", dec)
+	}
+	dec = EvaluatePermission(PermissionRequest{
+		ToolCall: &PermissionToolCall{Kind: "execute", RawInput: map[string]any{"command": "cat ~/.ssh/id_rsa"}},
+		Options:  stdOpts,
+	}, PermissionEvalContext{WorkspaceCWD: ws, PermissionMode: "full"})
+	if dec.Decision != "ask" || dec.Risk != "high" {
+		t.Fatalf("expected sensitive command to still ask(high) in full mode, got %+v", dec)
+	}
+	dec = EvaluatePermission(PermissionRequest{
+		ToolCall: &PermissionToolCall{Kind: "execute", RawInput: map[string]any{"command": "go test ./..."}},
+		Options:  stdOpts,
+	}, PermissionEvalContext{WorkspaceCWD: ws, PermissionMode: "full", ReadOnly: true})
+	if dec.Decision != "deny" {
+		t.Fatalf("expected ReadOnly hard deny even in full mode, got %+v", dec)
 	}
 
 	// 受信任 MCP 工具放行。

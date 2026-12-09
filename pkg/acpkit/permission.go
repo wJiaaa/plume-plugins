@@ -88,14 +88,15 @@ func ValidateSelectedOption(options []PermissionOption, optionID string) Permiss
 
 // EvaluatePermission 按 fail-closed 原则评估入站 session/request_permission：
 // 1. 只读硬拒写/执行/未知；2. 安全警告/交互/多选器必问；3. 受信任宿主 MCP 放行；
-// 4. 基于 enginekit 拦截敏感路径/命令与工作区越界；5. 执行类必问；6. auto 模式放行工作区内读写。
+// 4. 基于 enginekit 拦截敏感路径/命令与非法路径；5. full 模式放行非敏感操作（含命令与工作区外读写）；
+// 6. auto/ask 下拦截工作区越界与执行类，auto 放行工作区内读写。
 func EvaluatePermission(req PermissionRequest, evalCtx PermissionEvalContext) PermissionDecision {
 	dialect := evalCtx.Dialect
 	if dialect == nil {
 		dialect = BaseDialect{}
 	}
 	kind := normalizedToolKind(req.ToolCall)
-	allowOnce, hasAllowOnce := findPermissionOption(req.Options, "allow_once")
+	allowOnce, hasAllowOnce := findPermissionOption(req.Options, "allow_once", "allow")
 	rejectOpt, hasReject := findPermissionOption(req.Options, "reject_once", "reject_always")
 
 	if evalCtx.ReadOnly && !permReadOnlyKinds[kind] {
@@ -133,6 +134,16 @@ func EvaluatePermission(req PermissionRequest, evalCtx PermissionEvalContext) Pe
 	if invalidPaths {
 		return PermissionDecision{Decision: "ask", Reason: "Malformed or empty path parameter requires manual review", Risk: "medium"}
 	}
+
+	mode := strings.ToLower(strings.TrimSpace(evalCtx.PermissionMode))
+	if mode == "full" && hasAllowOnce {
+		return PermissionDecision{
+			Decision: "auto_approve",
+			OptionID: allowOnce.OptionID,
+			Reason:   "Full access mode approves non-sensitive operation",
+		}
+	}
+
 	for _, p := range paths {
 		if !enginekit.IsPathWithinWorkspace(p, evalCtx.WorkspaceCWD) {
 			return PermissionDecision{
@@ -147,7 +158,6 @@ func EvaluatePermission(req PermissionRequest, evalCtx PermissionEvalContext) Pe
 		return PermissionDecision{Decision: "ask", Reason: "Command execution requires approval", Risk: "high"}
 	}
 
-	mode := strings.ToLower(strings.TrimSpace(evalCtx.PermissionMode))
 	if hasAllowOnce {
 		if mode == "auto" && permAutoKinds[kind] {
 			return PermissionDecision{Decision: "auto_approve", OptionID: allowOnce.OptionID, Reason: "Auto mode approves in-workspace read/edit"}
