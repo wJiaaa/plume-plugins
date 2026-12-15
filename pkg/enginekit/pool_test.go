@@ -1,108 +1,136 @@
-// pool_test.go 覆盖 ProcessPool 单飞启动/取消强杀/租约保活/空闲回收、WriteChunked 分片退避与 RequestTracker。
+// pool_test.go 覆盖 ProcessPool 单飞启动/取消强杀/租约保活/空闲回收/过期句柄防护、危险参数剥离与 RequestTracker。
 package enginekit
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
-
-	"github.com/wJiaaa/plume/pkg/pluginapi"
-	"github.com/wJiaaa/plume/pkg/pluginsdk"
 )
 
-type fakeBridge struct {
-	mu           sync.Mutex
-	nextProc     int
-	spawnCalls   int
-	spawnDelay   time.Duration
-	spawnHook    func(ctx context.Context, req pluginsdk.ProcessSpawnRequest) error
-	lastSpawnReq pluginsdk.ProcessSpawnRequest
-	writes       [][]byte
-	writeHook    func(call int, data []byte) error
-	writeCalls   int
-	killed       map[string]int
-	closedStdin  map[string]int
-	listeners    map[string][]func(pluginapi.ProcessStdioEvent)
+type fakeDirectProcess struct {
+	pid         int
+	resolvedCWD string
+	tempDir     string
+	stdinR      *io.PipeReader
+	stdinW      *io.PipeWriter
+	stdoutR     *io.PipeReader
+	stdoutW     *io.PipeWriter
+	stderrR     *io.PipeReader
+	stderrW     *io.PipeWriter
+
+	mu          sync.Mutex
+	closedStdin int
+	terminated  int
+	killed      int
+	doneCh      chan struct{}
+	doneOnce    sync.Once
+	waitErr     error
 }
 
-func newFakeBridge() *fakeBridge {
-	return &fakeBridge{
-		killed:      make(map[string]int),
-		closedStdin: make(map[string]int),
-		listeners:   make(map[string][]func(pluginapi.ProcessStdioEvent)),
+func newFakeDirectProcess(pid int) *fakeDirectProcess {
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	errR, errW := io.Pipe()
+	return &fakeDirectProcess{
+		pid:         pid,
+		resolvedCWD: "/tmp",
+		stdinR:      inR,
+		stdinW:      inW,
+		stdoutR:     outR,
+		stdoutW:     outW,
+		stderrR:     errR,
+		stderrW:     errW,
+		doneCh:      make(chan struct{}),
 	}
 }
 
-func (f *fakeBridge) Resolve(context.Context, pluginsdk.ProcessResolveRequest) (ResolveResult, error) {
-	return ResolveResult{Found: true, Path: "/usr/bin/fake"}, nil
+func (p *fakeDirectProcess) finish(err error) {
+	p.doneOnce.Do(func() {
+		p.waitErr = err
+		_ = p.stdoutW.Close()
+		_ = p.stderrW.Close()
+		_ = p.stdinR.Close()
+		close(p.doneCh)
+	})
 }
 
-func (f *fakeBridge) Spawn(ctx context.Context, req pluginsdk.ProcessSpawnRequest) (pluginsdk.ProcessSpawnResult, error) {
-	f.mu.Lock()
-	f.spawnCalls++
-	f.nextProc++
-	id := fmt.Sprintf("proc-%d", f.nextProc)
-	f.lastSpawnReq = req
-	delay := f.spawnDelay
-	hook := f.spawnHook
-	f.mu.Unlock()
+func (p *fakeDirectProcess) Stdin() io.WriteCloser { return p.stdinW }
+func (p *fakeDirectProcess) Stdout() io.ReadCloser { return p.stdoutR }
+func (p *fakeDirectProcess) Stderr() io.ReadCloser { return p.stderrR }
+func (p *fakeDirectProcess) PID() int              { return p.pid }
+func (p *fakeDirectProcess) ResolvedCWD() string   { return p.resolvedCWD }
+func (p *fakeDirectProcess) TempDir() string       { return p.tempDir }
+func (p *fakeDirectProcess) Wait() error {
+	<-p.doneCh
+	return p.waitErr
+}
+
+func (p *fakeDirectProcess) CloseStdin() error {
+	p.mu.Lock()
+	p.closedStdin++
+	p.mu.Unlock()
+	return p.stdinW.Close()
+}
+
+func (p *fakeDirectProcess) Terminate(_ time.Duration) error {
+	p.mu.Lock()
+	p.terminated++
+	p.mu.Unlock()
+	_ = p.CloseStdin()
+	p.finish(nil)
+	return nil
+}
+
+func (p *fakeDirectProcess) Kill() error {
+	p.mu.Lock()
+	p.killed++
+	p.mu.Unlock()
+	_ = p.CloseStdin()
+	p.finish(errors.New("killed"))
+	return nil
+}
+
+type fakeSpawner struct {
+	mu         sync.Mutex
+	nextPID    int
+	spawnCalls int
+	spawnDelay time.Duration
+	lastSpec   ProcessSpec
+	procs      []*fakeDirectProcess
+	hook       func(ctx context.Context, spec ProcessSpec) error
+}
+
+func (s *fakeSpawner) spawn(ctx context.Context, spec ProcessSpec) (Process, error) {
+	s.mu.Lock()
+	s.spawnCalls++
+	s.nextPID++
+	pid := 2000 + s.nextPID
+	s.lastSpec = spec
+	delay := s.spawnDelay
+	hook := s.hook
+	s.mu.Unlock()
 
 	if hook != nil {
-		if err := hook(ctx, req); err != nil {
-			return pluginsdk.ProcessSpawnResult{}, err
+		if err := hook(ctx, spec); err != nil {
+			return nil, err
 		}
 	}
 	if delay > 0 {
 		select {
 		case <-time.After(delay):
 		case <-ctx.Done():
-			return pluginsdk.ProcessSpawnResult{}, ctx.Err()
+			return nil, ctx.Err()
 		}
 	}
-	return pluginsdk.ProcessSpawnResult{ProcID: id, PID: 1000 + f.nextProc, ResolvedCWD: "/tmp"}, nil
-}
-
-func (f *fakeBridge) Write(_ context.Context, _ string, data []byte) (pluginsdk.ProcessWriteResult, error) {
-	f.mu.Lock()
-	f.writeCalls++
-	call := f.writeCalls
-	hook := f.writeHook
-	f.mu.Unlock()
-	if hook != nil {
-		if err := hook(call, data); err != nil {
-			return pluginsdk.ProcessWriteResult{}, err
-		}
-	}
-	f.mu.Lock()
-	f.writes = append(f.writes, append([]byte(nil), data...))
-	f.mu.Unlock()
-	return pluginsdk.ProcessWriteResult{BytesWritten: len(data)}, nil
-}
-
-func (f *fakeBridge) CloseStdin(_ context.Context, procID string) error {
-	f.mu.Lock()
-	f.closedStdin[procID]++
-	f.mu.Unlock()
-	return nil
-}
-
-func (f *fakeBridge) Kill(_ context.Context, procID string, _ bool) (pluginsdk.ProcessKillResult, error) {
-	f.mu.Lock()
-	f.killed[procID]++
-	f.mu.Unlock()
-	return pluginsdk.ProcessKillResult{OK: true, Exited: true}, nil
-}
-
-func (f *fakeBridge) OnEvent(procID string, fn func(pluginapi.ProcessStdioEvent)) func() {
-	f.mu.Lock()
-	f.listeners[procID] = append(f.listeners[procID], fn)
-	f.mu.Unlock()
-	return func() {}
+	p := newFakeDirectProcess(pid)
+	s.mu.Lock()
+	s.procs = append(s.procs, p)
+	s.mu.Unlock()
+	return p, nil
 }
 
 func waitUntil(t *testing.T, timeout time.Duration, cond func() bool, msg string) {
@@ -117,13 +145,23 @@ func waitUntil(t *testing.T, timeout time.Duration, cond func() bool, msg string
 	t.Fatalf("timed out waiting: %s", msg)
 }
 
+func TestProcessPoolDefaultSpawner(t *testing.T) {
+	pool, err := NewProcessPool(ProcessPoolOptions{})
+	if err != nil {
+		t.Fatalf("NewProcessPool with default spawner failed: %v", err)
+	}
+	defer pool.DisposeAll()
+	if pool.Size() != 0 {
+		t.Fatalf("expected empty pool, got %d", pool.Size())
+	}
+}
+
 func TestProcessPoolSingleflightAndLeaseIdleRecycle(t *testing.T) {
-	bridge := newFakeBridge()
-	bridge.spawnDelay = 30 * time.Millisecond
+	sp := &fakeSpawner{spawnDelay: 30 * time.Millisecond}
 
 	retiredCh := make(chan string, 2)
 	pool, err := NewProcessPool(ProcessPoolOptions{
-		Bridge:      bridge,
+		Spawn:       sp.spawn,
 		IdleTimeout: 60 * time.Millisecond,
 		OnRetire: func(h *ProcessHandle, reason string) {
 			retiredCh <- reason
@@ -138,7 +176,7 @@ func TestProcessPoolSingleflightAndLeaseIdleRecycle(t *testing.T) {
 	var wg sync.WaitGroup
 	handles := make([]*ProcessHandle, workers)
 	errs := make([]error, workers)
-	req := pluginsdk.ProcessSpawnRequest{
+	spec := ProcessSpec{
 		Binary: "agent",
 		Args:   []string{"--yolo", "--approval-mode=yolo", "--safe", "ok"},
 	}
@@ -147,8 +185,8 @@ func TestProcessPoolSingleflightAndLeaseIdleRecycle(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			h, aerr := pool.Acquire(context.Background(), "profile-a", req, func(_ context.Context, h *ProcessHandle) (any, error) {
-				return "meta-" + h.ProcID, nil
+			h, aerr := pool.Acquire(context.Background(), "profile-a", spec, func(_ context.Context, h *ProcessHandle) (any, error) {
+				return fmt.Sprintf("meta-%d", h.PID), nil
 			})
 			handles[idx] = h
 			errs[idx] = aerr
@@ -160,14 +198,15 @@ func TestProcessPoolSingleflightAndLeaseIdleRecycle(t *testing.T) {
 		if e != nil {
 			t.Fatalf("worker %d acquire error: %v", i, e)
 		}
-		if handles[i].ProcID != handles[0].ProcID {
-			t.Fatalf("expected shared procID, got %s vs %s", handles[i].ProcID, handles[0].ProcID)
+		if handles[i].Proc != handles[0].Proc {
+			t.Fatalf("expected shared Process handle across singleflight workers")
 		}
 	}
-	bridge.mu.Lock()
-	spawns := bridge.spawnCalls
-	spawnArgs := append([]string(nil), bridge.lastSpawnReq.Args...)
-	bridge.mu.Unlock()
+	sp.mu.Lock()
+	spawns := sp.spawnCalls
+	spawnArgs := append([]string(nil), sp.lastSpec.Args...)
+	firstProc := sp.procs[0]
+	sp.mu.Unlock()
 	if spawns != 1 {
 		t.Fatalf("expected 1 singleflight spawn, got %d", spawns)
 	}
@@ -199,12 +238,17 @@ func TestProcessPoolSingleflightAndLeaseIdleRecycle(t *testing.T) {
 	case <-time.After(500 * time.Millisecond):
 		t.Fatalf("expected process to retire after lease release")
 	}
+	waitUntil(t, 300*time.Millisecond, func() bool {
+		firstProc.mu.Lock()
+		defer firstProc.mu.Unlock()
+		return firstProc.terminated > 0
+	}, "idle retired process terminated")
 }
 
 func TestProcessPoolAllWaitersCancelKillsSpawnedProc(t *testing.T) {
-	bridge := newFakeBridge()
+	sp := &fakeSpawner{}
 	initStarted := make(chan struct{})
-	pool, err := NewProcessPool(ProcessPoolOptions{Bridge: bridge, DisableIdleTimeout: true})
+	pool, err := NewProcessPool(ProcessPoolOptions{Spawn: sp.spawn, DisableIdleTimeout: true})
 	if err != nil {
 		t.Fatalf("NewProcessPool failed: %v", err)
 	}
@@ -213,7 +257,7 @@ func TestProcessPoolAllWaitersCancelKillsSpawnedProc(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	errCh := make(chan error, 1)
 	go func() {
-		_, aerr := pool.Acquire(ctx, "cancel-key", pluginsdk.ProcessSpawnRequest{Binary: "agent"}, func(initCtx context.Context, _ *ProcessHandle) (any, error) {
+		_, aerr := pool.Acquire(ctx, "cancel-key", ProcessSpec{Binary: "agent"}, func(initCtx context.Context, _ *ProcessHandle) (any, error) {
 			close(initStarted)
 			<-initCtx.Done()
 			return nil, initCtx.Err()
@@ -227,56 +271,42 @@ func TestProcessPoolAllWaitersCancelKillsSpawnedProc(t *testing.T) {
 		t.Fatalf("expected context.Canceled, got %v", err)
 	}
 	waitUntil(t, 500*time.Millisecond, func() bool {
-		bridge.mu.Lock()
-		defer bridge.mu.Unlock()
-		return bridge.killed["proc-1"] > 0
+		sp.mu.Lock()
+		defer sp.mu.Unlock()
+		if len(sp.procs) == 0 {
+			return false
+		}
+		sp.procs[0].mu.Lock()
+		defer sp.procs[0].mu.Unlock()
+		return sp.procs[0].killed > 0
 	}, "spawned proc killed after all waiters cancel")
 }
 
-func TestWriteChunkedSplittingRetryAndPartialError(t *testing.T) {
-	bridge := newFakeBridge()
-	var failOnce atomic.Int32
-	bridge.writeHook = func(call int, _ []byte) error {
-		if call == 2 && failOnce.Add(1) == 1 {
-			return pluginapi.NewError(pluginapi.CodeQuotaExceeded, "rate limited")
-		}
-		return nil
+func TestProcessPoolNotifyExitedIgnoresStaleProcess(t *testing.T) {
+	sp := &fakeSpawner{}
+	pool, err := NewProcessPool(ProcessPoolOptions{Spawn: sp.spawn, DisableIdleTimeout: true})
+	if err != nil {
+		t.Fatalf("NewProcessPool failed: %v", err)
+	}
+	defer pool.DisposeAll()
+
+	h1, err := pool.Acquire(context.Background(), "k1", ProcessSpec{Binary: "agent"}, nil)
+	if err != nil {
+		t.Fatalf("acquire h1: %v", err)
+	}
+	pool.NotifyExited("k1", h1.Proc, "crashed", errors.New("boom"))
+	if !h1.IsClosed() || pool.Get("k1") != nil {
+		t.Fatalf("expected h1 evicted on NotifyExited")
 	}
 
-	payload := bytes.Repeat([]byte("a"), 400*1024) // > 2 * 180 KiB
-	partial, err := WriteChunked(context.Background(), bridge, "p1", payload, nil, WriteRetryOptions{
-		BaseBackoff: 5 * time.Millisecond,
-		MaxBackoff:  10 * time.Millisecond,
-		MaxWait:     200 * time.Millisecond,
-	})
-	if err != nil || partial {
-		t.Fatalf("expected clean chunked write, got partial=%v err=%v", partial, err)
+	h2, err := pool.Acquire(context.Background(), "k1", ProcessSpec{Binary: "agent"}, nil)
+	if err != nil {
+		t.Fatalf("acquire h2: %v", err)
 	}
-	if len(bridge.writes) != 3 {
-		t.Fatalf("expected 3 chunks for 400 KiB payload at 180 KiB chunk size, got %d", len(bridge.writes))
-	}
-	var joined []byte
-	for _, chunk := range bridge.writes {
-		if len(chunk) > pluginapi.MaxStdioChunkBytes {
-			t.Fatalf("chunk exceeded 180 KiB: %d", len(chunk))
-		}
-		joined = append(joined, chunk...)
-	}
-	if !bytes.Equal(joined, payload) {
-		t.Fatalf("reassembled payload mismatch")
-	}
-
-	// 验证第二片永久失败时上报 partial=true。
-	bridge2 := newFakeBridge()
-	bridge2.writeHook = func(call int, _ []byte) error {
-		if call == 2 {
-			return errors.New("broken pipe")
-		}
-		return nil
-	}
-	partial, err = WriteChunked(context.Background(), bridge2, "p2", payload, nil, WriteRetryOptions{})
-	if err == nil || !partial {
-		t.Fatalf("expected partial=true and non-nil error on second-chunk failure, got partial=%v err=%v", partial, err)
+	// 迟到的旧进程退出通知不应驱逐新启动的 h2。
+	pool.NotifyExited("k1", h1.Proc, "stale_exit", errors.New("old"))
+	if h2.IsClosed() || pool.Get("k1") != h2 {
+		t.Fatalf("stale NotifyExited wrongly evicted active h2")
 	}
 }
 

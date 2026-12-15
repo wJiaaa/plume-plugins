@@ -1,9 +1,11 @@
 // subagent.go 实现纯协议驱动的 ACP 子代理事件翻译器：
-// 将标准子代理通知与 <childId>:<callId> 中继工具更新聚合为 Plume 标准 subagent 工具卡片事件，
-// 具备 250ms 增量合并、192 KiB 输出封顶、终态串行锁与零定时器泄漏，严禁爬取任何第三方 CLI 磁盘目录。
+// 将标准子代理通知与 <childId>:<callId> 中继工具更新（兼容 v2 ToolCallUpdate 与 resource_link）
+// 聚合为 Plume 标准 subagent 工具卡片事件，具备 250ms 增量合并、192 KiB 输出封顶、终态串行锁与零定时器泄漏，
+// 严禁爬取任何第三方 CLI 磁盘目录。
 package acpkit
 
 import (
+	"fmt"
 	"strings"
 	"sync"
 	"time"
@@ -181,8 +183,8 @@ func (t *SubagentTranslator) HandleActivity(act ChildActivity) {
 	}
 }
 
-// HandleRelayedToolUpdate 吸收被父时间线剥离的 `<childId>:<callId>` 中继工具更新事件。
-func (t *SubagentTranslator) HandleRelayedToolUpdate(dialect Dialect, rawUpdate map[string]any) bool {
+// HandleRelayedToolUpdate 吸收被父时间线剥离的 `<childId>:<callId>` 原始中继工具更新事件。
+func (t *SubagentTranslator) HandleRelayedToolUpdate(dialect Dialect, rawUpdate RawSessionUpdate) bool {
 	if len(rawUpdate) == 0 {
 		return false
 	}
@@ -194,13 +196,140 @@ func (t *SubagentTranslator) HandleRelayedToolUpdate(dialect Dialect, rawUpdate 
 	if !ok {
 		return false
 	}
+	line := formatRelayedToolLine(rawUpdate)
+	if extra := formatRelayedContentLinks(ExtractContentBlocks(rawUpdate)); extra != "" {
+		line = line + " " + extra
+	}
 	t.HandleActivity(ChildActivity{
 		ChildID:     childID,
-		Line:        formatRelayedToolLine(rawUpdate),
+		Line:        line,
 		ToolCallKey: rawID,
 		IsToolCall:  true,
 	})
 	return true
+}
+
+// HandleRelayedToolCallUpdate 吸收强类型 ACP v2 ToolCallUpdate 形式的中继子代理工具更新。
+func (t *SubagentTranslator) HandleRelayedToolCallUpdate(dialect Dialect, upd ToolCallUpdate) bool {
+	if strings.TrimSpace(upd.ToolCallID) == "" {
+		return false
+	}
+	if dialect == nil {
+		dialect = BaseDialect{}
+	}
+	childID, ok := dialect.IsSubagentToolCall(upd.ToolCallID)
+	if !ok {
+		return false
+	}
+	title := ""
+	switch {
+	case upd.Title != nil && strings.TrimSpace(*upd.Title) != "":
+		title = strings.TrimSpace(*upd.Title)
+	case upd.Name != nil && strings.TrimSpace(*upd.Name) != "":
+		title = strings.TrimSpace(*upd.Name)
+	case upd.Kind != nil && strings.TrimSpace(*upd.Kind) != "":
+		title = strings.TrimSpace(*upd.Kind)
+	default:
+		title = "tool"
+	}
+	line := title
+	if upd.Status != nil && strings.TrimSpace(*upd.Status) != "" {
+		line = fmt.Sprintf("[%s] %s", strings.TrimSpace(*upd.Status), title)
+	}
+	if len(upd.Content) > 0 {
+		if extra := formatRelayedContentLinks(ExtractContentBlocks(RawSessionUpdate{"content": upd.Content})); extra != "" {
+			line = line + " " + extra
+		}
+	}
+	t.HandleActivity(ChildActivity{
+		ChildID:     childID,
+		Line:        line,
+		ToolCallKey: strings.TrimSpace(upd.ToolCallID),
+		IsToolCall:  true,
+	})
+	return true
+}
+
+// HandleChildSessionUpdate 吸收外部子会话（childSessionId）发出的标准 ACP session/update 通知，
+// 将其投影到对应子代理活动日志、工具计数与终态（供 OnChildSessionUpdate 回调直连，绝不污染父会话正文流）。
+func (t *SubagentTranslator) HandleChildSessionUpdate(childSessionID, label string, rawUpdate RawSessionUpdate) bool {
+	cid := strings.TrimSpace(childSessionID)
+	if cid == "" || len(rawUpdate) == 0 {
+		return false
+	}
+	kind := strings.ToLower(strings.TrimSpace(firstStringMap(rawUpdate, "sessionUpdate", "type")))
+	act := ChildActivity{
+		ChildID: cid,
+		Label:   strings.TrimSpace(label),
+	}
+	switch kind {
+	case "tool_call", "tool_call_update":
+		line := formatRelayedToolLine(rawUpdate)
+		if extra := formatRelayedContentLinks(ExtractContentBlocks(rawUpdate)); extra != "" {
+			line = line + " " + extra
+		}
+		act.Line = line
+		act.IsToolCall = true
+		act.ToolCallKey = strings.TrimSpace(firstStringMap(rawUpdate, "toolCallId", "id"))
+	case "state_update":
+		upd, ok := ExtractStateUpdate(rawUpdate)
+		if !ok {
+			return false
+		}
+		if upd.Usage != nil && upd.Usage.TotalTokens > 0 {
+			act.Tokens = upd.Usage.TotalTokens
+		}
+		if upd.State == SessionStateIdle {
+			switch strings.ToLower(strings.TrimSpace(upd.StopReason)) {
+			case "cancelled", "canceled":
+				act.Status = "cancelled"
+				act.IsError = true
+			case "refusal":
+				act.Status = "failed"
+				act.IsError = true
+			default:
+				act.Status = "completed"
+			}
+		} else {
+			act.Status = string(upd.State)
+		}
+	case "usage_update":
+		u, ok := ExtractUsageUpdate(rawUpdate)
+		if !ok {
+			return false
+		}
+		act.Tokens = u.Used
+	default:
+		var parts []string
+		for _, b := range ExtractContentBlocks(rawUpdate) {
+			if txt := strings.TrimSpace(FormatContentBlockText(b)); txt != "" {
+				parts = append(parts, txt)
+			}
+		}
+		if len(parts) > 0 {
+			act.Line = strings.Join(parts, " ")
+		} else {
+			act.Line = extractNestedChildText(rawUpdate)
+		}
+		if act.Line == "" && act.Label == "" {
+			return false
+		}
+	}
+	t.HandleActivity(act)
+	return true
+}
+
+func formatRelayedContentLinks(blocks []ContentBlock) string {
+	var parts []string
+	for _, b := range blocks {
+		if b.Type != ContentTypeResourceLink {
+			continue
+		}
+		if txt := FormatContentBlockText(b); txt != "" {
+			parts = append(parts, txt)
+		}
+	}
+	return strings.Join(parts, ", ")
 }
 
 // ActiveCount 返回当前已追踪的子代理数量。

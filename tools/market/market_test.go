@@ -313,6 +313,7 @@ func TestWriteBuildMetaUsesPerManifestAPIVersion(t *testing.T) {
 		{name: "v2.0", api: pluginapi.VersionRange{Major: 2, MinMinor: 0, MaxMinor: 0}, want: "2.0.0"},
 		{name: "v2.1", api: pluginapi.VersionRange{Major: 2, MinMinor: 1, MaxMinor: 1}, want: "2.1.0"},
 		{name: "v2.2", api: pluginapi.VersionRange{Major: 2, MinMinor: 0, MaxMinor: 2}, want: "2.2.0"},
+		{name: "v2.3", api: pluginapi.VersionRange{Major: 2, MinMinor: 3, MaxMinor: 3}, want: "2.3.0"},
 		{name: "fallback", api: pluginapi.VersionRange{}, want: defaultSDKVersion},
 	}
 	for _, tc := range cases {
@@ -391,4 +392,101 @@ func fixture() any { return pluginapi.Identity{ID: "com.example.p", Version: "9.
 			t.Fatalf("expected _test.go fixtures to be ignored, got %v", err)
 		}
 	})
+}
+
+func TestValidateV23DirectExecutionManifest(t *testing.T) {
+	root := t.TempDir()
+	sha := strings.Repeat("b", 64)
+	catRaw := `{
+  "registryVersion": 2,
+  "name": "test-market",
+  "description": "test",
+  "owner": {"name": "test", "url": "https://example.com"},
+  "entries": [
+    {"id": "com.example.direct23", "kind": "plugin", "source": "./plugins/com.example.direct23"}
+  ]
+}`
+	if err := os.WriteFile(filepath.Join(root, "catalog.json"), []byte(catRaw), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	plugDir := filepath.Join(root, "plugins", "com.example.direct23")
+	if err := os.MkdirAll(plugDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	v23Manifest := `{
+  "manifestVersion": 2,
+  "id": "com.example.direct23",
+  "version": "1.0.0",
+  "displayName": "Direct Engine v2.3",
+  "description": "v2.3 direct execution engine test",
+  "api": {"major": 2, "minMinor": 3, "maxMinor": 3},
+  "runtime": "native-bin",
+  "execution": "direct",
+  "artifacts": {
+    "darwin-arm64": {"path": "bin/darwin-arm64/plugin", "sha256": "` + sha + `"}
+  },
+  "engines": [
+    {
+      "id": "direct-eng",
+      "displayName": "Direct Engine",
+      "description": "runs directly under trusted host approval",
+      "icon": "terminal",
+      "modelMode": "own_models",
+      "capabilities": {
+        "mcpBridge": true,
+        "approvalGranularity": "step"
+      },
+      "nativeTools": ["fs", "shell"]
+    }
+  ]
+}`
+	if err := os.WriteFile(filepath.Join(plugDir, "manifest.json"), []byte(v23Manifest), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(plugDir, "README.md"), []byte("# direct\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(plugDir, "go.mod"), []byte("module example.com/direct23\n\ngo 1.22.0\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	problems, _, count, err := validateRepository(root, false)
+	if err != nil {
+		t.Fatalf("validateRepository err: %v", err)
+	}
+	if len(problems) != 0 || count != 1 {
+		t.Fatalf("expected clean v2.3 direct repo, got count=%d problems=%v", count, problems)
+	}
+
+	// 验证构建写回 manifest.json 时完整保留 execution="direct" 且可通过 ParseManifest 复验。
+	m, err := readPluginManifest(plugDir)
+	if err != nil {
+		t.Fatalf("readPluginManifest: %v", err)
+	}
+	if m.Execution != pluginapi.ExecutionDirect || m.EffectiveExecution() != pluginapi.ExecutionDirect {
+		t.Fatalf("unexpected execution mode: raw=%q effective=%q", m.Execution, m.EffectiveExecution())
+	}
+	encoded, err := marshalUpdatedManifest(m)
+	if err != nil {
+		t.Fatalf("marshalUpdatedManifest: %v", err)
+	}
+	roundtrip, err := pluginapi.ParseManifest(encoded)
+	if err != nil || roundtrip.Execution != pluginapi.ExecutionDirect {
+		t.Fatalf("roundtrip execution lost: m=%+v err=%v", roundtrip, err)
+	}
+
+	// 非法或空串 execution 必须被市场校验拦截。
+	for _, bad := range []string{`"execution": "host"`, `"execution": ""`} {
+		badRaw := strings.Replace(v23Manifest, `"execution": "direct"`, bad, 1)
+		if err := os.WriteFile(filepath.Join(plugDir, "manifest.json"), []byte(badRaw), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		problems, _, _, err = validateRepository(root, false)
+		if err != nil {
+			t.Fatalf("validateRepository (%s) err: %v", bad, err)
+		}
+		if len(problems) == 0 {
+			t.Fatalf("expected invalid %s rejected by validateRepository", bad)
+		}
+	}
 }

@@ -1,0 +1,13 @@
+{"dir":"c2a","msg":{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":2,"info":{"name":"plume","version":"0.3.0"},"capabilities":{"elicitation":{"form":{},"url":{}}}}}}
+{"dir":"a2c","msg":{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":2,"info":{"name":"mcp-acp-agent","version":"2.0.0"},"capabilities":{"session":{"mcp":{"acp":{}}}}}}}
+{"dir":"c2a","msg":{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/workspace/demo","mcpServers":[{"type":"acp","name":"plume","serverId":"plume-mcp-srv-1"}]}}}
+{"dir":"a2c","msg":{"jsonrpc":"2.0","id":2,"result":{"sessionId":"v2-sess-mcp-1","configOptions":[]}}}
+{"dir":"a2c","msg":{"jsonrpc":"2.0","id":8001,"method":"mcp/connect","params":{"serverId":"plume-mcp-srv-1"}}}
+{"dir":"c2a","msg":{"jsonrpc":"2.0","id":8001,"result":{"connectionId":"mcp-conn-1"}}}
+{"dir":"a2c","msg":{"jsonrpc":"2.0","id":8002,"method":"mcp/message","params":{"connectionId":"mcp-conn-1","method":"tools/list","params":{}}}}
+{"dir":"c2a","msg":{"jsonrpc":"2.0","id":8002,"result":{"tools":[{"name":"plume_search","description":"Search docs","inputSchema":{"type":"object"}}]}}}
+{"dir":"a2c","msg":{"jsonrpc":"2.0","method":"mcp/message","params":{"connectionId":"mcp-conn-1","method":"notifications/initialized","params":{}}}}
+{"dir":"a2c","msg":{"jsonrpc":"2.0","id":8003,"method":"mcp/message","params":{"connectionId":"mcp-conn-1","method":"tools/call","params":{"name":"plume_search","arguments":{"query":"acp v2"}}}}}
+{"dir":"c2a","msg":{"jsonrpc":"2.0","id":8003,"result":{"content":[{"type":"text","text":"matched 2 docs"}],"isError":false}}}
+{"dir":"a2c","msg":{"jsonrpc":"2.0","id":8004,"method":"mcp/disconnect","params":{"connectionId":"mcp-conn-1"}}}
+{"dir":"c2a","msg":{"jsonrpc":"2.0","id":8004,"result":{}}}

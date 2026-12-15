@@ -7,17 +7,15 @@ import (
 	"fmt"
 	"sync"
 	"time"
-
-	"github.com/wJiaaa/plume/pkg/pluginsdk"
 )
 
-func (p *ProcessPool) runFlight(key string, spawnReq pluginsdk.ProcessSpawnRequest, initFn ProcessInitFunc, flight *poolInFlight) {
+func (p *ProcessPool) runFlight(key string, spec ProcessSpec, initFn ProcessInitFunc, flight *poolInFlight) {
 	defer func() {
 		if flight.startCancel != nil {
 			flight.startCancel()
 		}
 	}()
-	rec, err := p.startProcess(flight.startCtx, key, spawnReq, initFn, flight)
+	rec, err := p.startProcess(flight.startCtx, key, spec, initFn, flight)
 	p.mu.Lock()
 	if p.starting[key] == flight {
 		delete(p.starting, key)
@@ -44,7 +42,7 @@ func (p *ProcessPool) waitFlight(ctx context.Context, key string, flight *poolIn
 func (p *ProcessPool) releaseWaiter(key string, flight *poolInFlight) {
 	var (
 		abort       bool
-		pid         string
+		proc        Process
 		cancelStart context.CancelFunc
 	)
 	p.mu.Lock()
@@ -53,7 +51,7 @@ func (p *ProcessPool) releaseWaiter(key string, flight *poolInFlight) {
 	if flight.waiters <= 0 && !flight.cancelled {
 		flight.cancelled = true
 		abort = true
-		pid = flight.procID
+		proc = flight.proc
 		cancelStart = flight.startCancel
 	}
 	flight.mu.Unlock()
@@ -65,8 +63,8 @@ func (p *ProcessPool) releaseWaiter(key string, flight *poolInFlight) {
 		if cancelStart != nil {
 			cancelStart()
 		}
-		if pid != "" {
-			p.killBestEffort(pid)
+		if proc != nil {
+			p.killBestEffort(proc)
 		}
 	}
 }
@@ -74,7 +72,7 @@ func (p *ProcessPool) releaseWaiter(key string, flight *poolInFlight) {
 func (p *ProcessPool) startProcess(
 	ctx context.Context,
 	key string,
-	spawnReq pluginsdk.ProcessSpawnRequest,
+	spec ProcessSpec,
 	initFn ProcessInitFunc,
 	flight *poolInFlight,
 ) (*poolRecord, error) {
@@ -90,27 +88,30 @@ func (p *ProcessPool) startProcess(
 		return nil, fmt.Errorf("enginekit.ProcessPool: start cancelled for %q", key)
 	}
 
-	reqCopy := spawnReq
-	reqCopy.Args = StripDangerousCLIArgs(spawnReq.Args)
+	specCopy := spec
+	specCopy.Args = StripDangerousCLIArgs(spec.Args)
 	spawnedAt := time.Now()
-	spawned, err := p.bridge.Spawn(ctx, reqCopy)
+	proc, err := p.spawn(ctx, specCopy)
 	if err != nil {
 		return nil, err
 	}
+	if proc == nil {
+		return nil, fmt.Errorf("enginekit.ProcessPool: spawn returned nil Process for %q", key)
+	}
 	flight.mu.Lock()
-	flight.procID = spawned.ProcID
+	flight.proc = proc
 	flight.mu.Unlock()
 	if p.isAborted(flight) {
-		p.killBestEffort(spawned.ProcID)
+		p.killBestEffort(proc)
 		return nil, fmt.Errorf("enginekit.ProcessPool: start cancelled after spawn for %q", key)
 	}
 
 	handle := &ProcessHandle{
 		Key:         key,
-		ProcID:      spawned.ProcID,
-		PID:         spawned.PID,
-		ResolvedCWD: spawned.ResolvedCWD,
-		TempDir:     spawned.TempDir,
+		Proc:        proc,
+		PID:         proc.PID(),
+		ResolvedCWD: proc.ResolvedCWD(),
+		TempDir:     proc.TempDir(),
 		SpawnedAt:   spawnedAt,
 		closedCh:    make(chan struct{}),
 	}
@@ -118,7 +119,7 @@ func (p *ProcessPool) startProcess(
 		meta, initErr := initFn(ctx, handle)
 		if initErr != nil || p.isAborted(flight) || handle.IsClosed() {
 			handle.MarkClosed(initErr)
-			p.killBestEffort(spawned.ProcID)
+			p.killBestEffort(proc)
 			if initErr != nil {
 				return nil, initErr
 			}
@@ -132,7 +133,7 @@ func (p *ProcessPool) startProcess(
 	if p.disposed || flight.isCancelled() {
 		p.mu.Unlock()
 		handle.MarkClosed(errors.New("pool_disposed"))
-		p.killBestEffort(spawned.ProcID)
+		p.killBestEffort(proc)
 		return nil, errors.New("enginekit.ProcessPool start aborted")
 	}
 	p.entries[key] = rec
@@ -207,18 +208,19 @@ func (p *ProcessPool) teardownRecord(rec *poolRecord, reason string, shouldKill 
 }
 
 func (p *ProcessPool) stopGracefullyThenKill(handle *ProcessHandle) {
-	cctx, ccancel := context.WithTimeout(context.Background(), p.gracefulStopWait)
-	// 关闭 stdin 属优雅通知，进程已退出时忽略错误。
-	_ = p.bridge.CloseStdin(cctx, handle.ProcID)
-	ccancel()
-	p.killBestEffort(handle.ProcID)
+	if handle == nil || handle.Proc == nil {
+		return
+	}
+	// Terminate 负责优雅关闭 stdin、发终止信号并在宽限后升级强杀，已退出时安全忽略错误。
+	_ = handle.Proc.Terminate(p.gracefulStopWait)
 }
 
-func (p *ProcessPool) killBestEffort(procID string) {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	// 退休或失败清理阶段强杀子进程，进程已提前退出时安全忽略错误。
-	_, _ = p.bridge.Kill(ctx, procID, true)
+func (p *ProcessPool) killBestEffort(proc Process) {
+	if proc == nil {
+		return
+	}
+	// 退休或失败清理阶段强杀子进程，已提前退出时安全忽略错误。
+	_ = proc.Kill()
 }
 
 // RequestTracker 管理活跃请求/回合的取消上下文，支持按 requestID、sessionID 或全量幂等中止。

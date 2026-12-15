@@ -1,37 +1,57 @@
-// pool_events_subagent_test.go 覆盖 SharedServerPool 早期事件 FIFO 回放、5 态前像文件事件构造与子代理翻译器。
+// pool_events_subagent_test.go 覆盖 SharedServerPool 早期事件 FIFO 回放、空闲回收、
+// 5 态前像文件事件构造、子代理翻译器以及通知严格单播隔离。
 package acpkit
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/wJiaaa/plume-plugins/pkg/enginekit"
 	"github.com/wJiaaa/plume/pkg/pluginapi"
 )
 
+func startFakeInitResponder(proc *pipeTestProcess) {
+	go func() {
+		sc := bufio.NewScanner(proc.stdinR)
+		for sc.Scan() {
+			var req struct {
+				ID     int64  `json:"id"`
+				Method string `json:"method"`
+			}
+			if json.Unmarshal(sc.Bytes(), &req) != nil || req.ID == 0 {
+				continue
+			}
+			if req.Method == "initialize" {
+				resp := fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"result":{"protocolVersion":2,"info":{"name":"srv","version":"2.0.0"},"capabilities":{"session":{}}}}`, req.ID)
+				_, _ = io.WriteString(proc.stdoutW, resp+"\n")
+			}
+		}
+	}()
+}
+
 func TestSharedServerPoolEarlyReplayAndIdleRetirement(t *testing.T) {
-	bridge := newMockACPBridge()
-	bridge.onLine = func(procID string, line []byte) {
-		var req struct {
-			ID     int64  `json:"id"`
-			Method string `json:"method"`
-		}
-		if json.Unmarshal(line, &req) != nil || req.ID == 0 {
-			return
-		}
-		if req.Method == "initialize" {
-			resp := fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"result":{"protocolVersion":2,"info":{"name":"srv"}}}`, req.ID)
-			go bridge.emitStdout(procID, []byte(resp+"\n"))
-		}
-	}
+	var procMu sync.Mutex
+	var lastProc *pipeTestProcess
+	var lastSpec enginekit.ProcessSpec
 
 	retiredCh := make(chan string, 1)
 	pool, err := NewSharedServerPool(PoolOptions{
-		Bridge:      bridge,
+		Spawn: func(_ context.Context, spec enginekit.ProcessSpec) (enginekit.Process, error) {
+			p := newPipeTestProcess()
+			startFakeInitResponder(p)
+			procMu.Lock()
+			lastProc = p
+			lastSpec = spec
+			procMu.Unlock()
+			return p, nil
+		},
 		IdleTimeout: 70 * time.Millisecond,
 		OnRetire:    func(_, reason string) { retiredCh <- reason },
 	})
@@ -40,25 +60,30 @@ func TestSharedServerPoolEarlyReplayAndIdleRetirement(t *testing.T) {
 	}
 	defer pool.DisposeAll()
 
-	entry, err := pool.Acquire(context.Background(), "prof-1", LaunchSpec{
+	entry, err := pool.Acquire(context.Background(), "prof-1", enginekit.ProcessSpec{
 		Binary: "agy",
-		Args:   []string{"--yolo", "--acp"},
+		Args:   []string{"acp"},
 	})
 	if err != nil {
 		t.Fatalf("Acquire failed: %v", err)
 	}
-	bridge.mu.Lock()
-	req := bridge.lastSpawnReq
-	bridge.mu.Unlock()
-	if req.CWDMode != "isolated-empty" || fmt.Sprint(req.Args) != "[--acp]" {
-		t.Fatalf("unexpected spawn req: cwdMode=%q args=%v", req.CWDMode, req.Args)
+	if entry.Conn == nil || !entry.Conn.NegotiatedV2() {
+		t.Fatalf("expected initialized v2 entry, got %+v", entry)
+	}
+	procMu.Lock()
+	proc := lastProc
+	gotSpec := lastSpec
+	procMu.Unlock()
+	if gotSpec.Binary != "agy" || fmt.Sprint(gotSpec.Args) != "[acp]" {
+		t.Fatalf("unexpected spawn spec: %+v", gotSpec)
 	}
 
 	// 在 RegisterSession 之前先到达 2 条早期 session/update。
-	bridge.emitStdout(entry.ProcID, []byte(
+	_, _ = io.WriteString(proc.stdoutW,
 		`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-early","update":{"seq":1,"sessionUpdate":"available_commands_update"}}}`+"\n"+
 			`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-early","update":{"seq":2,"sessionUpdate":"usage_update"}}}`+"\n",
-	))
+	)
+	time.Sleep(25 * time.Millisecond)
 
 	var mu sync.Mutex
 	var received []int
@@ -72,9 +97,9 @@ func TestSharedServerPoolEarlyReplayAndIdleRetirement(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RegisterSession failed: %v", err)
 	}
-	bridge.emitStdout(entry.ProcID, []byte(
+	_, _ = io.WriteString(proc.stdoutW,
 		`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-early","update":{"seq":3,"sessionUpdate":"agent_message_chunk"}}}`+"\n",
-	))
+	)
 
 	waitCond(t, time.Second, func() bool {
 		mu.Lock()
@@ -101,7 +126,7 @@ func TestSharedServerPoolEarlyReplayAndIdleRetirement(t *testing.T) {
 			t.Fatalf("expected idle_timeout, got %q", r)
 		}
 	case <-time.After(500 * time.Millisecond):
-		t.Fatalf("expected idle retirement after unregistering session")
+		t.Fatal("expected idle retirement after unregistering session")
 	}
 }
 
@@ -251,10 +276,9 @@ func TestSubagentTranslatorCoalescingRelayedAndTerminalOrder(t *testing.T) {
 		"title":      "Search symbols",
 		"status":     "running",
 	}) {
-		t.Fatalf("expected relayed tool update to be absorbed")
+		t.Fatal("expected relayed tool update to be absorbed")
 	}
 
-	// 等待 20ms 合并窗口刷出 delta。
 	waitCond(t, time.Second, func() bool {
 		mu.Lock()
 		defer mu.Unlock()
@@ -287,23 +311,13 @@ func TestSubagentTranslatorCoalescingRelayedAndTerminalOrder(t *testing.T) {
 }
 
 func TestSharedServerPoolNotificationUnicastIsolation(t *testing.T) {
-	bridge := newMockACPBridge()
-	bridge.onLine = func(procID string, line []byte) {
-		var req struct {
-			ID     int64  `json:"id"`
-			Method string `json:"method"`
-		}
-		if json.Unmarshal(line, &req) != nil || req.ID == 0 {
-			return
-		}
-		if req.Method == "initialize" {
-			resp := fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"result":{"protocolVersion":2,"info":{"name":"srv"}}}`, req.ID)
-			go bridge.emitStdout(procID, []byte(resp+"\n"))
-		}
-	}
-
+	var proc *pipeTestProcess
 	pool, err := NewSharedServerPool(PoolOptions{
-		Bridge:             bridge,
+		Spawn: func(_ context.Context, _ enginekit.ProcessSpec) (enginekit.Process, error) {
+			proc = newPipeTestProcess()
+			startFakeInitResponder(proc)
+			return proc, nil
+		},
 		DisableIdleTimeout: true,
 	})
 	if err != nil {
@@ -311,8 +325,7 @@ func TestSharedServerPoolNotificationUnicastIsolation(t *testing.T) {
 	}
 	defer pool.DisposeAll()
 
-	entry, err := pool.Acquire(context.Background(), "prof-iso", LaunchSpec{Binary: "agy"})
-	if err != nil {
+	if _, err := pool.Acquire(context.Background(), "prof-iso", enginekit.ProcessSpec{Binary: "agy"}); err != nil {
 		t.Fatalf("Acquire failed: %v", err)
 	}
 
@@ -344,13 +357,13 @@ func TestSharedServerPoolNotificationUnicastIsolation(t *testing.T) {
 
 	// 1. 按 rootSessionId 单播给 sess-A；2. 按 parentSessionId 单播给 sess-B；
 	// 3. 按 sessionId 单播给 sess-A；4. 无法归属与未知会话通知必须丢弃，绝不广播。
-	bridge.emitStdout(entry.ProcID, []byte(
+	_, _ = io.WriteString(proc.stdoutW,
 		`{"jsonrpc":"2.0","method":"antigravity/session/child_update","params":{"rootSessionId":"sess-A","childSessionId":"child-a1","summary":"A-root"}}`+"\n"+
 			`{"jsonrpc":"2.0","method":"antigravity/session/child_update","params":{"parentSessionId":"sess-B","childSessionId":"child-b1","summary":"B-parent"}}`+"\n"+
 			`{"jsonrpc":"2.0","method":"session/child_update","params":{"sessionId":"sess-A","childSessionId":"child-a2","summary":"A-sid"}}`+"\n"+
 			`{"jsonrpc":"2.0","method":"antigravity/session/child_update","params":{"childSessionId":"child-orphan","summary":"NO-TARGET"}}`+"\n"+
 			`{"jsonrpc":"2.0","method":"antigravity/session/child_update","params":{"rootSessionId":"sess-unknown","childSessionId":"child-x","summary":"UNKNOWN"}}`+"\n",
-	))
+	)
 
 	waitCond(t, time.Second, func() bool {
 		mu.Lock()

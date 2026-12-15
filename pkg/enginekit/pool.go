@@ -1,4 +1,4 @@
-// pool.go 定义受控 process.stdio 进程池对外 API 与进程句柄：
+// pool.go 定义直跑外部 CLI 进程池对外 API 与进程句柄：
 // 支持按 key 单飞去重启动、租约保活、空闲回收、优雅/强制退休与全量释放。
 package enginekit
 
@@ -8,8 +8,6 @@ import (
 	"fmt"
 	"sync"
 	"time"
-
-	"github.com/wJiaaa/plume/pkg/pluginsdk"
 )
 
 const (
@@ -18,10 +16,10 @@ const (
 	defaultGracefulStopWait    = 2 * time.Second
 )
 
-// ProcessHandle 表示进程池托管的单个已初始化子进程句柄。
+// ProcessHandle 表示进程池托管的单个已初始化直跑子进程句柄。
 type ProcessHandle struct {
 	Key         string
-	ProcID      string
+	Proc        Process
 	PID         int
 	ResolvedCWD string
 	TempDir     string
@@ -76,15 +74,15 @@ func (h *ProcessHandle) MarkClosed(err error) bool {
 	return true
 }
 
-// ProcessInitFunc 在进程 Spawn 成功后执行协议握手或初始化，返回自定义运行态对象存入 ProcessHandle.Meta。
+// ProcessInitFunc 在进程启动成功后执行协议握手或初始化，返回自定义运行态对象存入 ProcessHandle.Meta。
 type ProcessInitFunc func(ctx context.Context, handle *ProcessHandle) (any, error)
 
 // ProcessRetireFunc 在进程被退休或退出清理时回调，用于释放协议连接或反注册资源。
 type ProcessRetireFunc func(handle *ProcessHandle, reason string)
 
-// ProcessPoolOptions 配置 ProcessPool 的桥接器、并发度与超时策略。
+// ProcessPoolOptions 配置 ProcessPool 的启动器、并发度与超时策略。
 type ProcessPoolOptions struct {
-	Bridge              StdioBridge
+	Spawn               func(context.Context, ProcessSpec) (Process, error)
 	MaxConcurrentStarts int
 	IdleTimeout         time.Duration
 	DisableIdleTimeout  bool
@@ -107,14 +105,14 @@ type poolInFlight struct {
 	mu          sync.Mutex
 	cancelled   bool
 	waiters     int
-	procID      string
+	proc        Process
 	startCtx    context.Context
 	startCancel context.CancelFunc
 }
 
-// ProcessPool 管理按 key 复用的受控子进程池，提供并发安全单飞启动与租约保活。
+// ProcessPool 管理按 key 复用的直跑子进程池，提供并发安全单飞启动与租约保活。
 type ProcessPool struct {
-	bridge           StdioBridge
+	spawn            func(context.Context, ProcessSpec) (Process, error)
 	idleTimeout      time.Duration
 	gracefulStopWait time.Duration
 	onRetire         ProcessRetireFunc
@@ -127,10 +125,11 @@ type ProcessPool struct {
 	dispCh   chan struct{}
 }
 
-// NewProcessPool 创建通用受控子进程池。
+// NewProcessPool 创建通用直跑子进程池；未提供 Spawn 时默认使用 SpawnDirectProcess。
 func NewProcessPool(opts ProcessPoolOptions) (*ProcessPool, error) {
-	if opts.Bridge == nil {
-		return nil, errors.New("enginekit.NewProcessPool requires Bridge")
+	spawnFn := opts.Spawn
+	if spawnFn == nil {
+		spawnFn = SpawnDirectProcess
 	}
 	maxStarts := opts.MaxConcurrentStarts
 	if maxStarts <= 0 {
@@ -147,7 +146,7 @@ func NewProcessPool(opts ProcessPoolOptions) (*ProcessPool, error) {
 		graceful = defaultGracefulStopWait
 	}
 	return &ProcessPool{
-		bridge:           opts.Bridge,
+		spawn:            spawnFn,
 		idleTimeout:      idle,
 		gracefulStopWait: graceful,
 		onRetire:         opts.OnRetire,
@@ -158,11 +157,11 @@ func NewProcessPool(opts ProcessPoolOptions) (*ProcessPool, error) {
 	}, nil
 }
 
-// Acquire 获取或单飞启动 key 对应的受控子进程句柄；同一 key 并发调用将共享启动过程。
+// Acquire 获取或单飞启动 key 对应的直跑子进程句柄；同一 key 并发调用将共享启动过程。
 func (p *ProcessPool) Acquire(
 	ctx context.Context,
 	key string,
-	spawnReq pluginsdk.ProcessSpawnRequest,
+	spec ProcessSpec,
 	initFn ProcessInitFunc,
 ) (*ProcessHandle, error) {
 	if key == "" {
@@ -216,7 +215,7 @@ func (p *ProcessPool) Acquire(
 	p.starting[key] = flight
 	p.mu.Unlock()
 
-	go p.runFlight(key, spawnReq, initFn, flight)
+	go p.runFlight(key, spec, initFn, flight)
 	return p.waitFlight(ctx, key, flight)
 }
 
@@ -289,11 +288,11 @@ func (p *ProcessPool) LeaseCount(key string) int {
 	return rec.leases
 }
 
-// NotifyExited 在底层子进程自行退出时由外部协议层调用，摘除池记录并触发 OnRetire。
-func (p *ProcessPool) NotifyExited(key, procID, reason string, err error) {
+// NotifyExited 在底层子进程自行退出时由外部协议层调用，摘除匹配句柄并触发 OnRetire。
+func (p *ProcessPool) NotifyExited(key string, proc Process, reason string, err error) {
 	p.mu.Lock()
 	rec := p.entries[key]
-	if rec != nil && (procID == "" || rec.handle.ProcID == procID) {
+	if rec != nil && (proc == nil || rec.handle.Proc == proc) {
 		delete(p.entries, key)
 	} else {
 		rec = nil
@@ -324,14 +323,14 @@ func (p *ProcessPool) Retire(key, reason string) {
 	if flight != nil {
 		flight.mu.Lock()
 		flight.cancelled = true
-		pid := flight.procID
+		proc := flight.proc
 		cancelStart := flight.startCancel
 		flight.mu.Unlock()
 		if cancelStart != nil {
 			cancelStart()
 		}
-		if pid != "" {
-			p.killBestEffort(pid)
+		if proc != nil {
+			p.killBestEffort(proc)
 		}
 	}
 	if rec != nil {
@@ -339,7 +338,7 @@ func (p *ProcessPool) Retire(key, reason string) {
 	}
 }
 
-// DisposeAll 关闭整个进程池并回收全部活跃与启动中的受控子进程。
+// DisposeAll 关闭整个进程池并回收全部活跃与启动中的直跑子进程。
 func (p *ProcessPool) DisposeAll() {
 	p.mu.Lock()
 	if !p.disposed {

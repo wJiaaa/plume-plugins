@@ -1,0 +1,15 @@
+{"dir":"c2a","msg":{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":2,"info":{"name":"plume","version":"0.3.0"},"capabilities":{"elicitation":{"form":{},"url":{}}}}}}
+{"dir":"a2c","msg":{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":2,"info":{"name":"elicit-agent","version":"2.0.0"},"capabilities":{"session":{}}}}}
+{"dir":"c2a","msg":{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/workspace/demo","mcpServers":[]}}}
+{"dir":"a2c","msg":{"jsonrpc":"2.0","id":2,"result":{"sessionId":"v2-sess-elicit-1","configOptions":[]}}}
+{"dir":"c2a","msg":{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"v2-sess-elicit-1","prompt":[{"type":"text","text":"Prepare release"}]}}}
+{"dir":"a2c","msg":{"jsonrpc":"2.0","id":3,"result":{"_meta":{}}}}
+{"dir":"a2c","msg":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"v2-sess-elicit-1","update":{"sessionUpdate":"state_update","state":"running"}}}}
+{"dir":"a2c","msg":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"v2-sess-elicit-1","update":{"sessionUpdate":"state_update","state":"requires_action"}}}}
+{"dir":"a2c","msg":{"jsonrpc":"2.0","id":7001,"method":"elicitation/create","params":{"mode":"form","sessionId":"v2-sess-elicit-1","message":"Configure release options","requestedSchema":{"type":"object","required":["q1","q2","q3","q4"],"properties":{"q1":{"type":"string","title":"Release tag"},"q2":{"type":"integer","title":"Retry count"},"q3":{"type":"boolean","title":"Dry run?"},"q4":{"type":"string","title":"Target channel","enum":["canary","stable"],"enumNames":["Canary","Stable"]}}}}}}
+{"dir":"c2a","msg":{"jsonrpc":"2.0","id":7001,"result":{"action":"accept","content":{"q1":"v0.3.0","q2":3,"q3":true,"q4":"stable"}}}}
+{"dir":"a2c","msg":{"jsonrpc":"2.0","id":7002,"method":"elicitation/create","params":{"mode":"url","sessionId":"v2-sess-elicit-1","elicitationId":"el-url-7002","url":"https://console.example.test/approve/7002","message":"Approve deployment in browser."}}}
+{"dir":"a2c","msg":{"jsonrpc":"2.0","method":"elicitation/complete","params":{"elicitationId":"el-url-7002"}}}
+{"dir":"c2a","msg":{"jsonrpc":"2.0","id":7002,"result":{"action":"accept"}}}
+{"dir":"a2c","msg":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"v2-sess-elicit-1","update":{"sessionUpdate":"state_update","state":"running"}}}}
+{"dir":"a2c","msg":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"v2-sess-elicit-1","update":{"sessionUpdate":"state_update","state":"idle","stopReason":"end_turn","usage":{"totalTokens":90,"inputTokens":60,"outputTokens":30}}}}}

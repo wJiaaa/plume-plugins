@@ -1,0 +1,15 @@
+{"dir":"c2a","msg":{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":2,"info":{"name":"plume","version":"0.3.0"},"capabilities":{"elicitation":{"form":{},"url":{}}}}}}
+{"dir":"a2c","msg":{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":2,"info":{"name":"multi-session-agent","version":"2.0.0"},"capabilities":{"session":{"delete":{}}}}}}
+{"dir":"c2a","msg":{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/workspace/demo","mcpServers":[]}}}
+{"dir":"a2c","msg":{"jsonrpc":"2.0","id":2,"result":{"sessionId":"v2-parent-7001","configOptions":[]}}}
+{"dir":"c2a","msg":{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"v2-parent-7001","prompt":[{"type":"text","text":"Spawn a child agent to audit tests"}]}}}
+{"dir":"a2c","msg":{"jsonrpc":"2.0","id":3,"result":{}}}
+{"dir":"a2c","msg":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"v2-parent-7001","update":{"sessionUpdate":"state_update","state":"running"}}}}
+{"dir":"a2c","msg":{"jsonrpc":"2.0","method":"session/child_update","params":{"sessionId":"v2-parent-7001","childSessionId":"v2-child-7001a","label":"Audit Worker","state":"running"}}}
+{"dir":"a2c","msg":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"v2-child-7001a","update":{"sessionUpdate":"tool_call_update","toolCallId":"child-tc-1","title":"Inspect test suite","kind":"read","status":"in_progress"}}}}
+{"dir":"a2c","msg":{"jsonrpc":"2.0","id":6001,"method":"session/request_permission","params":{"sessionId":"v2-child-7001a","title":"Run child audit command","subject":{"type":"command","command":"go vet ./...","cwd":"/workspace/demo","toolCallId":"child-tc-2"},"options":[{"optionId":"allow_once","name":"Allow once","kind":"allow_once"},{"optionId":"reject_once","name":"Deny","kind":"reject_once"}]}}}
+{"dir":"c2a","msg":{"jsonrpc":"2.0","id":6001,"result":{"outcome":{"outcome":"selected","optionId":"allow_once"}}}}
+{"dir":"c2a","msg":{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"v2-parent-7001"}}}
+{"dir":"c2a","msg":{"jsonrpc":"2.0","id":4,"method":"session/close","params":{"sessionId":"v2-child-7001a"}}}
+{"dir":"a2c","msg":{"jsonrpc":"2.0","id":4,"result":{}}}
+{"dir":"a2c","msg":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"v2-parent-7001","update":{"sessionUpdate":"state_update","state":"idle","stopReason":"cancelled"}}}}

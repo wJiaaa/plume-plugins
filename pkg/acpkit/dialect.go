@@ -1,12 +1,16 @@
 // dialect.go 定义 ACP 方言扩展接口 Dialect、标准默认实现 BaseDialect、系统提示词通道决策，
 // 以及纯协议驱动的子代理通知载荷解析与工具调用 ID 构造辅助。
+// 所有 v1/v2 线层形状探测与字段归一已全部收口至 wire_v1_*.go，本文件仅消费纯 v2 领域模型。
 package acpkit
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"strconv"
 	"strings"
+	"unicode"
 )
 
 // Dialect 封装不同 ACP Agent 之间的协议方言差异；
@@ -14,14 +18,14 @@ import (
 type Dialect interface {
 	// Name 返回方言标识名称（如 "acp"、"antigravity"），用于子代理 provider 标注与诊断。
 	Name() string
-	// DetectProtocolVersion 按 initialize 响应结构形状判定协商协议版本（1 或 2）。
-	DetectProtocolVersion(initResult InitializeResult) int
 	// IsInteractionPermission 判定入站权限请求是否属于需转人工交互选择的问答卡。
 	IsInteractionPermission(req PermissionRequest) bool
 	// BuildSessionMeta 按方言规则为 session/new 或 session/resume 构造可选 _meta（不支持时返回 nil）。
 	BuildSessionMeta(initResult *InitializeResult, systemPromptAppend string) map[string]any
-	// SupportsNativeSystemPrompt 报告远端是否支持标准 ACP v2 sessionCapabilities.systemPrompt。
-	SupportsNativeSystemPrompt(initResult *InitializeResult, protoVersion int) bool
+	// SupportsNativeSystemPrompt 报告远端是否支持标准会话级 systemPrompt 字段。
+	SupportsNativeSystemPrompt(initResult *InitializeResult) bool
+	// SupportsLegacySetModel 报告已核验方言是否允许回退调用旧版 session/set_model。
+	SupportsLegacySetModel(initResult *InitializeResult) bool
 	// FilterSlashCommands 按方言规则过滤需扣留的斜杠命令（如 /logout）。
 	FilterSlashCommands(cmds []SlashCommand) []SlashCommand
 	// IsSubagentToolCall 判定工具调用 ID 是否属于中继子代理工具（返回 childID 与 true）。
@@ -30,7 +34,37 @@ type Dialect interface {
 	ParseChildUpdate(method string, params json.RawMessage) (ChildActivity, bool)
 }
 
-// BaseDialect 提供符合标准 ACP v1/v2 规范的默认方言实现，供具体插件零样板嵌入。
+// ClientCapabilitiesDialect 为可选方言扩展接口，用于在 initialize 握手时向 clientCapabilities._meta 浅合并方言元信息
+// （例如 OpenCode 的 opencode/child-session-updates 或 Kiro 的 kiro.hooks）。
+type ClientCapabilitiesDialect interface {
+	ClientCapabilitiesMeta() map[string]any
+}
+
+// InboundExtensionDialect 为可选方言扩展接口，用于在硬拦截 fs/* 与 terminal/* 及标准方法之后处理已核验的非危险反向请求
+// （例如 Qwen 的 craft/drainMidTurnQueue 与 _qwencode/start_turn）。
+type InboundExtensionDialect interface {
+	HandleDialectRequest(ctx context.Context, method string, params json.RawMessage) (reply any, handled bool, err error)
+}
+
+// MergeDialectClientCapabilitiesMeta 将方言宣告的 ClientCapabilitiesMeta 浅合并进 caps.Meta，
+// 保持调用方显式指定的 caps.Meta 键优先，且绝不修改原始 map。
+func MergeDialectClientCapabilitiesMeta(dialect Dialect, caps ClientCapabilities) ClientCapabilities {
+	cd, ok := dialect.(ClientCapabilitiesDialect)
+	if !ok || cd == nil {
+		return caps
+	}
+	dMeta := cd.ClientCapabilitiesMeta()
+	if len(dMeta) == 0 {
+		return caps
+	}
+	merged := make(map[string]any, len(dMeta)+len(caps.Meta))
+	maps.Copy(merged, dMeta)
+	maps.Copy(merged, caps.Meta)
+	caps.Meta = merged
+	return caps
+}
+
+// BaseDialect 提供符合标准 ACP v2 领域模型的默认方言实现，供具体插件零样板嵌入。
 type BaseDialect struct {
 	ProviderName string
 }
@@ -43,61 +77,22 @@ func (d BaseDialect) Name() string {
 	return "acp"
 }
 
-// DetectProtocolVersion 按 initialize 响应结构形状判定协议版本（v1 或 v2），不盲信数字。
-func (BaseDialect) DetectProtocolVersion(initResult InitializeResult) int {
-	numVer := 1
-	switch v := initResult.ProtocolVersion.(type) {
-	case float64:
-		numVer = int(v)
-	case int:
-		numVer = v
-	case int64:
-		numVer = int(v)
-	case string:
-		if parsed, err := strconv.Atoi(strings.TrimSpace(v)); err == nil {
-			numVer = parsed
-		}
-	}
-	if numVer < 2 {
-		return 1
-	}
-	if len(initResult.Info) > 0 {
-		return 2
-	}
-	caps := initResult.AgentCapabilities
-	sessionCaps, _ := caps["sessionCapabilities"].(map[string]any)
-	_, hasV2Resume := sessionCaps["resume"].(map[string]any)
-	hasV2ConfigOpts := len(initResult.ConfigOptions) > 0 || isJSONMap(caps["configOptions"]) || caps["configOptions"] == true
-	hasV2Extra := isJSONMap(sessionCaps["fork"]) || isJSONMap(sessionCaps["list"]) || isJSONMap(sessionCaps["close"])
-	metaACP, _ := initResult.Meta["acp"].(map[string]any)
-	hasExplicitV2 := intFromAny(metaACP["schemaVersion"]) == 2
-	if hasV2Resume && (hasV2ConfigOpts || hasV2Extra || hasExplicitV2) {
-		return 2
-	}
-	return 1
-}
-
 // IsInteractionPermission 默认返回 false（具体方言可按工具名/元数据扩展）。
 func (BaseDialect) IsInteractionPermission(_ PermissionRequest) bool { return false }
 
 // BuildSessionMeta 默认不附加厂商专属 _meta。
 func (BaseDialect) BuildSessionMeta(_ *InitializeResult, _ string) map[string]any { return nil }
 
-// SupportsNativeSystemPrompt 检测远端是否宣告标准 ACP v2 sessionCapabilities.systemPrompt。
-func (BaseDialect) SupportsNativeSystemPrompt(initResult *InitializeResult, protoVersion int) bool {
-	if initResult == nil || protoVersion < 2 {
+// SupportsNativeSystemPrompt 依据归一化后的 AgentCapabilities.Session.SystemPrompt 判定支持状态。
+func (BaseDialect) SupportsNativeSystemPrompt(initResult *InitializeResult) bool {
+	if initResult == nil {
 		return false
 	}
-	sessionCaps, ok := initResult.AgentCapabilities["sessionCapabilities"].(map[string]any)
-	if !ok {
-		return false
-	}
-	sp, exists := sessionCaps["systemPrompt"]
-	if !exists || sp == false {
-		return false
-	}
-	return sp == true || isJSONMap(sp)
+	return initResult.Capabilities.Session.SystemPrompt
 }
+
+// SupportsLegacySetModel 默认返回 false，仅允许经实测核验的特定方言显式覆写启用。
+func (BaseDialect) SupportsLegacySetModel(_ *InitializeResult) bool { return false }
 
 // FilterSlashCommands 默认原样复制返回斜杠命令切片。
 func (BaseDialect) FilterSlashCommands(cmds []SlashCommand) []SlashCommand {
@@ -142,8 +137,8 @@ type SystemPromptDelivery struct {
 }
 
 // ResolveSystemPromptDelivery 按优先级决策系统提示词递送通道：
-// 1. 方言自定义 SessionMeta；2. 标准 ACP v2 SystemPromptParam；3. 文本前缀回退（需在压缩后重注）。
-func ResolveSystemPromptDelivery(dialect Dialect, initResult *InitializeResult, protoVersion int, appendText string) SystemPromptDelivery {
+// 1. 方言自定义 SessionMeta；2. 标准会话 SystemPromptParam；3. 文本前缀回退（需在压缩后重注）。
+func ResolveSystemPromptDelivery(dialect Dialect, initResult *InitializeResult, appendText string) SystemPromptDelivery {
 	trimmed := strings.TrimSpace(appendText)
 	if trimmed == "" {
 		return SystemPromptDelivery{}
@@ -154,11 +149,11 @@ func ResolveSystemPromptDelivery(dialect Dialect, initResult *InitializeResult, 
 	if meta := dialect.BuildSessionMeta(initResult, trimmed); len(meta) > 0 {
 		return SystemPromptDelivery{SessionMeta: meta}
 	}
-	if dialect.SupportsNativeSystemPrompt(initResult, protoVersion) {
+	if dialect.SupportsNativeSystemPrompt(initResult) {
 		return SystemPromptDelivery{
 			V2Param: &SystemPromptParam{
 				Mode:    "append",
-				Content: []ContentBlock{{Type: "text", Text: trimmed}},
+				Content: []ContentBlock{{Type: ContentTypeText, Text: trimmed}},
 			},
 		}
 	}
@@ -326,6 +321,11 @@ func intFromAny(v any) int {
 		return int(x)
 	case float64:
 		return int(x)
+	case json.Number:
+		if n, err := x.Int64(); err == nil {
+			return int(n)
+		}
+		return 0
 	default:
 		return 0
 	}
@@ -373,4 +373,232 @@ func finitePosInt(v any) int {
 		}
 	}
 	return 0
+}
+
+var (
+	canonicalToolInputKeyMap = map[string]string{
+		"Path": "path", "AbsolutePath": "path", "TargetFile": "path", "FilePath": "path",
+		"file_path": "path", "filePath": "path", "target_file": "path", "absolute_path": "path",
+		"DirectoryPath": "path", "SearchPath": "path", "SearchDirectory": "path", "TargetDir": "path",
+		"CommandLine": "command", "Command": "command", "command_line": "command", "commandLine": "command",
+		"Cwd": "cwd", "WorkingDirectory": "cwd", "working_dir": "cwd", "workingDir": "cwd",
+		"Content": "content", "CodeContent": "content", "StartLine": "start_line", "EndLine": "end_line",
+		"TargetContent": "old_string", "target_content": "old_string",
+		"ReplacementContent": "new_string", "replacement_content": "new_string",
+		"Query": "query", "Pattern": "pattern", "Description": "description", "toolSummary": "description",
+		"Url": "url", "URL": "url",
+	}
+	canonicalToolNameMap = map[string]string{
+		"read": "read", "read_file": "read", "view_file": "read", "read_text_file": "read",
+		"get_file_contents": "read", "read_file_content": "read", "fs_read": "read",
+		"write": "write", "write_file": "write", "write_to_file": "write", "create_file": "write",
+		"write_text_file": "write", "fs_write": "write",
+		"edit": "edit", "edit_file": "edit", "replace_file_content": "edit", "multi_replace_file_content": "edit",
+		"apply_patch": "edit", "patch_file": "edit", "str_replace": "edit", "str_replace_editor": "edit",
+		"ls": "ls", "list_dir": "ls", "list_directory": "ls", "list_files": "ls", "ls_dir": "ls",
+		"glob": "glob", "find_by_name": "glob", "glob_files": "glob", "find_files": "glob", "search_files": "glob",
+		"grep": "grep", "grep_search": "grep", "ripgrep": "grep", "search_content": "grep",
+		"text_search": "grep", "search_in_files": "grep",
+		"bash": "bash", "run_command": "bash", "execute_command": "bash", "exec_command": "bash",
+		"exec": "bash", "shell": "bash", "run_shell_command": "bash", "execute_bash": "bash", "terminal": "bash",
+		"web_search": "web_search", "search_web": "web_search", "google_search": "web_search",
+		"web_fetch": "web_fetch", "read_url_content": "web_fetch", "fetch_url": "web_fetch", "http_fetch": "web_fetch",
+		"call_mcp_tool": "mcp_call", "todo_write": "todo_write", "update_steps": "todo_write", "write_todos": "todo_write",
+	}
+	acpKindToCanonicalTool = map[string]string{
+		"execute": "bash", "command": "bash", "shell": "bash", "bash": "bash", "terminal": "bash",
+		"read": "read", "edit": "edit", "write": "write", "search": "grep", "fetch": "web_fetch",
+	}
+)
+
+// NormalizeToolInput 将不同 ACP CLI 的 PascalCase/camelCase 工具入参键归一化为 Plume 规范 snake_case
+// （path/command/pattern/cwd/old_string/new_string/edits 等），保留原值字符不做 Trim，供各预设方言复用或二次扩展。
+func NormalizeToolInput(raw map[string]any) map[string]any {
+	if len(raw) == 0 {
+		return map[string]any{}
+	}
+	_, hasReplacement := raw["Replacement"]
+	out := make(map[string]any, len(raw))
+
+	for k, v := range raw {
+		if _, isMapped := canonicalToolInputKeyMap[k]; isMapped ||
+			k == "Edits" || k == "Replacement" || k == "ReplacementChunks" || k == "replacement_chunks" {
+			continue
+		}
+		if k == "Target" && hasReplacement {
+			continue
+		}
+		if k == "edits" {
+			if arr, ok := v.([]any); ok {
+				out["edits"] = normalizeToolEditSlice(arr)
+				continue
+			}
+		}
+		out[k] = v
+	}
+
+	for k, v := range raw {
+		switch {
+		case k == "Edits" || k == "ReplacementChunks" || k == "replacement_chunks":
+			if _, exists := out["edits"]; !exists {
+				if arr, ok := v.([]any); ok {
+					out["edits"] = normalizeToolEditSlice(arr)
+				} else {
+					out["edits"] = v
+				}
+			}
+		case k == "Target" && hasReplacement:
+			if _, exists := out["old_string"]; !exists {
+				out["old_string"] = v
+			}
+		case k == "Replacement":
+			if _, exists := out["new_string"]; !exists {
+				out["new_string"] = v
+			}
+		default:
+			if mapped, ok := canonicalToolInputKeyMap[k]; ok {
+				if _, exists := out[mapped]; !exists {
+					out[mapped] = v
+				}
+			}
+		}
+	}
+	return out
+}
+
+func normalizeToolEditSlice(items []any) []any {
+	mapped := make([]any, len(items))
+	for i, item := range items {
+		m, ok := item.(map[string]any)
+		if !ok {
+			mapped[i] = item
+			continue
+		}
+		entry := make(map[string]any, len(m))
+		for k, val := range m {
+			switch k {
+			case "Target":
+				if _, exists := entry["old_string"]; !exists {
+					entry["old_string"] = val
+				}
+			case "Replacement":
+				if _, exists := entry["new_string"]; !exists {
+					entry["new_string"] = val
+				}
+			default:
+				if mk, ok := canonicalToolInputKeyMap[k]; ok {
+					if _, exists := entry[mk]; !exists {
+						entry[mk] = val
+					}
+				} else {
+					entry[k] = val
+				}
+			}
+		}
+		mapped[i] = entry
+	}
+	return mapped
+}
+
+// CanonicalizeToolName 将各家 ACP CLI 的原始工具名与 kind 归一化为 Plume 基线规范工具名
+// （read/edit/write/bash/grep/glob/ls/web_fetch/web_search/todo_write/mcp__*），供 UI 分组与审批卡统一消费。
+func CanonicalizeToolName(rawName, kind string, hasExplicit bool) string {
+	trimmed := strings.TrimSpace(rawName)
+	if trimmed == "" {
+		if kindMapped, ok := acpKindToCanonicalTool[strings.ToLower(strings.TrimSpace(kind))]; ok {
+			return kindMapped
+		}
+		return "tool"
+	}
+	if stripped, ok := stripRunToolPrefix(trimmed); ok {
+		trimmed = stripped
+	}
+	lower := strings.ToLower(trimmed)
+	if mapped, ok := canonicalToolNameMap[lower]; ok {
+		return mapped
+	}
+	if strings.HasPrefix(lower, "mcp:") {
+		return "mcp__" + strings.ReplaceAll(trimmed[4:], ":", "__")
+	}
+	if strings.HasPrefix(lower, "mcp_") && !strings.HasPrefix(lower, "mcp__") && lower != "mcp_search" && lower != "mcp_call" {
+		return "mcp__" + trimmed[4:]
+	}
+	kindLower := strings.ToLower(strings.TrimSpace(kind))
+	if kindMapped, ok := acpKindToCanonicalTool[kindLower]; ok && !hasExplicit && (hasUnicodeSpace(trimmed) || lower == kindLower) {
+		return kindMapped
+	}
+	return trimmed
+}
+
+// InferToolCallName 从 ToolCall 的显式名称、_meta.toolName 或标题/类型推断原始工具名并标明是否显式声明。
+func InferToolCallName(tc *ToolCall) (string, bool) {
+	if tc == nil {
+		return "", false
+	}
+	if s := strings.TrimSpace(tc.Name); s != "" {
+		return s, true
+	}
+	if len(tc.Meta) > 0 {
+		for _, k := range []string{"toolName", "name"} {
+			if s, ok := tc.Meta[k].(string); ok && strings.TrimSpace(s) != "" {
+				return strings.TrimSpace(s), true
+			}
+		}
+		if agy, ok := tc.Meta["antigravity"].(map[string]any); ok {
+			if s, ok := agy["toolName"].(string); ok && strings.TrimSpace(s) != "" {
+				return strings.TrimSpace(s), true
+			}
+		}
+	}
+	if s := strings.TrimSpace(tc.Title); s != "" {
+		return s, false
+	}
+	if s := strings.TrimSpace(tc.Kind); s != "" {
+		return s, false
+	}
+	return "", false
+}
+
+// CanonicalToolCallName 综合 ToolCall 与可选 PermissionSubject 返回 Plume 规范工具名。
+func CanonicalToolCallName(tc *ToolCall, subject *PermissionSubject) string {
+	rawName, hasExplicit := InferToolCallName(tc)
+	kind := ""
+	if tc != nil {
+		kind = tc.Kind
+	}
+	if kind == "" && subject != nil && subject.Type == PermissionSubjectCommand {
+		kind = "execute"
+	}
+	if rawName == "" && subject != nil && subject.Type == PermissionSubjectCommand {
+		return "bash"
+	}
+	return CanonicalizeToolName(rawName, kind, hasExplicit)
+}
+
+func stripRunToolPrefix(raw string) (string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	lower := strings.ToLower(trimmed)
+	var rest string
+	switch {
+	case strings.HasPrefix(lower, "running "):
+		rest = strings.TrimSpace(trimmed[len("running "):])
+	case strings.HasPrefix(lower, "run "):
+		rest = strings.TrimSpace(trimmed[len("run "):])
+	default:
+		return trimmed, false
+	}
+	rest = strings.TrimSuffix(rest, "?")
+	if rest == "" || hasUnicodeSpace(rest) {
+		return trimmed, false
+	}
+	return rest, true
+}
+
+func hasUnicodeSpace(s string) bool {
+	for _, r := range s {
+		if unicode.IsSpace(r) {
+			return true
+		}
+	}
+	return false
 }

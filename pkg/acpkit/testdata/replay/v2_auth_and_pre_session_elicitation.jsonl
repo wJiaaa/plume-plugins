@@ -1,0 +1,11 @@
+{"dir":"c2a","msg":{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":2,"info":{"name":"plume","version":"0.3.0"},"capabilities":{"elicitation":{"form":{},"url":{}}}}}}
+{"dir":"a2c","msg":{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":2,"info":{"name":"v2-auth-agent","version":"2.0.0"},"capabilities":{"auth":{},"session":{}},"authMethods":[{"type":"terminal","methodId":"cli-terminal","name":"Terminal Login","args":["login"]},{"type":"agent","methodId":"oauth-web","name":"Browser OAuth"}]}}}
+{"dir":"c2a","msg":{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/workspace/demo","mcpServers":[]}}}
+{"dir":"a2c","msg":{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"Authentication required"}}}
+{"dir":"c2a","msg":{"jsonrpc":"2.0","id":3,"method":"auth/login","params":{"methodId":"oauth-web"}}}
+{"dir":"a2c","msg":{"jsonrpc":"2.0","id":9001,"method":"elicitation/create","params":{"mode":"url","requestId":3,"elicitationId":"el-auth-1","url":"https://auth.example.test/device?code=DEMO-1234","message":"Open the browser to complete sign-in."}}}
+{"dir":"a2c","msg":{"jsonrpc":"2.0","method":"elicitation/complete","params":{"elicitationId":"el-auth-1"}}}
+{"dir":"c2a","msg":{"jsonrpc":"2.0","id":9001,"result":{"action":"accept"}}}
+{"dir":"a2c","msg":{"jsonrpc":"2.0","id":3,"result":{}}}
+{"dir":"c2a","msg":{"jsonrpc":"2.0","id":4,"method":"session/new","params":{"cwd":"/workspace/demo","mcpServers":[]}}}
+{"dir":"a2c","msg":{"jsonrpc":"2.0","id":4,"result":{"sessionId":"v2-sess-auth-1","configOptions":[]}}}
