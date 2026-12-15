@@ -18,7 +18,7 @@ const (
 	// PluginID 是每日一句外部插件的反向域名唯一标识。
 	PluginID = "com.plumeai.daily-quote"
 	// PluginVersion 是本插件的编译期语义版本。
-	PluginVersion = "0.1.0"
+	PluginVersion = "0.1.1"
 
 	settingsKeyEnabled      = "enabled"
 	settingsKeySource       = "source"

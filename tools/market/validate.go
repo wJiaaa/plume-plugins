@@ -9,9 +9,14 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/wJiaaa/plume/pkg/pluginapi"
@@ -208,6 +213,9 @@ func validatePluginEntry(dir, expectedID string, strictI18n bool, report, warn f
 		} else if err := checkNoLocalReplace(goModPath); err != nil {
 			report(where, err.Error())
 		}
+		if err := checkGoPluginIdentityVersion(dir, m.Version); err != nil {
+			report(where, err.Error())
+		}
 	case pluginapi.RuntimeNode:
 		if !fileExists(filepath.Join(dir, "dist", "index.mjs")) && !fileExists(filepath.Join(dir, "package.json")) {
 			report(where, "node 插件缺少 package.json 或 dist/index.mjs")
@@ -354,4 +362,154 @@ func fileExists(p string) bool {
 func dirExists(p string) bool {
 	st, err := os.Stat(p)
 	return err == nil && st.IsDir()
+}
+
+// checkGoPluginIdentityVersion 解析 Go 原生插件非测试源码中的 pluginapi.Identity{Version: ...}，
+// 强制确保静态字面量或包级字符串常量与 manifest.json 中的 version 一致，防止运行期 hello 握手失配。
+func checkGoPluginIdentityVersion(pluginDir, manifestVersion string) error {
+	type parsedGoFile struct {
+		rel  string
+		dir  string
+		pkg  string
+		file *ast.File
+	}
+	fset := token.NewFileSet()
+	var files []parsedGoFile
+	pkgConsts := map[string]map[string]string{}
+	byPkgNameConsts := map[string]map[string]string{}
+
+	walkErr := filepath.WalkDir(pluginDir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		name := d.Name()
+		if d.IsDir() {
+			if path != pluginDir && shouldSkipI18nDir(name) {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			return nil
+		}
+		f, perr := parser.ParseFile(fset, path, nil, 0)
+		if perr != nil {
+			return perr
+		}
+		rel, rerr := filepath.Rel(pluginDir, path)
+		if rerr != nil {
+			return rerr
+		}
+		dir := filepath.Dir(path)
+		pkgName := f.Name.Name
+		if pkgConsts[dir] == nil {
+			pkgConsts[dir] = map[string]string{}
+		}
+		if byPkgNameConsts[pkgName] == nil {
+			byPkgNameConsts[pkgName] = map[string]string{}
+		}
+		for _, decl := range f.Decls {
+			gd, ok := decl.(*ast.GenDecl)
+			if !ok || gd.Tok != token.CONST {
+				continue
+			}
+			for _, spec := range gd.Specs {
+				vs, ok := spec.(*ast.ValueSpec)
+				if !ok {
+					continue
+				}
+				for i, ident := range vs.Names {
+					if i >= len(vs.Values) {
+						continue
+					}
+					if lit, ok := vs.Values[i].(*ast.BasicLit); ok && lit.Kind == token.STRING {
+						if unq, uerr := strconv.Unquote(lit.Value); uerr == nil {
+							pkgConsts[dir][ident.Name] = unq
+							byPkgNameConsts[pkgName][ident.Name] = unq
+						}
+					}
+				}
+			}
+		}
+		files = append(files, parsedGoFile{
+			rel:  filepath.ToSlash(rel),
+			dir:  dir,
+			pkg:  pkgName,
+			file: f,
+		})
+		return nil
+	})
+	if walkErr != nil {
+		return fmt.Errorf("解析 Go 插件源码版本失败：%w", walkErr)
+	}
+
+	sort.Slice(files, func(i, j int) bool { return files[i].rel < files[j].rel })
+	for _, pf := range files {
+		var mismatch error
+		ast.Inspect(pf.file, func(n ast.Node) bool {
+			if mismatch != nil {
+				return false
+			}
+			cl, ok := n.(*ast.CompositeLit)
+			if !ok || !isIdentityCompositeType(cl.Type) {
+				return true
+			}
+			for _, elt := range cl.Elts {
+				kv, ok := elt.(*ast.KeyValueExpr)
+				if !ok {
+					continue
+				}
+				key, ok := kv.Key.(*ast.Ident)
+				if !ok || key.Name != "Version" {
+					continue
+				}
+				got, ok := resolveStaticStringExpr(kv.Value, pkgConsts[pf.dir], byPkgNameConsts)
+				if ok && got != manifestVersion {
+					pos := fset.Position(kv.Pos())
+					mismatch = fmt.Errorf("源码 %s:%d 中 Identity.Version (%q) 与 manifest.version (%q) 不一致", pf.rel, pos.Line, got, manifestVersion)
+					return false
+				}
+			}
+			return true
+		})
+		if mismatch != nil {
+			return mismatch
+		}
+	}
+	return nil
+}
+
+func isIdentityCompositeType(expr ast.Expr) bool {
+	switch t := expr.(type) {
+	case *ast.SelectorExpr:
+		return t.Sel != nil && t.Sel.Name == "Identity"
+	case *ast.Ident:
+		return t.Name == "Identity"
+	default:
+		return false
+	}
+}
+
+func resolveStaticStringExpr(expr ast.Expr, localConsts map[string]string, pkgConsts map[string]map[string]string) (string, bool) {
+	switch v := expr.(type) {
+	case *ast.BasicLit:
+		if v.Kind == token.STRING {
+			if unq, err := strconv.Unquote(v.Value); err == nil {
+				return unq, true
+			}
+		}
+	case *ast.Ident:
+		if val, ok := localConsts[v.Name]; ok {
+			return val, true
+		}
+	case *ast.SelectorExpr:
+		if pkgIdent, ok := v.X.(*ast.Ident); ok && v.Sel != nil {
+			if m := pkgConsts[pkgIdent.Name]; m != nil {
+				if val, exists := m[v.Sel.Name]; exists {
+					return val, true
+				}
+			}
+		}
+	}
+	return "", false
 }

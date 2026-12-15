@@ -1,7 +1,7 @@
 {
   "manifestVersion": 2,
   "id": "com.plumeai.acp",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "displayName": "Antigravity (ACP)",
   "description": "独立外部 ACP 协议执行引擎插件，安全接入本机 Antigravity (agy) CLI。",
   "api": {

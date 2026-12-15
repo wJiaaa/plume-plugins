@@ -16,7 +16,16 @@ const (
 	plumeDirectMCPServerName = "plume_direct"
 )
 
-var plumeDirectTools = []string{"task", "stop_subagent", "spawn_session"}
+// plumeDirectTools 覆盖历史裸名与纯契约化经 Plume ToolNameCodec 协议边界编码后的 wire 名，
+// 确保新旧 Plume 宿主上的高优先级编排工具都能拆分到 plume_direct 直曝而不被折叠进 code_mode/deferred。
+var plumeDirectTools = []string{
+	"task",
+	"stop_subagent",
+	"spawn_session",
+	"plume_subagents__task_516af4dc",
+	"plume_subagents__stop_subagent_cfa46e14",
+	"plume_spawn-session__spawn_session_69d2cc43",
+}
 
 var plumeDirectOmitSurfaces = []string{"code_mode", "deferred"}
 

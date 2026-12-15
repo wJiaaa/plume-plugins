@@ -27,8 +27,8 @@ func TestManifestV22ParseValidateAndServerIdentityParity(t *testing.T) {
 	if m.ID != app.PluginID {
 		t.Fatalf("manifest.id = %q, want %q", m.ID, app.PluginID)
 	}
-	if m.Version != "0.2.0" || app.PluginVersion != "0.2.0" {
-		t.Fatalf("expected version 0.2.0, got manifest=%q app=%q", m.Version, app.PluginVersion)
+	if m.Version != "0.2.1" || app.PluginVersion != "0.2.1" {
+		t.Fatalf("expected version 0.2.1, got manifest=%q app=%q", m.Version, app.PluginVersion)
 	}
 	if m.API != pluginapi.V2_2Range {
 		t.Fatalf("manifest.api = %+v, want V2_2Range %+v", m.API, pluginapi.V2_2Range)

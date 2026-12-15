@@ -21,7 +21,7 @@ import (
 
 const (
 	PluginID      = "com.plumeai.acp"
-	PluginVersion = "0.2.0"
+	PluginVersion = "0.2.1"
 )
 
 // Options 允许测试覆写连接池空闲超时或探测等待时长。

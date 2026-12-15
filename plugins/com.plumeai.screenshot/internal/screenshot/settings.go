@@ -10,6 +10,8 @@ import (
 const (
 	// PluginID 是官方独立截屏插件的唯一标识。
 	PluginID = "com.plumeai.screenshot"
+	// PluginVersion 是本插件的编译期语义版本（必须与 manifest.json 中 version 一致）。
+	PluginVersion = "0.1.2"
 	// SettingsSlotID 是原生设置页的槽位文档 ID。
 	SettingsSlotID = "settings"
 	// ComposerSlotID 是输入框圆形截屏按钮的槽位文档 ID。

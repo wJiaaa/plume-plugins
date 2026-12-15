@@ -50,7 +50,7 @@ func New(opts Options) (*Plugin, error) {
 	}
 	srv := pluginsdk.New(pluginapi.Identity{
 		ID:      PluginID,
-		Version: "0.1.0",
+		Version: PluginVersion,
 		API:     pluginapi.V2_2Range,
 	})
 	p := &Plugin{
@@ -115,7 +115,8 @@ func (p *Plugin) handleLocaleChanged(ctx context.Context, _ string, host *plugin
 
 func (p *Plugin) handleUIRPC(ctx context.Context, req pluginapi.UIRPCRequest, host *pluginsdk.Host) (pluginapi.UIRPCResponse, error) {
 	if req.Method == "slot.invoke" {
-		go p.runCapture(ctx, host, "")
+		// 因为 ui.rpc 返回后宿主会立即取消当次请求 ctx，所以后台截屏必须脱离请求取消信号。
+		go p.runCapture(context.WithoutCancel(ctx), host, "")
 		return pluginapi.UIRPCResponse{Result: json.RawMessage(`{"ok":true}`)}, nil
 	}
 	return pluginapi.UIRPCResponse{}, pluginapi.NewError(pluginapi.CodeUnsupported, "unsupported ui.rpc method")

@@ -3,6 +3,8 @@ package screenshot
 import (
 	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -377,4 +379,64 @@ func TestShortcutConflictDedupAndPermissionDeniedGuide(t *testing.T) {
 		t.Fatalf("interactive capture must not run without screen recording permission, got %d", captureCalls)
 	}
 	mu.Unlock()
+}
+
+func TestPluginHandshakeVersionMatchesManifestAndSlotInvokeSurvivesRPCCancel(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "manifest.json"))
+	if err != nil {
+		t.Fatalf("read manifest.json: %v", err)
+	}
+	manifest, err := pluginapi.ParseManifest(raw)
+	if err != nil {
+		t.Fatalf("parse manifest.json: %v", err)
+	}
+
+	rpcReturned := make(chan struct{})
+	captureDone := make(chan error, 1)
+	p, err := New(Options{GOOS: "darwin"})
+	if err != nil {
+		t.Fatalf("New plugin: %v", err)
+	}
+	h := plugintest.New(t, p.Server(),
+		plugintest.WithAllCapabilities(),
+		plugintest.WithCapabilityHandler(pluginapi.CapGlobalShortcut, func(_ context.Context, _ pluginapi.CapabilityRequest) (pluginapi.CapabilityResult, error) {
+			return okCap(pluginsdk.ShortcutStatusResult{Registered: true, Accelerator: DefaultShortcut})
+		}),
+		plugintest.WithCapabilityHandler(pluginapi.CapScreenCapture, func(ctx context.Context, req pluginapi.CapabilityRequest) (pluginapi.CapabilityResult, error) {
+			switch req.Action {
+			case "permission_check":
+				return okCap(pluginsdk.ScreenPermissionResult{Granted: true, Platform: "darwin"})
+			case "interactive":
+				<-rpcReturned
+				select {
+				case <-ctx.Done():
+					captureDone <- ctx.Err()
+					return pluginapi.CapabilityResult{}, ctx.Err()
+				case <-time.After(30 * time.Millisecond):
+					captureDone <- nil
+					return okCap(pluginsdk.ScreenCaptureResult{Action: "cancel"})
+				}
+			default:
+				return okCap(map[string]any{"ok": true})
+			}
+		}),
+	)
+
+	if got := h.Hello().PluginVersion; got != manifest.Version {
+		t.Fatalf("Hello.PluginVersion = %q, want manifest.json version %q", got, manifest.Version)
+	}
+
+	if _, err := h.CallUIRPC(pluginapi.UIRPCRequest{SurfaceID: ComposerSlotID, Method: "slot.invoke"}); err != nil {
+		t.Fatalf("slot.invoke rpc failed: %v", err)
+	}
+	close(rpcReturned)
+
+	select {
+	case err := <-captureDone:
+		if err != nil {
+			t.Fatalf("slot.invoke capture context was cancelled after RPC return: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for slot.invoke interactive capture")
+	}
 }

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"reflect"
+	"slices"
 	"testing"
 
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.codex/internal/protocol"
@@ -86,5 +87,44 @@ func TestRequestThreadWithConfigFallbackStripsOmitToolsFromBeforeDroppingConfig(
 	}
 	if _, stillHas := directCfg["omit_tools_from"]; stillHas {
 		t.Fatalf("expected omit_tools_from stripped on retry, got %+v", directCfg)
+	}
+}
+
+func TestBuildCodexMCPConfigMatchesEncodedPlumeOrchestrationWireNames(t *testing.T) {
+	cfg, _, _ := BuildCodexMCPConfigWithNames([]pluginapi.EngineMCPServer{{
+		Name: "plume",
+		URL:  "http://127.0.0.1:43210/mcp/sess-1",
+	}})
+	plumeCfg, _ := cfg["mcp_servers.plume"].(map[string]any)
+	directCfg, _ := cfg["mcp_servers.plume_direct"].(map[string]any)
+	disabled, _ := plumeCfg["disabled_tools"].([]string)
+	enabled, _ := directCfg["enabled_tools"].([]string)
+
+	wantWireNames := []string{
+		"task",
+		"stop_subagent",
+		"spawn_session",
+		"plume_subagents__task_516af4dc",
+		"plume_subagents__stop_subagent_cfa46e14",
+		"plume_spawn-session__spawn_session_69d2cc43",
+	}
+	for _, want := range wantWireNames {
+		if !slices.Contains(enabled, want) {
+			t.Fatalf("mcp_servers.plume_direct.enabled_tools missing %q: %v", want, enabled)
+		}
+		if !slices.Contains(disabled, want) {
+			t.Fatalf("mcp_servers.plume.disabled_tools missing %q: %v", want, disabled)
+		}
+	}
+	for _, name := range enabled {
+		if len(name) == 0 || len(name) > 64 {
+			t.Fatalf("invalid wire tool name length %q", name)
+		}
+		for i := 0; i < len(name); i++ {
+			c := name[i]
+			if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-') {
+				t.Fatalf("wire tool name %q contains disallowed char %q", name, c)
+			}
+		}
 	}
 }

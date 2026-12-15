@@ -21,7 +21,7 @@ const (
 	// PluginID 是本插件的唯一反向域名标识。
 	PluginID = "com.plumeai.codex"
 	// PluginVersion 是本插件编译期语义版本（与 manifest.json 保持一致）。
-	PluginVersion = "0.4.0"
+	PluginVersion = "0.4.1"
 	// EngineID 是 manifest.json 中声明的外部引擎 ID。
 	EngineID = "codex"
 	// defaultHostRequestTimeout 为共享 app-server 的默认单次 RPC 超时，防止零超时永久挂起。

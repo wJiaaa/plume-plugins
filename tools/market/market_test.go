@@ -339,3 +339,56 @@ func TestWriteBuildMetaUsesPerManifestAPIVersion(t *testing.T) {
 		})
 	}
 }
+
+func TestCheckGoPluginIdentityVersion(t *testing.T) {
+	writeFile := func(t *testing.T, path, content string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("literal mismatch fails", func(t *testing.T) {
+		dir := t.TempDir()
+		writeFile(t, filepath.Join(dir, "internal", "p", "plugin.go"), `package p
+import "github.com/wJiaaa/plume/pkg/pluginapi"
+func initSrv() any { return pluginapi.Identity{ID: "com.example.p", Version: "0.1.0"} }
+`)
+		if err := checkGoPluginIdentityVersion(dir, "0.1.1"); err == nil || !strings.Contains(err.Error(), "0.1.0") {
+			t.Fatalf("expected version mismatch error, got %v", err)
+		}
+	})
+
+	t.Run("const match passes and mismatch fails", func(t *testing.T) {
+		dir := t.TempDir()
+		writeFile(t, filepath.Join(dir, "internal", "p", "plugin.go"), `package p
+import "github.com/wJiaaa/plume/pkg/pluginapi"
+const PluginVersion = "0.2.0"
+func initSrv() any { return pluginapi.Identity{ID: "com.example.p", Version: PluginVersion} }
+`)
+		if err := checkGoPluginIdentityVersion(dir, "0.2.0"); err != nil {
+			t.Fatalf("expected matching const version to pass, got %v", err)
+		}
+		if err := checkGoPluginIdentityVersion(dir, "0.2.1"); err == nil || !strings.Contains(err.Error(), "0.2.0") {
+			t.Fatalf("expected const version mismatch error, got %v", err)
+		}
+	})
+
+	t.Run("test files ignored", func(t *testing.T) {
+		dir := t.TempDir()
+		writeFile(t, filepath.Join(dir, "internal", "p", "plugin.go"), `package p
+import "github.com/wJiaaa/plume/pkg/pluginapi"
+func initSrv() any { return pluginapi.Identity{ID: "com.example.p", Version: "1.0.0"} }
+`)
+		writeFile(t, filepath.Join(dir, "internal", "p", "plugin_test.go"), `package p
+import "github.com/wJiaaa/plume/pkg/pluginapi"
+func fixture() any { return pluginapi.Identity{ID: "com.example.p", Version: "9.9.9"} }
+`)
+		if err := checkGoPluginIdentityVersion(dir, "1.0.0"); err != nil {
+			t.Fatalf("expected _test.go fixtures to be ignored, got %v", err)
+		}
+	})
+}
