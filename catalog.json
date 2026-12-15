@@ -39,6 +39,22 @@
       "license": "MIT"
     },
     {
+      "id": "com.plumeai.pi",
+      "kind": "plugin",
+      "source": "./plugins/com.plumeai.pi",
+      "author": "Plume",
+      "category": "引擎",
+      "keywords": [
+        "pi",
+        "pi-agent",
+        "coding-agent",
+        "multi-provider",
+        "engine"
+      ],
+      "homepage": "https://github.com/wJiaaa/plume-plugins/tree/main/plugins/com.plumeai.pi",
+      "license": "MIT"
+    },
+    {
       "id": "com.plumeai.daily-quote",
       "kind": "plugin",
       "source": "./plugins/com.plumeai.daily-quote",

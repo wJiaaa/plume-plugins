@@ -1,0 +1,250 @@
+{
+  "manifestVersion": 2,
+  "id": "com.plumeai.pi",
+  "version": "0.1.0",
+  "displayName": "Pi Coding Agent",
+  "description": "使用本机 Pi Coding Agent 原生 RPC 协议与内置桥接扩展执行多供应商编码任务的外部引擎插件",
+  "api": {
+    "major": 2,
+    "minMinor": 0,
+    "maxMinor": 2
+  },
+  "runtime": "native-bin",
+  "artifacts": {
+    "darwin-arm64": {
+      "path": "bin/darwin-arm64/plugin",
+      "sha256": "d59b624c7166f4b9ec98a29fe7efb47ab6036ba50d41cdeac568914dc1e8b1ea",
+      "size": 4395650
+    }
+  },
+  "engines": [
+    {
+      "id": "pi",
+      "displayName": "Pi Coding Agent",
+      "description": "通过 Pi 原生 --mode rpc 与桥接扩展接入多供应商模型、会话树与实时插话",
+      "icon": "terminal",
+      "modelMode": "own_models",
+      "capabilities": {
+        "compact": true,
+        "autoTitle": true,
+        "oneshotText": true,
+        "revert": true,
+        "fork": true,
+        "steer": true,
+        "cwdCommands": true,
+        "mcpBridge": true,
+        "nativeSubagents": false,
+        "contextEstimate": true,
+        "idleCompaction": false,
+        "sessionLock": false,
+        "approvalGranularity": "step"
+      },
+      "nativeTools": [
+        "fs",
+        "shell",
+        "search"
+      ]
+    }
+  ],
+  "capabilities": [
+    {
+      "name": "process.stdio",
+      "binaries": [
+        "pi"
+      ],
+      "searchHints": [
+        {
+          "root": "PATH"
+        },
+        {
+          "root": "OPT",
+          "subpath": "homebrew/bin",
+          "os": "darwin"
+        },
+        {
+          "root": "USR_LOCAL",
+          "subpath": "bin",
+          "os": "darwin"
+        },
+        {
+          "root": "USR_LOCAL",
+          "subpath": "bin",
+          "os": "linux"
+        },
+        {
+          "root": "HOME",
+          "subpath": ".pi/agent/bin"
+        },
+        {
+          "root": "HOME",
+          "subpath": ".local/bin"
+        },
+        {
+          "root": "HOME",
+          "subpath": ".npm-global/bin"
+        },
+        {
+          "root": "HOME",
+          "subpath": ".volta/bin"
+        },
+        {
+          "root": "HOME",
+          "subpath": ".bun/bin"
+        },
+        {
+          "root": "HOME",
+          "subpath": ".local/share/mise/shims"
+        },
+        {
+          "root": "HOME",
+          "subpath": ".local/share/pnpm"
+        },
+        {
+          "root": "HOME",
+          "subpath": ".nvm/versions/node",
+          "glob": "*/bin"
+        },
+        {
+          "root": "HOME",
+          "subpath": ".local/share/fnm/node-versions",
+          "glob": "*/installation/bin"
+        },
+        {
+          "root": "HOME",
+          "subpath": "AppData/Roaming/npm",
+          "os": "windows"
+        },
+        {
+          "root": "LOCALAPPDATA",
+          "subpath": "Volta/bin",
+          "os": "windows"
+        },
+        {
+          "root": "LOCALAPPDATA",
+          "subpath": "pnpm",
+          "os": "windows"
+        }
+      ],
+      "reason": "由宿主代管运行本机 pi --mode rpc 子进程、CLI 版本/模型探测与第三方包管理命令"
+    },
+    {
+      "name": "approval.request",
+      "reason": "将 Pi 命令执行、文件写入与工作区外敏感操作交由 Plume 原生审批卡人工确认"
+    },
+    {
+      "name": "human.request",
+      "reason": "将 Pi 扩展发出的选择、输入与编辑器交互请求转为 Plume 原生提问卡"
+    },
+    {
+      "name": "media.rw",
+      "reason": "只读读取本轮随消息发送的图片附件并编码为 Pi 多模态输入"
+    },
+    {
+      "name": "session_store.read",
+      "reason": "读取 Plume 会话与 Pi 会话文件的持久化绑定状态"
+    },
+    {
+      "name": "session_store.write",
+      "reason": "保存 Plume 会话与 Pi 会话文件的持久化绑定状态"
+    },
+    {
+      "name": "store.read",
+      "reason": "读取 Pi 模型与斜杠命令目录持久化缓存"
+    },
+    {
+      "name": "store.write",
+      "reason": "持久化 Pi 模型与斜杠命令目录缓存"
+    },
+    {
+      "name": "settings.read",
+      "reason": "读取 Pi CLI 路径覆盖、思考强度、沙箱档位、项目信任与桥接扩展设置"
+    },
+    {
+      "name": "settings.write",
+      "reason": "保存 Pi Coding Agent 插件设置项"
+    },
+    {
+      "name": "ui.publish",
+      "reason": "发布 Pi Coding Agent 原生设置页与会话级 Pi 扩展状态/微件轻槽位"
+    },
+    {
+      "name": "ui.host_action",
+      "reason": "支持原生设置页触发宿主通知等受控交互动作"
+    }
+  ],
+  "events": [
+    "session.deleted",
+    "session.closed"
+  ],
+  "uiSlots": [
+    {
+      "kind": "native_settings",
+      "id": "pi-settings",
+      "title": "Pi Coding Agent"
+    },
+    {
+      "kind": "composer_chip",
+      "id": "pi-ext-status",
+      "title": "Pi Extension Status"
+    },
+    {
+      "kind": "composer_above",
+      "id": "pi-ext-widget",
+      "title": "Pi Extension Widget"
+    },
+    {
+      "kind": "tool_line",
+      "id": "pi-tool-codemode",
+      "title": "Codemode",
+      "tools": [
+        "codemode"
+      ],
+      "toolLine": {
+        "tool": "codemode",
+        "verb": "Run codemode",
+        "verbByLang": {
+          "zh": "执行 Codemode 脚本"
+        },
+        "targetExpr": "args.description"
+      }
+    },
+    {
+      "kind": "tool_line",
+      "id": "pi-tool-search",
+      "title": "Tool search",
+      "tools": [
+        "tool_search"
+      ],
+      "toolLine": {
+        "tool": "tool_search",
+        "verb": "Search tools",
+        "verbByLang": {
+          "zh": "检索可用工具"
+        },
+        "targetExpr": "args.query"
+      }
+    },
+    {
+      "kind": "tool_line",
+      "id": "pi-tool-powershell",
+      "title": "PowerShell",
+      "tools": [
+        "powershell"
+      ],
+      "toolLine": {
+        "tool": "powershell",
+        "verb": "Run PowerShell",
+        "verbByLang": {
+          "zh": "执行 PowerShell"
+        },
+        "targetExpr": "args.command"
+      }
+    }
+  ],
+  "limits": {
+    "maxToolConcurrency": 4
+  },
+  "activation": {
+    "mode": "onDemand"
+  }
+}
