@@ -1,6 +1,5 @@
-// pool.go 实现构建在 enginekit.ProcessPool 之上的共享 ACP 服务器连接池：
-// 按 profileKey 单飞复用直跑子进程、按 sessionId 严格单播路由并支持入队阶段回放打标（replaying vs live 防污染）、
-// childSessionId 子代理路由归属（OnChildSessionUpdate + 权限/征询路由上下文）以及父回合取消级联 session/close。
+// pool.go 实现构建在 enginekit.ProcessPool 之上的共享 ACP 服务器连接池生命周期管理：
+// 按 profileKey 单飞复用直跑子进程、建连窗口租约保活、会话预注册/阶段切换与会话关闭/删除联动清理。
 package acpkit
 
 import (
@@ -8,20 +7,25 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/wJiaaa/plume-plugins/pkg/enginekit"
 )
 
-const defaultPoolInitTimeout = 30 * time.Second
+const (
+	defaultPoolInitTimeout = 30 * time.Second
+	maxTrackedClosedIDs    = 128
+)
 
-// SessionPhase 标识会话当前处于历史回放期（replaying）还是实时执行期（live）。
+// SessionPhase 标识会话当前处于实时执行期（live）、历史回放期（replaying）还是回合外空闲期（idle）。
 type SessionPhase string
 
 const (
 	SessionPhaseLive      SessionPhase = "live"
 	SessionPhaseReplaying SessionPhase = "replaying"
+	SessionPhaseIdle      SessionPhase = "idle"
 )
 
 // SessionHandlers 描述绑定到共享 ACP 服务器上单个 sessionId 的入站处理器集合。
@@ -66,6 +70,8 @@ type SharedServerEntry struct {
 type taggedSessionUpdate struct {
 	update    RawSessionUpdate
 	replaying bool
+	idle      bool
+	createdAt time.Time
 }
 
 type childSessionRoute struct {
@@ -74,10 +80,12 @@ type childSessionRoute struct {
 }
 
 type sessionSlot struct {
-	handlers SessionHandlers
-	phase    SessionPhase
-	draining bool
-	pending  []taggedSessionUpdate
+	handlers      SessionHandlers
+	phase         SessionPhase
+	draining      bool
+	pending       []taggedSessionUpdate
+	replayedUsage RawSessionUpdate
+	releaseLease  func()
 }
 
 type serverState struct {
@@ -85,11 +93,14 @@ type serverState struct {
 	conn       *Connection
 	initResult InitializeResult
 
-	mu            sync.Mutex
-	retired       bool
-	sessions      map[string]*sessionSlot
-	childToParent map[string]childSessionRoute
-	early         earlyUpdateBuffer
+	mu              sync.Mutex
+	retired         bool
+	inFlightCreates int
+	sessions        map[string]*sessionSlot
+	childToParent   map[string]childSessionRoute
+	closedOrder     []string
+	closedSet       map[string]struct{}
+	early           earlyUpdateBuffer
 }
 
 // SharedServerPool 基于 enginekit.ProcessPool 管理长驻直跑 ACP 子进程与严格单播会话路由。
@@ -165,6 +176,7 @@ func (p *SharedServerPool) initServerState(initCtx context.Context, profileKey s
 		profileKey:    profileKey,
 		sessions:      make(map[string]*sessionSlot),
 		childToParent: make(map[string]childSessionRoute),
+		closedSet:     make(map[string]struct{}),
 	}
 	rpcClient, err := NewRPCClient(RPCClientOptions{
 		Process:      h.Proc,
@@ -203,6 +215,7 @@ func (p *SharedServerPool) initServerState(initCtx context.Context, profileKey s
 		rpcClient.Dispose("connection_init_failed", err)
 		return nil, err
 	}
+	conn.setSessionCleanupHook(st.cleanupClosedSession)
 	st.conn = conn
 	res, err := conn.Initialize(initCtx, p.initTimeout)
 	if err != nil {
@@ -213,9 +226,32 @@ func (p *SharedServerPool) initServerState(initCtx context.Context, profileKey s
 	return st, nil
 }
 
-// BeginSessionSetup 在调用 session/new 前持有进程池租约，防止建连窗口触发空闲回收。
+// BeginSessionSetup 在调用 session/new 或恢复会话前持有进程池租约并开启早期更新创建窗口，
+// 既防止建连窗口触发空闲回收，又将 earlyUpdateBuffer 限制在合法创建窗口内。
 func (p *SharedServerPool) BeginSessionSetup(profileKey string) (func(), error) {
-	return p.procPool.AcquireLease(profileKey)
+	releaseLease, err := p.procPool.AcquireLease(profileKey)
+	if err != nil {
+		return nil, err
+	}
+	_, st := p.activeState(profileKey)
+	if st != nil {
+		st.mu.Lock()
+		st.inFlightCreates++
+		st.mu.Unlock()
+	}
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			if st != nil {
+				st.mu.Lock()
+				if st.inFlightCreates > 0 {
+					st.inFlightCreates--
+				}
+				st.mu.Unlock()
+			}
+			releaseLease()
+		})
+	}, nil
 }
 
 // RegisterSession 将 sessionID 以 live 阶段绑定至共享服务器路由表，并按 FIFO 顺序回放建连期已缓冲的早期更新。
@@ -246,15 +282,24 @@ func (p *SharedServerPool) PreRegisterSession(
 		return nil, nil, err
 	}
 
-	slot := &sessionSlot{handlers: handlers, phase: initialPhase}
+	var leaseOnce sync.Once
+	safeReleaseLease := func() {
+		leaseOnce.Do(releaseLease)
+	}
+	slot := &sessionSlot{handlers: handlers, phase: initialPhase, releaseLease: safeReleaseLease}
 	st.mu.Lock()
 	if st.retired {
 		st.mu.Unlock()
-		releaseLease()
+		safeReleaseLease()
 		return nil, nil, fmt.Errorf("acpkit.SharedServerPool: server for %q already retired", profileKey)
 	}
+	st.clearSessionClosedLocked(sessionID)
 	st.sessions[sessionID] = slot
-	early := st.early.pop(sessionID)
+	early := st.early.pop(sessionID, time.Now())
+	if len(early) > 0 {
+		// 将建连窗口缓冲的早期帧按当前注册阶段重新修正标记，防止 replaying/idle 阶段被 replaying:false 绕过。
+		early = st.prepareEarlyUpdatesLocked(slot, early)
+	}
 	if len(early) > 0 && handlers.OnSessionUpdate != nil {
 		slot.draining = true
 	}
@@ -265,14 +310,7 @@ func (p *SharedServerPool) PreRegisterSession(
 	}
 
 	setPhaseFn := func(next SessionPhase) {
-		if next == "" {
-			next = SessionPhaseLive
-		}
-		st.mu.Lock()
-		if st.sessions[sessionID] == slot {
-			slot.phase = next
-		}
-		st.mu.Unlock()
+		st.setSlotPhase(sessionID, slot, next)
 	}
 
 	var once sync.Once
@@ -282,12 +320,52 @@ func (p *SharedServerPool) PreRegisterSession(
 			if st.sessions[sessionID] == slot {
 				delete(st.sessions, sessionID)
 				st.purgeChildrenForParentLocked(sessionID)
+				st.markSessionClosedLocked(sessionID)
 			}
 			st.mu.Unlock()
-			releaseLease()
+			safeReleaseLease()
 		})
 	}
 	return unregFn, setPhaseFn, nil
+}
+
+// SetSessionPhase 按 sessionID 切换已注册会话槽的阶段（live / replaying / idle）；
+// 从 replaying 切回 live 时自动刷出回放期合并保留的最新 usage_update。
+func (p *SharedServerPool) SetSessionPhase(profileKey, sessionID string, phase SessionPhase) bool {
+	sid := strings.TrimSpace(sessionID)
+	if sid == "" {
+		return false
+	}
+	_, st := p.activeState(profileKey)
+	if st == nil {
+		return false
+	}
+	st.mu.Lock()
+	slot := st.sessions[sid]
+	st.mu.Unlock()
+	if slot == nil {
+		return false
+	}
+	st.setSlotPhase(sid, slot, phase)
+	return true
+}
+
+// CloseSession 通过能力门控关闭远端会话并联动清理连接池中对应会话槽、子会话与早期缓冲。
+func (p *SharedServerPool) CloseSession(ctx context.Context, profileKey, sessionID string, timeout time.Duration) error {
+	_, st := p.activeState(profileKey)
+	if st == nil || st.conn == nil {
+		return fmt.Errorf("acpkit.SharedServerPool: no active server for %q", profileKey)
+	}
+	return st.conn.SessionClose(ctx, sessionID, timeout)
+}
+
+// DeleteSession 通过能力门控删除远端会话并联动清理连接池中对应会话槽、子会话与早期缓冲。
+func (p *SharedServerPool) DeleteSession(ctx context.Context, profileKey, sessionID string, timeout time.Duration) error {
+	_, st := p.activeState(profileKey)
+	if st == nil || st.conn == nil {
+		return fmt.Errorf("acpkit.SharedServerPool: no active server for %q", profileKey)
+	}
+	return st.conn.SessionDelete(ctx, sessionID, timeout)
 }
 
 // Get 返回指定 profileKey 当前活跃的共享连接条目；不存在返回 nil。
@@ -357,227 +435,4 @@ func (p *SharedServerPool) handleServerClosed(st *serverState, proc enginekit.Pr
 		st.conn.NotifyClosed(info)
 	}
 	p.procPool.NotifyExited(st.profileKey, proc, info.Reason, info.Err)
-}
-
-func (s *serverState) purgeChildrenForParentLocked(parentID string) {
-	for cid, route := range s.childToParent {
-		if route.parentSessionID == parentID {
-			delete(s.childToParent, cid)
-		}
-	}
-}
-
-func (s *serverState) markRetiredAndNotify(info CloseInfo) {
-	s.mu.Lock()
-	if s.retired {
-		s.mu.Unlock()
-		return
-	}
-	s.retired = true
-	cbs := make([]func(CloseInfo), 0, len(s.sessions))
-	for _, slot := range s.sessions {
-		if slot.handlers.OnClose != nil {
-			cbs = append(cbs, slot.handlers.OnClose)
-		}
-	}
-	clear(s.sessions)
-	clear(s.childToParent)
-	s.early.clear()
-	s.mu.Unlock()
-	for _, fn := range cbs {
-		fn(info)
-	}
-}
-
-func (s *serverState) dispatchSessionUpdate(sessionID string, update RawSessionUpdate) {
-	s.mu.Lock()
-	if s.retired {
-		s.mu.Unlock()
-		return
-	}
-	if slot := s.sessions[sessionID]; slot != nil {
-		// 入队/接收当下按会话当前阶段打标，确保回放与实时阶段边界精确无竞态串扰。
-		tagged := taggedSessionUpdate{update: update, replaying: slot.phase == SessionPhaseReplaying}
-		if slot.draining {
-			slot.pending = append(slot.pending, tagged)
-			s.mu.Unlock()
-			return
-		}
-		fn := slot.handlers.OnSessionUpdate
-		s.mu.Unlock()
-		deliverTaggedSessionUpdate(fn, tagged)
-		return
-	}
-	if route, isChild := s.childToParent[sessionID]; isChild {
-		var childFn func(string, string, RawSessionUpdate)
-		if parentSlot := s.sessions[route.parentSessionID]; parentSlot != nil {
-			childFn = parentSlot.handlers.OnChildSessionUpdate
-		}
-		s.mu.Unlock()
-		if childFn != nil {
-			childFn(sessionID, route.label, update)
-		}
-		return
-	}
-	if sessionID != "" {
-		s.early.push(sessionID, taggedSessionUpdate{update: update, replaying: false})
-	}
-	s.mu.Unlock()
-}
-
-func (s *serverState) dispatchPermission(ctx context.Context, req PermissionRequest) PermissionOutcome {
-	s.mu.Lock()
-	var fn func(context.Context, PermissionRequest) PermissionOutcome
-	var route RouteContext
-	hasRoute := false
-	if slot := s.sessions[req.SessionID]; slot != nil {
-		fn = slot.handlers.OnPermission
-	} else if cr, ok := s.childToParent[req.SessionID]; ok {
-		if parentSlot := s.sessions[cr.parentSessionID]; parentSlot != nil {
-			fn = parentSlot.handlers.OnPermission
-			route = RouteContext{ParentSessionID: cr.parentSessionID, SubagentID: req.SessionID, SubagentLabel: cr.label}
-			hasRoute = true
-		}
-	}
-	s.mu.Unlock()
-	if fn == nil {
-		return PermissionOutcome{Outcome: "cancelled"}
-	}
-	if hasRoute {
-		ctx = WithRouteContext(ctx, route)
-		req.Meta = attachSubagentMeta(req.Meta, route.SubagentID, route.SubagentLabel)
-	}
-	return fn(ctx, req)
-}
-
-func (s *serverState) dispatchElicitation(ctx context.Context, req ElicitationRequest) ElicitationResult {
-	// 会话建立前带 requestId 的认证期征询直接交由 Connection.ElicitationRouter 请求作用域路由，
-	// 避免用户主动 cancel 时误回落到无关活跃会话导致二次弹窗。
-	if req.SessionID == "" && req.RequestID != "" && s.conn != nil && s.conn.ElicitationRouter() != nil {
-		return s.conn.ElicitationRouter().Dispatch(ctx, req)
-	}
-
-	s.mu.Lock()
-	var fn func(context.Context, ElicitationRequest) ElicitationResult
-	var route RouteContext
-	hasRoute := false
-	if slot := s.sessions[req.SessionID]; slot != nil {
-		fn = slot.handlers.OnElicitation
-	} else if cr, ok := s.childToParent[req.SessionID]; ok {
-		if parentSlot := s.sessions[cr.parentSessionID]; parentSlot != nil {
-			fn = parentSlot.handlers.OnElicitation
-			route = RouteContext{ParentSessionID: cr.parentSessionID, SubagentID: req.SessionID, SubagentLabel: cr.label}
-			hasRoute = true
-		}
-	} else if req.SessionID == "" && len(s.sessions) == 1 {
-		for _, only := range s.sessions {
-			fn = only.handlers.OnElicitation
-		}
-	}
-	s.mu.Unlock()
-
-	if fn != nil {
-		if hasRoute {
-			ctx = WithRouteContext(ctx, route)
-			req.Meta = attachSubagentMeta(req.Meta, route.SubagentID, route.SubagentLabel)
-		}
-		if s.conn != nil && s.conn.ElicitationRouter() != nil {
-			return s.conn.ElicitationRouter().Track(ctx, req, fn)
-		}
-		return fn(ctx, req)
-	}
-	if s.conn != nil && s.conn.ElicitationRouter() != nil {
-		return s.conn.ElicitationRouter().Dispatch(ctx, req)
-	}
-	return ElicitationResult{Action: "cancel"}
-}
-
-func (s *serverState) dispatchElicitationComplete(notif ElicitationCompleteNotification) {
-	s.mu.Lock()
-	cbs := make([]func(ElicitationCompleteNotification), 0, len(s.sessions))
-	for _, slot := range s.sessions {
-		if slot.handlers.OnElicitationComplete != nil {
-			cbs = append(cbs, slot.handlers.OnElicitationComplete)
-		}
-	}
-	s.mu.Unlock()
-	for _, fn := range cbs {
-		fn(notif)
-	}
-}
-
-// dispatchNotification 严格按 rootSessionId -> parentSessionId -> sessionId（含 childToParent 回落）单播投递通知，
-// 严禁向共享池内其他会话广播。
-func (s *serverState) dispatchNotification(method string, params json.RawMessage) {
-	var obj map[string]any
-	if len(params) == 0 || json.Unmarshal(params, &obj) != nil {
-		return
-	}
-	target := firstStringMap(obj, "rootSessionId", "parentSessionId", "sessionId")
-	if target == "" {
-		return
-	}
-	s.mu.Lock()
-	if s.retired {
-		s.mu.Unlock()
-		return
-	}
-	var fn func(string, json.RawMessage)
-	if slot := s.sessions[target]; slot != nil {
-		fn = slot.handlers.OnNotification
-	} else if cr, ok := s.childToParent[target]; ok {
-		if parentSlot := s.sessions[cr.parentSessionID]; parentSlot != nil {
-			fn = parentSlot.handlers.OnNotification
-		}
-	}
-	s.mu.Unlock()
-	if fn != nil {
-		fn(method, params)
-	}
-}
-
-func (s *serverState) dispatchOversizedToolCall(sessionID, toolCallID string) {
-	if toolCallID == "" {
-		return
-	}
-	s.mu.Lock()
-	if s.retired {
-		s.mu.Unlock()
-		return
-	}
-	var fn func(string)
-	if slot := s.sessions[sessionID]; slot != nil {
-		fn = slot.handlers.OnOversizedToolCall
-	} else if cr, ok := s.childToParent[sessionID]; ok {
-		if parentSlot := s.sessions[cr.parentSessionID]; parentSlot != nil {
-			fn = parentSlot.handlers.OnOversizedToolCall
-		}
-	} else if sessionID == "" && len(s.sessions) == 1 {
-		for _, only := range s.sessions {
-			fn = only.handlers.OnOversizedToolCall
-		}
-	}
-	s.mu.Unlock()
-	if fn != nil {
-		fn(toolCallID)
-	}
-}
-
-func (s *serverState) drainSlotUpdates(slot *sessionSlot, batch []taggedSessionUpdate) {
-	fn := slot.handlers.OnSessionUpdate
-	for {
-		for _, item := range batch {
-			deliverTaggedSessionUpdate(fn, item)
-		}
-		s.mu.Lock()
-		if len(slot.pending) == 0 || s.retired {
-			slot.pending = nil
-			slot.draining = false
-			s.mu.Unlock()
-			return
-		}
-		batch = slot.pending
-		slot.pending = nil
-		s.mu.Unlock()
-	}
 }

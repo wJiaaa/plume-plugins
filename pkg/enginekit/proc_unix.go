@@ -18,10 +18,16 @@ func buildDirectExecCmd(binaryPath string, args []string) (*exec.Cmd, error) {
 // 由宿主 DirectLauncher 在插件崩溃、停用或退出时按 -pgid 一次性回收整棵子进程树。
 func configureDirectProcAttr(_ *exec.Cmd) {}
 
+type procPlatformState struct{}
+
+func attachProcessTree(_ *exec.Cmd) procPlatformState { return procPlatformState{} }
+
+func releaseProcessTree(_ *procPlatformState) {}
+
 func signalGraceful(proc *os.Process) error {
 	return proc.Signal(syscall.SIGTERM)
 }
 
-func signalKill(proc *os.Process) error {
+func signalKill(proc *os.Process, _ *procPlatformState) error {
 	return proc.Signal(syscall.SIGKILL)
 }

@@ -5,6 +5,8 @@ package acpkit
 
 import (
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
@@ -12,6 +14,8 @@ import (
 	"sync"
 	"time"
 	"unicode/utf8"
+
+	"github.com/wJiaaa/plume-plugins/pkg/enginekit"
 )
 
 const (
@@ -30,10 +34,17 @@ const (
 )
 
 var (
-	wireBearerRe  = regexp.MustCompile(`(?i)\b(bearer|basic)\s+[a-z0-9._~+/=-]{6,}`)
-	wireSecretRe  = regexp.MustCompile(`\b(sk-[a-zA-Z0-9_-]{8,}|ghp_[a-zA-Z0-9]{8,}|glpat-[a-zA-Z0-9_-]{8,}|AIza[0-9A-Za-z_-]{16,})`)
-	wireDataURIRe = regexp.MustCompile(`(?i)data:[a-z0-9.+-]+/[a-z0-9.+-]+;base64,[a-z0-9+/=]{16,}`)
-	wireKeyValRe  = regexp.MustCompile(`"([a-zA-Z0-9_]+)"\s*:\s*("([^"\\]{1,128})"|(-?\d+))`)
+	wireBearerRe        = regexp.MustCompile(`(?i)\b(bearer|basic)\s+[a-z0-9._~+/=-]{6,}`)
+	wireSecretRe        = regexp.MustCompile(`\b(sk-[a-zA-Z0-9_-]{8,}|ghp_[a-zA-Z0-9]{8,}|glpat-[a-zA-Z0-9_-]{8,}|AIza[0-9A-Za-z_-]{16,})`)
+	wireDataURIRe       = regexp.MustCompile(`(?i)data:[a-z0-9.+-]+/[a-z0-9.+-]+;base64,[a-z0-9+/=]{16,}`)
+	wireKeyValRe        = regexp.MustCompile(`"([a-zA-Z0-9_]+)"\s*:\s*("([^"\\]{1,128})"|(-?\d+))`)
+	stderrBearerRe      = regexp.MustCompile(`(?i)\b(bearer)\s+[^\s"',;)}\]]+`)
+	stderrAuthBasicRe   = regexp.MustCompile(`(?i)((?:proxy-)?authorization["']?\s*[:=]\s*["']?basic\s+)[^\s"',;)}\]]+`)
+	stderrPlainBasicRe  = regexp.MustCompile(`\b(Basic)\s+(?:[A-Za-z0-9+/]*[A-Z0-9+/][A-Za-z0-9+/=]{5,}|[A-Za-z0-9+/]{6,}=+)`)
+	stderrAPIKeyHdrRe   = regexp.MustCompile(`(?i)(x-api-key["']?\s*[:=]\s*["']?)[^\s"',;)}\]]+`)
+	stderrTokenSecretRe = regexp.MustCompile(`\b(sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{8,}|xox[A-Za-z]-[A-Za-z0-9-]{8,}|glpat-[A-Za-z0-9_-]{8,}|AIza[0-9A-Za-z_-]{16,})`)
+	stderrPairHashRe    = regexp.MustCompile(`(/pair#)[^\s"',;)}\]]+`)
+	stderrGoogleAuthRe  = regexp.MustCompile(`(?i)(accounts\.google\.com[^\s?"',;)}\]]*\?)[^\s"',;)}\]]+`)
 )
 
 // WireLogEntry 描述单条写入诊断环的脱敏协议帧元数据记录。
@@ -452,4 +463,79 @@ func truncateUTF8(s string, maxBytes int) string {
 		cut--
 	}
 	return s[:cut]
+}
+
+// SanitizeStderrExcerpt 对进程退出诊断 stderr 执行完整脱敏并按 UTF-8 字符边界安全截取末尾最多 4 KiB：
+// 替换本机 HOME/USERPROFILE 为 ~，并打码 Bearer/Basic/x-api-key/sk-/ghp_/xox*/glpat-/AIza//pair#/accounts.google.com 凭据。
+func SanitizeStderrExcerpt(text string) string {
+	if strings.TrimSpace(text) == "" {
+		return ""
+	}
+	clean := enginekit.SanitizeUTF8(text)
+	clean = strings.Map(func(r rune) rune {
+		if r == '\n' || r == '\t' {
+			return r
+		}
+		if r == '\r' {
+			return -1
+		}
+		if r < 0x20 || r == 0x7f {
+			return ' '
+		}
+		return r
+	}, clean)
+	for _, home := range collectUserHomePrefixes() {
+		clean = strings.ReplaceAll(clean, home, "~")
+	}
+	clean = stderrBearerRe.ReplaceAllString(clean, "$1 [REDACTED]")
+	clean = stderrAuthBasicRe.ReplaceAllString(clean, "${1}[REDACTED]")
+	clean = stderrPlainBasicRe.ReplaceAllString(clean, "$1 [REDACTED]")
+	clean = stderrAPIKeyHdrRe.ReplaceAllString(clean, "${1}[REDACTED]")
+	clean = stderrTokenSecretRe.ReplaceAllString(clean, "[REDACTED]")
+	clean = stderrPairHashRe.ReplaceAllString(clean, "${1}[REDACTED]")
+	clean = stderrGoogleAuthRe.ReplaceAllString(clean, "${1}[REDACTED]")
+	clean = strings.TrimSpace(clean)
+	return strings.TrimSpace(tailUTF8(clean, maxExitStderrBytes))
+}
+
+func collectUserHomePrefixes() []string {
+	candidates := []string{os.Getenv("HOME"), os.Getenv("USERPROFILE")}
+	if h, err := os.UserHomeDir(); err == nil {
+		candidates = append(candidates, h)
+	}
+	seen := make(map[string]struct{}, len(candidates)*2)
+	var out []string
+	add := func(raw string) {
+		trimmed := strings.TrimRight(strings.TrimSpace(raw), `/\`)
+		if len(trimmed) <= 1 {
+			return
+		}
+		if _, dup := seen[trimmed]; !dup {
+			seen[trimmed] = struct{}{}
+			out = append(out, trimmed)
+		}
+		slashed := filepath.ToSlash(trimmed)
+		if len(slashed) > 1 {
+			if _, dup := seen[slashed]; !dup {
+				seen[slashed] = struct{}{}
+				out = append(out, slashed)
+			}
+		}
+	}
+	for _, c := range candidates {
+		add(c)
+	}
+	sort.Slice(out, func(i, j int) bool { return len(out[i]) > len(out[j]) })
+	return out
+}
+
+func tailUTF8(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	start := len(s) - maxBytes
+	for start < len(s) && !utf8.RuneStart(s[start]) {
+		start++
+	}
+	return s[start:]
 }

@@ -103,6 +103,8 @@ const (
 	AuthMethodTypeAgent AuthMethodType = "agent"
 	// AuthMethodTypeTerminal 表示必须由外部终端执行的登录方式，绝不可发送给 auth/login。
 	AuthMethodTypeTerminal AuthMethodType = "terminal"
+	// AuthMethodTypeEnvVar 表示依赖外部环境变量的认证方式，绝不可作为自动协议登录目标。
+	AuthMethodTypeEnvVar AuthMethodType = "env_var"
 )
 
 // EnvVariable 描述一条键值对环境变量（用于 v2 认证参数与 Stdio MCP 启动配置）。
@@ -123,9 +125,22 @@ type AuthMethod struct {
 	Meta        map[string]any `json:"_meta,omitempty"`
 }
 
-// IsTerminal 判断该认证方式是否属于禁止协议内登录的 terminal 类型。
+// IsTerminal 判断该认证方式是否属于禁止协议内登录的 terminal 类型（含 _meta.type=="terminal" 或 _meta["terminal-auth"]!=nil）。
 func (m AuthMethod) IsTerminal() bool {
-	return strings.EqualFold(strings.TrimSpace(string(m.Type)), string(AuthMethodTypeTerminal))
+	if strings.EqualFold(strings.TrimSpace(string(m.Type)), string(AuthMethodTypeTerminal)) {
+		return true
+	}
+	return hasTerminalAuthMeta(m.Meta)
+}
+
+// IsAutoLoginEligible 严格按白名单判断认证方式是否允许由客户端自动发起 auth/login 或 authenticate：
+// 仅放行非 terminal 且非 env_var 的空类型或 "agent" 类型，防止误清凭据。
+func (m AuthMethod) IsAutoLoginEligible() bool {
+	if strings.TrimSpace(m.MethodID) == "" || m.IsTerminal() {
+		return false
+	}
+	typ := strings.ToLower(strings.TrimSpace(string(m.Type)))
+	return typ == "" || typ == string(AuthMethodTypeAgent)
 }
 
 // InitializeResult 描述经 wire_v1_init 归一化后的标准 initialize 握手结果。
@@ -583,10 +598,11 @@ type UsageUpdate struct {
 	Meta map[string]any `json:"_meta,omitempty"`
 }
 
-// PromptResult 描述单回合最终结束原因与用量汇总。
+// PromptResult 描述单回合最终结束原因、可选终态错误与用量汇总。
 type PromptResult struct {
 	StopReason string         `json:"stopReason,omitempty"`
 	Usage      *PromptUsage   `json:"usage,omitempty"`
+	Error      *RPCError      `json:"error,omitempty"`
 	Meta       map[string]any `json:"_meta,omitempty"`
 }
 
@@ -602,31 +618,13 @@ const (
 	SessionStateIdle SessionRunState = "idle"
 )
 
-// StateUpdate 描述 ACP v2 session/update 中的 state_update 状态迁移载荷。
+// StateUpdate 描述 ACP v2 session/update 中的 state_update 状态迁移载荷（含 idle 终态错误）。
 type StateUpdate struct {
 	State      SessionRunState `json:"state"`
 	StopReason string          `json:"stopReason,omitempty"`
 	Usage      *PromptUsage    `json:"usage,omitempty"`
+	Error      *RPCError       `json:"error,omitempty"`
 	Meta       map[string]any  `json:"_meta,omitempty"`
-}
-
-// PersistedSessionState 描述持久化在 session_store 中的 ACP 会话绑定状态（严禁含明文令牌）。
-type PersistedSessionState struct {
-	EngineID                  string   `json:"engineId,omitempty"`
-	LaunchConfigFingerprint   string   `json:"launchConfigFingerprint,omitempty"`
-	NativeSessionID           string   `json:"nativeSessionId"`
-	CanonicalCWD              string   `json:"canonicalCwd"`
-	AdditionalDirectories     []string `json:"additionalDirectories,omitempty"`
-	Poisoned                  bool     `json:"poisoned,omitempty"`
-	ModelID                   string   `json:"modelId,omitempty"`
-	SupportsPlanMode          bool     `json:"supportsPlanMode,omitempty"`
-	BriefingDelivered         bool     `json:"briefingDelivered,omitempty"`
-	PeakContextTokens         int      `json:"peakContextTokens,omitempty"`
-	PendingCompactionReinject bool     `json:"pendingCompactionReinject,omitempty"`
-	MCPFingerprint            string   `json:"mcpFingerprint,omitempty"`
-	MCPServerKeys             []string `json:"mcpServerKeys,omitempty"`
-	CompletedTurns            int      `json:"completedTurns,omitempty"`
-	UpdatedAt                 int64    `json:"updatedAt,omitempty"`
 }
 
 // RawSessionUpdate 表示入站 session/update 通知的通用 JSON 对象。

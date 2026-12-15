@@ -9,14 +9,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
-	"path/filepath"
-	"regexp"
-	"sort"
 	"strings"
 	"sync"
 	"time"
-	"unicode/utf8"
 
 	"github.com/wJiaaa/plume-plugins/pkg/enginekit"
 )
@@ -27,27 +22,20 @@ const (
 	// MaxPendingRPC 为单连接最大同时在途出站请求数。
 	MaxPendingRPC = 128
 
-	// 标准 JSON-RPC 2.0 与 ACP 认证错误码。
-	JSONRPCInvalidRequest = -32600
-	JSONRPCMethodNotFound = -32601
-	JSONRPCInvalidParams  = -32602
-	JSONRPCInternalError  = -32603
-	JSONRPCAuthRequired   = -32000
+	// 标准 JSON-RPC 2.0 与 ACP 扩展错误码。
+	JSONRPCInvalidRequest      = -32600
+	JSONRPCMethodNotFound      = -32601
+	JSONRPCInvalidParams       = -32602
+	JSONRPCInternalError       = -32603
+	JSONRPCAuthRequired        = -32000
+	JSONRPCDirectoryNotTrusted = -32001
+	JSONRPCResourceNotFound    = -32002
+	JSONRPCSessionBusy         = -32003
 
 	defaultRPCTimeout    = 120 * time.Second
 	maxStderrTailBytes   = 8 * 1024
 	maxExitStderrBytes   = 4 * 1024
 	oversizedPrefixBytes = 2048
-)
-
-var (
-	stderrBearerRe      = regexp.MustCompile(`(?i)\b(bearer)\s+[^\s"',;)}\]]+`)
-	stderrAuthBasicRe   = regexp.MustCompile(`(?i)((?:proxy-)?authorization["']?\s*[:=]\s*["']?basic\s+)[^\s"',;)}\]]+`)
-	stderrPlainBasicRe  = regexp.MustCompile(`\b(Basic)\s+(?:[A-Za-z0-9+/]*[A-Z0-9+/][A-Za-z0-9+/=]{5,}|[A-Za-z0-9+/]{6,}=+)`)
-	stderrAPIKeyHdrRe   = regexp.MustCompile(`(?i)(x-api-key["']?\s*[:=]\s*["']?)[^\s"',;)}\]]+`)
-	stderrTokenSecretRe = regexp.MustCompile(`\b(sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{8,}|xox[A-Za-z]-[A-Za-z0-9-]{8,}|glpat-[A-Za-z0-9_-]{8,}|AIza[0-9A-Za-z_-]{16,})`)
-	stderrPairHashRe    = regexp.MustCompile(`(/pair#)[^\s"',;)}\]]+`)
-	stderrGoogleAuthRe  = regexp.MustCompile(`(?i)(accounts\.google\.com[^\s?"',;)}\]]*\?)[^\s"',;)}\]]+`)
 )
 
 // RPCError 表示标准 JSON-RPC 2.0 错误响应。
@@ -61,7 +49,48 @@ func (e *RPCError) Error() string {
 	if e == nil {
 		return ""
 	}
-	return e.Message
+	msg := strings.TrimSpace(e.Message)
+	if msg == "" {
+		msg = fmt.Sprintf("ACP JSON-RPC error %d", e.Code)
+	}
+	var extras []string
+	if e.Code != 0 {
+		extras = append(extras, fmt.Sprintf("code=%d", e.Code))
+	}
+	if detail := summarizeRPCErrorData(e.Data); detail != "" && !strings.Contains(strings.ToLower(msg), strings.ToLower(detail)) {
+		extras = append(extras, detail)
+	}
+	if len(extras) == 0 {
+		return msg
+	}
+	return fmt.Sprintf("%s (%s)", msg, strings.Join(extras, "; "))
+}
+
+func summarizeRPCErrorData(data any) string {
+	if data == nil {
+		return ""
+	}
+	switch v := data.(type) {
+	case string:
+		return SanitizeWireSummary(v)
+	case map[string]any:
+		var parts []string
+		for _, k := range []string{"errorKind", "errorName", "reason", "details", "detail"} {
+			if val := extractErrorFieldText(v[k]); val != "" {
+				parts = append(parts, k+"="+SanitizeWireSummary(val))
+			}
+		}
+		if len(parts) > 0 {
+			return strings.Join(parts, "; ")
+		}
+		if msg := extractErrorFieldText(v["message"]); msg != "" {
+			return SanitizeWireSummary(msg)
+		}
+		if errText := extractErrorFieldText(v["error"]); errText != "" {
+			return SanitizeWireSummary(errText)
+		}
+	}
+	return ""
 }
 
 // CloseInfo 描述 JSON-RPC 传输层关闭时的诊断信息。
@@ -253,13 +282,48 @@ func (c *RPCClient) SetOversizedToolCallHandler(fn func(sessionID, toolCallID st
 
 // Request 发送出站 JSON-RPC 2.0 请求并等待响应；timeout==0 仅受 ctx 控制，timeout<0 采用默认超时。
 func (c *RPCClient) Request(ctx context.Context, method string, params any, timeout time.Duration) (json.RawMessage, error) {
+	return c.RequestWithWriteNotify(ctx, method, params, timeout, nil)
+}
+
+// RequestWithWriteNotify 发送出站 JSON-RPC 2.0 请求并在帧写出（或写前失败）后立即触发 onWritten，
+// 供 session/prompt 与 session/cancel 建立严格的管道写帧顺序屏障。
+func (c *RPCClient) RequestWithWriteNotify(
+	ctx context.Context,
+	method string,
+	params any,
+	timeout time.Duration,
+	onWritten func(error),
+) (json.RawMessage, error) {
+	return c.requestWithWriteHooks(ctx, method, params, timeout, nil, onWritten)
+}
+
+// requestWithWriteHooks 在 RequestWithWriteNotify 基础上增加写前回调 beforeWrite：
+// beforeWrite 在 writeMu 锁内、实际写入 stdin 之前触发，用于解除 promptPending 避免极速回环丢失 state_update(idle)；
+// onWritten 在 writeAllBytes 完成后触发，维持 session/prompt 与 session/cancel 的写帧顺序屏障。
+func (c *RPCClient) requestWithWriteHooks(
+	ctx context.Context,
+	method string,
+	params any,
+	timeout time.Duration,
+	beforeWrite func(),
+	onWritten func(error),
+) (json.RawMessage, error) {
+	notifyWritten := func(err error) {
+		if onWritten != nil {
+			onWritten(err)
+			onWritten = nil
+		}
+	}
 	if method == "" {
-		return nil, &RPCError{Code: JSONRPCInvalidParams, Message: "JSON-RPC method must be non-empty"}
+		err := &RPCError{Code: JSONRPCInvalidParams, Message: "JSON-RPC method must be non-empty"}
+		notifyWritten(err)
+		return nil, err
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if err := ctx.Err(); err != nil {
+		notifyWritten(err)
 		return nil, err
 	}
 
@@ -267,11 +331,14 @@ func (c *RPCClient) Request(ctx context.Context, method string, params any, time
 	if c.closed {
 		err := c.closedErrLocked()
 		c.mu.Unlock()
+		notifyWritten(err)
 		return nil, err
 	}
 	if len(c.pending) >= c.maxPendingRPC {
 		c.mu.Unlock()
-		return nil, &RPCError{Code: JSONRPCInternalError, Message: fmt.Sprintf("Too many pending JSON-RPC requests (limit %d)", c.maxPendingRPC)}
+		err := &RPCError{Code: JSONRPCInternalError, Message: fmt.Sprintf("Too many pending JSON-RPC requests (limit %d)", c.maxPendingRPC)}
+		notifyWritten(err)
+		return nil, err
 	}
 	c.nextID++
 	id := c.nextID
@@ -283,10 +350,12 @@ func (c *RPCClient) Request(ctx context.Context, method string, params any, time
 	if params != nil {
 		frame["params"] = params
 	}
-	if err := c.writeMessage(ctx, frame); err != nil {
+	if err := c.writeMessageWithHook(ctx, frame, beforeWrite); err != nil {
 		c.takePending(id)
+		notifyWritten(err)
 		return nil, err
 	}
+	notifyWritten(nil)
 
 	if timeout < 0 {
 		timeout = c.defaultTimeout
@@ -357,6 +426,10 @@ func (c *RPCClient) closedErrLocked() error {
 
 // writeMessage 串行编码 NDJSON 帧、校验 32 MiB 上限并直接写入子进程原生 stdin 管道。
 func (c *RPCClient) writeMessage(ctx context.Context, msg any) error {
+	return c.writeMessageWithHook(ctx, msg, nil)
+}
+
+func (c *RPCClient) writeMessageWithHook(ctx context.Context, msg any, beforeWrite func()) error {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -390,8 +463,13 @@ func (c *RPCClient) writeMessage(ctx context.Context, msg any) error {
 		c.mu.Unlock()
 		return err
 	}
-	// 先触发出站帧钩子再写入管道，保证在极快回环响应下诊断日志中出站帧仍早于入站响应。
+	// 先触发出站帧钩子与写前回调再写入管道：
+	// 1) 保证诊断日志中出站帧仍早于入站响应；
+	// 2) 允许调用方在字节进入 stdin 前放开状态机接收，避免极速回环在 writeAllBytes 返回前推送的 state_update(idle) 被丢弃。
 	c.notifyWireFrame("out", payload)
+	if beforeWrite != nil {
+		beforeWrite()
+	}
 	written, werr := writeAllBytes(c.proc.Stdin(), raw)
 	c.writeMu.Unlock()
 	if written > 0 && werr != nil {
@@ -431,81 +509,6 @@ func (c *RPCClient) sendCancelOrdered(id int64) {
 			"params":  map[string]any{"requestId": id},
 		})
 	}()
-}
-
-// SanitizeStderrExcerpt 对进程退出诊断 stderr 执行完整脱敏并按 UTF-8 字符边界安全截取末尾最多 4 KiB：
-// 替换本机 HOME/USERPROFILE 为 ~，并打码 Bearer/Basic/x-api-key/sk-/ghp_/xox*/glpat-/AIza//pair#/accounts.google.com 凭据。
-func SanitizeStderrExcerpt(text string) string {
-	if strings.TrimSpace(text) == "" {
-		return ""
-	}
-	clean := enginekit.SanitizeUTF8(text)
-	clean = strings.Map(func(r rune) rune {
-		if r == '\n' || r == '\t' {
-			return r
-		}
-		if r == '\r' {
-			return -1
-		}
-		if r < 0x20 || r == 0x7f {
-			return ' '
-		}
-		return r
-	}, clean)
-	for _, home := range collectUserHomePrefixes() {
-		clean = strings.ReplaceAll(clean, home, "~")
-	}
-	clean = stderrBearerRe.ReplaceAllString(clean, "$1 [REDACTED]")
-	clean = stderrAuthBasicRe.ReplaceAllString(clean, "${1}[REDACTED]")
-	clean = stderrPlainBasicRe.ReplaceAllString(clean, "$1 [REDACTED]")
-	clean = stderrAPIKeyHdrRe.ReplaceAllString(clean, "${1}[REDACTED]")
-	clean = stderrTokenSecretRe.ReplaceAllString(clean, "[REDACTED]")
-	clean = stderrPairHashRe.ReplaceAllString(clean, "${1}[REDACTED]")
-	clean = stderrGoogleAuthRe.ReplaceAllString(clean, "${1}[REDACTED]")
-	clean = strings.TrimSpace(clean)
-	return strings.TrimSpace(tailUTF8(clean, maxExitStderrBytes))
-}
-
-func collectUserHomePrefixes() []string {
-	candidates := []string{os.Getenv("HOME"), os.Getenv("USERPROFILE")}
-	if h, err := os.UserHomeDir(); err == nil {
-		candidates = append(candidates, h)
-	}
-	seen := make(map[string]struct{}, len(candidates)*2)
-	var out []string
-	add := func(raw string) {
-		trimmed := strings.TrimRight(strings.TrimSpace(raw), `/\`)
-		if len(trimmed) <= 1 {
-			return
-		}
-		if _, dup := seen[trimmed]; !dup {
-			seen[trimmed] = struct{}{}
-			out = append(out, trimmed)
-		}
-		slashed := filepath.ToSlash(trimmed)
-		if len(slashed) > 1 {
-			if _, dup := seen[slashed]; !dup {
-				seen[slashed] = struct{}{}
-				out = append(out, slashed)
-			}
-		}
-	}
-	for _, c := range candidates {
-		add(c)
-	}
-	sort.Slice(out, func(i, j int) bool { return len(out[i]) > len(out[j]) })
-	return out
-}
-
-func tailUTF8(s string, maxBytes int) string {
-	if maxBytes <= 0 || len(s) <= maxBytes {
-		return s
-	}
-	start := len(s) - maxBytes
-	for start < len(s) && !utf8.RuneStart(s[start]) {
-		start++
-	}
-	return s[start:]
 }
 
 type oversizedFrameMeta struct {

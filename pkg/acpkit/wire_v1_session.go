@@ -601,10 +601,18 @@ func configOrderPriority(cur ConfigOption, configID string) int {
 		return 0
 	case cat == "model" || id == "model":
 		return 1
-	case cat == "thought_level" || cat == "thinking" || cat == "effortlevel" || cat == "effort_level" ||
-		id == "thought_level" || id == "thinking" || id == "effortlevel" || id == "effort_level":
+	case isThinkingConfigKey(cat) || isThinkingConfigKey(id):
 		return 2
 	default:
 		return 3
+	}
+}
+
+func isThinkingConfigKey(key string) bool {
+	switch strings.ToLower(strings.TrimSpace(key)) {
+	case "thought_level", "thinking", "effortlevel", "effort_level", "effort", "reasoning_effort":
+		return true
+	default:
+		return false
 	}
 }

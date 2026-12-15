@@ -19,6 +19,7 @@ const (
 	cascadeChildCloseTimeout  = 2 * time.Second
 	maxEarlyBufferedSessions  = 16
 	maxEarlyUpdatesPerSession = 64
+	earlyUpdateWindowTTL      = 10 * time.Second
 
 	// MetaKeySubagentID 与 MetaKeySubagentLabel 供路由层向父回调透传子会话归属元数据。
 	MetaKeySubagentID    = "plume.subagentId"
@@ -158,8 +159,31 @@ func (p *SharedServerPool) CancelSessionWithCascade(
 	return converged
 }
 
-// IsReplayFilteredUpdate 判断某条 session/update 在 replaying 阶段是否应被过滤，
-// 防止恢复会话的历史文本/工具/差异事件污染当轮累加器，同时放行配置项/命令/模式/用量等当前态元数据。
+// IsMarkedReplayUpdate 识别通过 _meta.isReplay == true（或顶层 isReplay == true）显式标注的历史回放帧。
+func IsMarkedReplayUpdate(update RawSessionUpdate) bool {
+	if len(update) == 0 {
+		return false
+	}
+	if b, ok := update["isReplay"].(bool); ok && b {
+		return true
+	}
+	if meta, ok := update["_meta"].(map[string]any); ok {
+		if b, ok := meta["isReplay"].(bool); ok && b {
+			return true
+		}
+	}
+	return false
+}
+
+func isUsageSessionUpdate(update RawSessionUpdate) bool {
+	if len(update) == 0 {
+		return false
+	}
+	return strings.ToLower(strings.TrimSpace(firstStringMap(update, "sessionUpdate", "type"))) == "usage_update"
+}
+
+// IsReplayFilteredUpdate 判断某条 session/update 在 replaying 阶段或 _meta.isReplay==true 时是否应被过滤，
+// 防止恢复会话的历史文本/工具/差异/旧告警污染当轮累加器，同时放行配置项/命令/模式等当前态元数据。
 func IsReplayFilteredUpdate(update RawSessionUpdate) bool {
 	if len(update) == 0 {
 		return false
@@ -168,7 +192,7 @@ func IsReplayFilteredUpdate(update RawSessionUpdate) bool {
 	switch kind {
 	case "config_option_update", "config_options_update",
 		"available_commands_update", "current_mode_update",
-		"session_info_update", "usage_update":
+		"session_info_update":
 		return false
 	case "user_message", "user_message_chunk",
 		"agent_message", "agent_message_chunk",
@@ -177,18 +201,27 @@ func IsReplayFilteredUpdate(update RawSessionUpdate) bool {
 		"terminal_update", "terminal_output_chunk",
 		"plan", "plan_update", "plan_removed",
 		"compaction_update", "compaction_summary_chunk",
-		"state_update":
+		"notice", "state_update":
 		return true
 	default:
 		return false
 	}
 }
 
+// IsIdleFilteredUpdate 判断某条 session/update 在回合外空闲态（SessionPhaseIdle 或取消未收敛窗口）是否应被丢弃，
+// 过滤残余流式增量同时放行会话级元数据更新。
+func IsIdleFilteredUpdate(update RawSessionUpdate) bool {
+	return IsReplayFilteredUpdate(update)
+}
+
 func deliverTaggedSessionUpdate(fn func(RawSessionUpdate), item taggedSessionUpdate) {
 	if fn == nil {
 		return
 	}
-	if item.replaying && IsReplayFilteredUpdate(item.update) {
+	if item.replaying && (IsReplayFilteredUpdate(item.update) || isUsageSessionUpdate(item.update)) {
+		return
+	}
+	if item.idle && IsIdleFilteredUpdate(item.update) {
 		return
 	}
 	fn(item.update)
@@ -208,46 +241,80 @@ func attachSubagentMeta(meta map[string]any, subagentID, label string) map[strin
 	return out
 }
 
+type earlySessionEntry struct {
+	createdAt time.Time
+	items     []taggedSessionUpdate
+}
+
 type earlyUpdateBuffer struct {
-	updates map[string][]taggedSessionUpdate
+	entries map[string]*earlySessionEntry
 	order   []string
 }
 
-func (b *earlyUpdateBuffer) push(sessionID string, item taggedSessionUpdate) {
-	if b.updates == nil {
-		b.updates = make(map[string][]taggedSessionUpdate)
-	}
-	list, exists := b.updates[sessionID]
-	if !exists {
-		for len(b.order) >= maxEarlyBufferedSessions {
-			delete(b.updates, b.order[0])
-			b.order = b.order[1:]
-		}
-		b.order = append(b.order, sessionID)
-	}
-	if len(list) >= maxEarlyUpdatesPerSession {
+func (b *earlyUpdateBuffer) pruneExpired(now time.Time) {
+	if len(b.order) == 0 {
 		return
 	}
-	b.updates[sessionID] = append(list, item)
+	kept := b.order[:0]
+	for _, id := range b.order {
+		ent := b.entries[id]
+		if ent == nil || (!ent.createdAt.IsZero() && now.Sub(ent.createdAt) > earlyUpdateWindowTTL) {
+			delete(b.entries, id)
+			continue
+		}
+		kept = append(kept, id)
+	}
+	b.order = kept
 }
 
-func (b *earlyUpdateBuffer) pop(sessionID string) []taggedSessionUpdate {
-	list := b.updates[sessionID]
-	if len(list) == 0 {
+func (b *earlyUpdateBuffer) push(sessionID string, item taggedSessionUpdate, now time.Time) {
+	b.pruneExpired(now)
+	if b.entries == nil {
+		b.entries = make(map[string]*earlySessionEntry)
+	}
+	ent, exists := b.entries[sessionID]
+	if !exists {
+		for len(b.order) >= maxEarlyBufferedSessions {
+			delete(b.entries, b.order[0])
+			b.order = b.order[1:]
+		}
+		ent = &earlySessionEntry{createdAt: now}
+		b.entries[sessionID] = ent
+		b.order = append(b.order, sessionID)
+	}
+	if len(ent.items) >= maxEarlyUpdatesPerSession {
+		return
+	}
+	ent.items = append(ent.items, item)
+}
+
+func (b *earlyUpdateBuffer) pop(sessionID string, now time.Time) []taggedSessionUpdate {
+	b.pruneExpired(now)
+	ent := b.entries[sessionID]
+	if ent == nil || len(ent.items) == 0 {
+		b.drop(sessionID)
 		return nil
 	}
-	delete(b.updates, sessionID)
+	items := ent.items
+	b.drop(sessionID)
+	return items
+}
+
+func (b *earlyUpdateBuffer) drop(sessionID string) {
+	if _, ok := b.entries[sessionID]; !ok {
+		return
+	}
+	delete(b.entries, sessionID)
 	for i, id := range b.order {
 		if id == sessionID {
 			b.order = append(b.order[:i], b.order[i+1:]...)
 			break
 		}
 	}
-	return list
 }
 
 func (b *earlyUpdateBuffer) clear() {
-	b.updates = nil
+	b.entries = nil
 	b.order = nil
 }
 
@@ -287,10 +354,14 @@ func DetectDefaultNonPlanMode(sessionRes *SessionNewResult, dialect Dialect) str
 }
 
 // ResolveDesiredACPMode 动态解析目标 ACP 模式：
+// 0. 若方言实现 ModePolicyDialect.ForbidsSetMode（如 Kiro），直接返回空结果禁止下发 mode；
 // 1. ReadOnly 下优先切入方言声明的 PlanModeID / "plan" / "#plan" 后缀 URI；
 // 2. 非 ReadOnly 且 PermissionMode=="auto" 且对端显式宣告原生 auto 时切入原生 auto 并标记 NativeAutoActive=true；
 // 3. 其余场景切回对端真实非 Plan 默认模式（PreferredDefaultModeID -> Dialect -> 初始非 Plan -> 候选匹配），绝不写死 "default"。
 func ResolveDesiredACPMode(sessionRes *SessionNewResult, opts ResolveModeOptions) DesiredModeResult {
+	if mp, ok := opts.Dialect.(ModePolicyDialect); ok && mp != nil && mp.ForbidsSetMode() {
+		return DesiredModeResult{}
+	}
 	candidates, current, configID := collectAvailableModes(sessionRes)
 	hintPlan, hintDefault := extractModeHints(opts.Dialect, opts.PlanModeID, opts.DefaultModeID)
 	hintAuto := strings.TrimSpace(opts.NativeAutoModeID)
@@ -391,7 +462,7 @@ func isPlanModeID(id, hintPlan string) bool {
 
 func isDangerousBypassModeID(id string) bool {
 	low := strings.ToLower(strings.TrimSpace(id))
-	return low == "yolo" || low == "auto_edit" || low == "bypass" ||
+	return low == "yolo" || low == "auto_edit" || low == "auto-edit" || low == "bypass" ||
 		strings.Contains(low, "yolo") || strings.Contains(low, "bypass") ||
 		strings.Contains(low, "allow-all") || strings.Contains(low, "allow_all") ||
 		strings.Contains(low, "autopilot") || strings.Contains(low, "danger")
@@ -478,7 +549,7 @@ func pickNonPlanDefaultMode(candidates []string, current, preferred, hintDefault
 	return ""
 }
 
-// NormalizeAdditionalDirectories 对额外工作区目录逐一规范化路径、去重并排序，供持久化与复用比对使用。
+// NormalizeAdditionalDirectories 对额外工作区目录过滤非法通配符/NUL（防 OpenCode -32602）、规范化路径、去重并排序。
 func NormalizeAdditionalDirectories(dirs []string) []string {
 	if len(dirs) == 0 {
 		return nil
@@ -487,11 +558,11 @@ func NormalizeAdditionalDirectories(dirs []string) []string {
 	out := make([]string, 0, len(dirs))
 	for _, raw := range dirs {
 		trimmed := strings.TrimSpace(raw)
-		if trimmed == "" {
+		if trimmed == "" || strings.ContainsAny(trimmed, "*?\x00") {
 			continue
 		}
 		norm := enginekit.CanonicalizeWorkspacePath(trimmed)
-		if norm == "" {
+		if norm == "" || strings.ContainsAny(norm, "*?\x00") {
 			continue
 		}
 		if _, dup := seen[norm]; dup {

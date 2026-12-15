@@ -20,8 +20,9 @@ func TestEncodeInitializeRequestV1AndV2(t *testing.T) {
 	if v2Req["protocolVersion"] != ProtocolVersionV2 {
 		t.Fatalf("v2 protocolVersion = %v, want 2", v2Req["protocolVersion"])
 	}
-	if _, hasOld := v2Req["clientInfo"]; hasOld {
-		t.Fatalf("v2 init must not emit clientInfo: %+v", v2Req)
+	// v2 协商帧必须同时双写 v2（info/capabilities）与 v1（clientInfo/clientCapabilities），避免 v1 CLI 静默丢能力。
+	if v2Req["info"] == nil || v2Req["clientInfo"] == nil {
+		t.Fatalf("v2 init must dual-write info and clientInfo: %+v", v2Req)
 	}
 	v2Caps, _ := v2Req["capabilities"].(map[string]any)
 	if _, hasFS := v2Caps["fs"]; hasFS {
@@ -32,6 +33,19 @@ func TestEncodeInitializeRequestV1AndV2(t *testing.T) {
 	}
 	if _, hasAuth := v2Caps["auth"]; hasAuth {
 		t.Fatalf("v2 capabilities must omit auth when TerminalAuth=false: %+v", v2Caps)
+	}
+	v2Sess, _ := v2Caps["session"].(map[string]any)
+	if v2Sess == nil || v2Sess["notices"] == nil || v2Sess["compaction"] == nil {
+		t.Fatalf("v2 capabilities.session must advertise notices and compaction: %+v", v2Caps)
+	}
+	v2CompatCaps, _ := v2Req["clientCapabilities"].(map[string]any)
+	v2CompatFS, _ := v2CompatCaps["fs"].(map[string]any)
+	v2CompatSess, _ := v2CompatCaps["session"].(map[string]any)
+	if v2CompatFS["readTextFile"] != false || v2CompatFS["writeTextFile"] != false || v2CompatCaps["terminal"] != false {
+		t.Fatalf("v2 dual-written clientCapabilities must hard-disable fs and terminal: %+v", v2CompatCaps)
+	}
+	if v2CompatSess == nil || v2CompatSess["notices"] == nil || v2CompatSess["compaction"] == nil {
+		t.Fatalf("v2 dual-written clientCapabilities.session must advertise notices and compaction: %+v", v2CompatCaps)
 	}
 	elicit, _ := v2Caps["elicitation"].(map[string]any)
 	if _, hasForm := elicit["form"]; !hasForm {
@@ -358,11 +372,12 @@ func TestPermissionElicitationToolMergeAndDialect(t *testing.T) {
 
 	// 5. ToolCall 增量合并保留旧 locations 并在更新 rawInput/status 时无损累加。
 	var merged ToolCall
-	upd1, err := DecodeToolCallUpdate(json.RawMessage(`{"toolCallId":"tc-9","name":"edit_file","status":"pending","locations":[{"path":"/a.go"}],"rawInput":{"path":"/a.go"}}`))
+	v2Codec := NewWireCodecForVersion(ProtocolVersionV2)
+	upd1, err := DecodeToolCallUpdate(v2Codec, json.RawMessage(`{"toolCallId":"tc-9","name":"edit_file","status":"pending","locations":[{"path":"/a.go"}],"rawInput":{"path":"/a.go"}}`))
 	if err != nil {
 		t.Fatalf("decode upd1: %v", err)
 	}
-	upd2, err := DecodeToolCallUpdate(json.RawMessage(`{"toolCallId":"tc-9","status":"in_progress","rawInput":{"preview":"ok"}}`))
+	upd2, err := DecodeToolCallUpdate(v2Codec, json.RawMessage(`{"toolCallId":"tc-9","status":"in_progress","rawInput":{"preview":"ok"}}`))
 	if err != nil {
 		t.Fatalf("decode upd2: %v", err)
 	}
@@ -440,20 +455,32 @@ func TestWave3CDialectMetaExtraFieldsNullClearAndEffortOrder(t *testing.T) {
 		t.Fatalf("ExtraFields answers missing: %+v", permResp)
 	}
 
-	// 3. B2: ToolCallUpdate 区分字段省略（保留旧值）与显式 null（清空旧值）。
+	// 3. B2: ToolCallUpdate 区分 v2 显式 null 清空与 v1 显式 null 保持原值不变。
+	v2Codec := NewWireCodecForVersion(ProtocolVersionV2)
+	v1Codec := NewWireCodecForVersion(ProtocolVersionV1)
 	var tc ToolCall
-	uInit, err := DecodeToolCallUpdate(json.RawMessage(`{"toolCallId":"tc-null","name":"bash","title":"Run","kind":"execute","status":"running","rawInput":{"cmd":"ls"},"locations":[{"path":"/a.go"}],"content":[{"type":"text","text":"hi"}]}`))
+	uInit, err := DecodeToolCallUpdate(v2Codec, json.RawMessage(`{"toolCallId":"tc-null","name":"bash","title":"Run","kind":"execute","status":"running","rawInput":{"cmd":"ls"},"locations":[{"path":"/a.go"}],"content":[{"type":"text","text":"hi"}]}`))
 	if err != nil {
 		t.Fatalf("decode init tool call: %v", err)
 	}
 	tc.ApplyUpdate(uInit)
-	uClear, err := DecodeToolCallUpdate(json.RawMessage(`{"toolCallId":"tc-null","title":null,"locations":null,"rawInput":null}`))
+	// v1 显式 null 绝不清空字段。
+	uV1Null, err := DecodeToolCallUpdate(v1Codec, json.RawMessage(`{"toolCallId":"tc-null","title":null,"locations":null,"rawInput":null}`))
+	if err != nil {
+		t.Fatalf("decode v1 null update: %v", err)
+	}
+	tc.ApplyUpdate(uV1Null)
+	if tc.Title != "Run" || len(tc.Locations) != 1 || tc.RawInput["cmd"] != "ls" {
+		t.Fatalf("v1 explicit null must preserve existing fields: %+v", tc)
+	}
+	// v2 显式 null 精确清空对应字段，省略字段保持不变。
+	uClear, err := DecodeToolCallUpdate(v2Codec, json.RawMessage(`{"toolCallId":"tc-null","title":null,"locations":null,"rawInput":null}`))
 	if err != nil {
 		t.Fatalf("decode null-clear update: %v", err)
 	}
 	tc.ApplyUpdate(uClear)
 	if tc.Title != "" || tc.Locations != nil || tc.RawInput != nil {
-		t.Fatalf("explicit null must clear fields: %+v", tc)
+		t.Fatalf("v2 explicit null must clear fields: %+v", tc)
 	}
 	if tc.Name != "bash" || tc.Kind != "execute" || tc.Status != "running" || len(tc.Content) != 1 {
 		t.Fatalf("omitted fields must be preserved: %+v", tc)

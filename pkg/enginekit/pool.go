@@ -13,7 +13,8 @@ import (
 const (
 	defaultMaxConcurrentStarts = 2
 	defaultPoolIdleTimeout     = 5 * time.Minute
-	defaultGracefulStopWait    = 2 * time.Second
+	// defaultGracefulStopWait 严格小于宿主 process_staging.go 的 1s 退出宽限，确保退休时来得及收尾。
+	defaultGracefulStopWait = 500 * time.Millisecond
 )
 
 // ProcessHandle 表示进程池托管的单个已初始化直跑子进程句柄。
@@ -121,6 +122,7 @@ type ProcessPool struct {
 	mu       sync.Mutex
 	entries  map[string]*poolRecord
 	starting map[string]*poolInFlight
+	retiring map[string]chan struct{}
 	disposed bool
 	dispCh   chan struct{}
 }
@@ -153,6 +155,7 @@ func NewProcessPool(opts ProcessPoolOptions) (*ProcessPool, error) {
 		startSem:         make(chan struct{}, maxStarts),
 		entries:          make(map[string]*poolRecord),
 		starting:         make(map[string]*poolInFlight),
+		retiring:         make(map[string]chan struct{}),
 		dispCh:           make(chan struct{}),
 	}, nil
 }
@@ -174,46 +177,62 @@ func (p *ProcessPool) Acquire(
 		return nil, err
 	}
 
-	p.mu.Lock()
-	if p.disposed {
-		p.mu.Unlock()
-		return nil, errors.New("enginekit.ProcessPool has been disposed")
-	}
-	if existing := p.entries[key]; existing != nil {
-		existing.mu.Lock()
-		alive := !existing.retired && !existing.handle.IsClosed()
-		if alive && existing.leases == 0 {
-			p.scheduleIdleLocked(existing)
-		}
-		existing.mu.Unlock()
-		if alive {
+	var flight *poolInFlight
+	for {
+		p.mu.Lock()
+		if p.disposed {
 			p.mu.Unlock()
-			return existing.handle, nil
+			return nil, errors.New("enginekit.ProcessPool has been disposed")
 		}
-		delete(p.entries, key)
-	}
-	if flight := p.starting[key]; flight != nil {
-		flight.mu.Lock()
-		canJoin := !flight.cancelled
-		if canJoin {
-			flight.waiters++
-		}
-		flight.mu.Unlock()
-		if canJoin {
+		// 若同 key 旧实例仍在退休等待退出，必须先等待旧进程真实退出后再放行新启动，防止并发争抢配置/锁文件。
+		if waitRetire := p.retiring[key]; waitRetire != nil {
 			p.mu.Unlock()
-			return p.waitFlight(ctx, key, flight)
+			select {
+			case <-waitRetire:
+				continue
+			case <-p.dispCh:
+				return nil, errors.New("enginekit.ProcessPool has been disposed")
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
 		}
-	}
+		if existing := p.entries[key]; existing != nil {
+			existing.mu.Lock()
+			alive := !existing.retired && !existing.handle.IsClosed()
+			if alive && existing.leases == 0 {
+				p.scheduleIdleLocked(existing)
+			}
+			existing.mu.Unlock()
+			if alive {
+				p.mu.Unlock()
+				return existing.handle, nil
+			}
+			delete(p.entries, key)
+		}
+		if existingFlight := p.starting[key]; existingFlight != nil {
+			existingFlight.mu.Lock()
+			canJoin := !existingFlight.cancelled
+			if canJoin {
+				existingFlight.waiters++
+			}
+			existingFlight.mu.Unlock()
+			if canJoin {
+				p.mu.Unlock()
+				return p.waitFlight(ctx, key, existingFlight)
+			}
+		}
 
-	startCtx, startCancel := context.WithCancel(context.Background())
-	flight := &poolInFlight{
-		done:        make(chan struct{}),
-		waiters:     1,
-		startCtx:    startCtx,
-		startCancel: startCancel,
+		startCtx, startCancel := context.WithCancel(context.Background())
+		flight = &poolInFlight{
+			done:        make(chan struct{}),
+			waiters:     1,
+			startCtx:    startCtx,
+			startCancel: startCancel,
+		}
+		p.starting[key] = flight
+		p.mu.Unlock()
+		break
 	}
-	p.starting[key] = flight
-	p.mu.Unlock()
 
 	go p.runFlight(key, spec, initFn, flight)
 	return p.waitFlight(ctx, key, flight)
@@ -304,7 +323,7 @@ func (p *ProcessPool) NotifyExited(key string, proc Process, reason string, err 
 	}
 }
 
-// Retire 优雅关闭并退休指定 key 的活跃或在途启动进程。
+// Retire 优雅关闭并退休指定 key 的活跃或在途启动进程，并在旧实例真实退出后才放行同 key 的新 Acquire。
 func (p *ProcessPool) Retire(key, reason string) {
 	if reason == "" {
 		reason = "retired"
@@ -318,7 +337,27 @@ func (p *ProcessPool) Retire(key, reason string) {
 	if rec != nil {
 		delete(p.entries, key)
 	}
+	var prevRetire, myRetire chan struct{}
+	if flight != nil || rec != nil {
+		prevRetire = p.retiring[key]
+		myRetire = make(chan struct{})
+		p.retiring[key] = myRetire
+	}
 	p.mu.Unlock()
+
+	if myRetire != nil {
+		defer func() {
+			p.mu.Lock()
+			if p.retiring[key] == myRetire {
+				delete(p.retiring, key)
+			}
+			p.mu.Unlock()
+			close(myRetire)
+		}()
+	}
+	if prevRetire != nil {
+		<-prevRetire
+	}
 
 	if flight != nil {
 		flight.mu.Lock()
@@ -332,13 +371,15 @@ func (p *ProcessPool) Retire(key, reason string) {
 		if proc != nil {
 			p.killBestEffort(proc)
 		}
+		// 等待在途启动协程完成取消清理与进程强杀，避免旧 spawn 残留与新 Acquire 并存。
+		<-flight.done
 	}
 	if rec != nil {
 		p.teardownRecord(rec, reason, true)
 	}
 }
 
-// DisposeAll 关闭整个进程池并回收全部活跃与启动中的直跑子进程。
+// DisposeAll 关闭整个进程池并回收全部活跃、启动中与退休中的直跑子进程。
 func (p *ProcessPool) DisposeAll() {
 	p.mu.Lock()
 	if !p.disposed {
@@ -356,6 +397,10 @@ func (p *ProcessPool) DisposeAll() {
 			keys = append(keys, k)
 		}
 	}
+	inFlightRetires := make([]chan struct{}, 0, len(p.retiring))
+	for _, ch := range p.retiring {
+		inFlightRetires = append(inFlightRetires, ch)
+	}
 	p.mu.Unlock()
 
 	var wg sync.WaitGroup
@@ -368,4 +413,7 @@ func (p *ProcessPool) DisposeAll() {
 		}()
 	}
 	wg.Wait()
+	for _, ch := range inFlightRetires {
+		<-ch
+	}
 }

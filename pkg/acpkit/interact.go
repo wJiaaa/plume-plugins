@@ -23,20 +23,26 @@ type TurnActor interface {
 	AskHuman(ctx context.Context, req pluginsdk.AskHumanRequest) (pluginsdk.AskHumanResult, error)
 }
 
-// IsChooserRequest 判定权限选项是否为多选器（同一 allow* kind 出现 >= 2 次）。
+// IsChooserRequest 判定权限选项是否为多选器（allow_once >= 2 或 allow >= 2）：
+// Qwen 常规审批的双 allow_always（Project/User 作用域拆分）不误转为 Chooser，同时完整保留 exit_plan_mode 4 选 1。
 func IsChooserRequest(options []PermissionOption) bool {
 	if len(options) < 2 {
 		return false
 	}
-	counts := make(map[string]int, len(options))
+	allowOnceCount := 0
+	allowCount := 0
 	for _, opt := range options {
-		kind := strings.ToLower(strings.TrimSpace(opt.Kind))
-		if !strings.HasPrefix(kind, "allow") {
-			continue
-		}
-		counts[kind]++
-		if counts[kind] >= 2 {
-			return true
+		switch strings.ToLower(strings.TrimSpace(opt.Kind)) {
+		case "allow_once":
+			allowOnceCount++
+			if allowOnceCount >= 2 {
+				return true
+			}
+		case "allow":
+			allowCount++
+			if allowCount >= 2 {
+				return true
+			}
 		}
 	}
 	return false
@@ -101,7 +107,7 @@ func bridgePermissionChooser(ctx context.Context, actor TurnActor, req Permissio
 		SelectionMode: "single",
 		AllowSkip:     true,
 	})
-	if err != nil || !res.Answered || res.Declined || res.Skipped {
+	if err != nil || !res.Answered || res.Declined || res.Skipped || res.Expired {
 		return PermissionOutcome{Outcome: "cancelled"}
 	}
 	ans := strings.TrimSpace(res.Answer)
@@ -462,7 +468,7 @@ func BridgeElicitation(ctx context.Context, actor TurnActor, req ElicitationRequ
 			AllowCustomInput: true,
 			AllowSkip:        true,
 		})
-		if err != nil || (ctx != nil && ctx.Err() != nil) {
+		if err != nil || (ctx != nil && ctx.Err() != nil) || res.Expired {
 			return ElicitationResult{Action: "cancel"}
 		}
 		if res.Declined {
@@ -494,7 +500,7 @@ func BridgeElicitation(ctx context.Context, actor TurnActor, req ElicitationRequ
 			AllowCustomInput: q.AllowOther,
 			AllowSkip:        !q.Required,
 		})
-		if err != nil || (ctx != nil && ctx.Err() != nil) {
+		if err != nil || (ctx != nil && ctx.Err() != nil) || res.Expired {
 			return ElicitationResult{Action: "cancel"}
 		}
 		if res.Skipped {
@@ -530,7 +536,7 @@ func bridgeURLElicitation(ctx context.Context, actor TurnActor, req ElicitationR
 		ActionLabel: prompt.ActionLabel,
 		AllowSkip:   true,
 	})
-	if err != nil || (ctx != nil && ctx.Err() != nil) {
+	if err != nil || (ctx != nil && ctx.Err() != nil) || res.Expired {
 		return ElicitationResult{Action: "cancel"}
 	}
 	if res.Declined {

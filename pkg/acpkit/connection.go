@@ -1,5 +1,5 @@
-// connection.go 实现 ACP v1/v2 协议连接状态机、WireCodec 编解码、WireLog 诊断挂接、
-// 入站安全闸（禁用 fs/terminal 反向回调，放行 permission/elicitation/mcp）、TurnTracker 回合驱动与取消宽限等待。
+// connection.go 实现 ACP v1/v2 协议连接核心状态机、Initialize 握手（双写 v2+v1 与 -32602 回退 v1）、
+// WireCodec/WireLog 诊断挂接与入站安全闸（硬拦截 fs/terminal、绑定回合取消上下文的权限/征询、旧版 elicitation 外层包装与异步配置追踪）。
 package acpkit
 
 import (
@@ -21,7 +21,14 @@ const (
 
 	// CancelGraceDuration 为发送 session/cancel 后等待远端收尾的最大宽限时长。
 	CancelGraceDuration = 15 * time.Second
+
+	sessionBusyMaxRetries = 2
 )
+
+var sessionBusyRetryDelays = []time.Duration{
+	200 * time.Millisecond,
+	500 * time.Millisecond,
+}
 
 // ConnectionHandlers 聚合 ACP 连接上的入站通知与反向请求回调。
 type ConnectionHandlers struct {
@@ -47,6 +54,11 @@ type ConnectionOptions struct {
 	Handlers           ConnectionHandlers
 }
 
+type sessionConfigSnapshot struct {
+	seq     uint64
+	options []ConfigOption
+}
+
 // Connection 封装单条 ACP 协议连接，负责握手、认证、入站安全闸、MCP-over-ACP 与会话生命周期 RPC。
 type Connection struct {
 	rpc         *RPCClient
@@ -57,12 +69,19 @@ type Connection struct {
 	mcpBridge   *MCPBridgeRouter
 	elicitation *ElicitationRouter
 
-	mu          sync.RWMutex
-	state       ConnectionState
-	codec       WireCodec
-	initResult  *InitializeResult
-	handlers    ConnectionHandlers
-	activeTurns map[string]*TurnTracker
+	mu                sync.RWMutex
+	state             ConnectionState
+	codec             WireCodec
+	initResult        *InitializeResult
+	handlers          ConnectionHandlers
+	turnGen           uint64
+	activeTurns       map[string]*TurnTracker
+	awaitingStaleIdle map[string]bool
+	staleDropSessions map[string]bool
+	configSeq         uint64
+	sessionConfigs    map[string]sessionConfigSnapshot
+	sessionModes      map[string]string
+	onSessionCleanup  func(sessionID string)
 }
 
 // NewConnection 基于已建立的 RPCClient 创建 ACP 协议连接并挂载 WireLog 钩子与入站安全闸。
@@ -100,17 +119,21 @@ func NewConnection(opts ConnectionOptions) (*Connection, error) {
 	}
 
 	conn := &Connection{
-		rpc:         opts.RPC,
-		dialect:     dialect,
-		clientInfo:  info,
-		clientCaps:  caps,
-		wireLog:     wl,
-		mcpBridge:   mcpRouter,
-		elicitation: elicitRouter,
-		state:       ConnStateInit,
-		codec:       NewWireCodecForVersion(ProtocolVersionV1),
-		handlers:    opts.Handlers,
-		activeTurns: make(map[string]*TurnTracker),
+		rpc:               opts.RPC,
+		dialect:           dialect,
+		clientInfo:        info,
+		clientCaps:        caps,
+		wireLog:           wl,
+		mcpBridge:         mcpRouter,
+		elicitation:       elicitRouter,
+		state:             ConnStateInit,
+		codec:             NewWireCodecForVersion(ProtocolVersionV1),
+		handlers:          opts.Handlers,
+		activeTurns:       make(map[string]*TurnTracker),
+		awaitingStaleIdle: make(map[string]bool),
+		staleDropSessions: make(map[string]bool),
+		sessionConfigs:    make(map[string]sessionConfigSnapshot),
+		sessionModes:      make(map[string]string),
 	}
 	if opts.RPC.IsClosed() {
 		conn.state = ConnStateClosed
@@ -158,14 +181,10 @@ func (c *Connection) Codec() WireCodec {
 }
 
 // ProtocolVersion 返回握手协商得到的 ACP 协议版本（1 或 2）。
-func (c *Connection) ProtocolVersion() int {
-	return c.Codec().ProtoVersion
-}
+func (c *Connection) ProtocolVersion() int { return c.Codec().ProtoVersion }
 
 // NegotiatedV2 报告当前连接是否以标准 ACP v2 协议语义运行。
-func (c *Connection) NegotiatedV2() bool {
-	return c.Codec().IsV2()
-}
+func (c *Connection) NegotiatedV2() bool { return c.Codec().IsV2() }
 
 // InitResult 返回 initialize 握手结果副本；未握手返回 nil。
 func (c *Connection) InitResult() *InitializeResult {
@@ -205,36 +224,32 @@ func (c *Connection) SetHandlers(h ConnectionHandlers) {
 	c.mu.Unlock()
 }
 
-// NotifyClosed 由连接池在传输层关闭时调用，推进状态机至 closed、唤醒全部在途 TurnTracker 并释放 MCP 桥连接。
-func (c *Connection) NotifyClosed(info CloseInfo) {
+func (c *Connection) setSessionCleanupHook(fn func(sessionID string)) {
 	c.mu.Lock()
-	c.state = ConnStateClosed
-	fn := c.handlers.OnClose
-	turns := make([]*TurnTracker, 0, len(c.activeTurns))
-	for _, tr := range c.activeTurns {
-		turns = append(turns, tr)
-	}
-	clear(c.activeTurns)
+	c.onSessionCleanup = fn
 	c.mu.Unlock()
-
-	for _, tr := range turns {
-		tr.OnDisconnect(info.Err)
-	}
-	if c.mcpBridge != nil {
-		c.mcpBridge.Close()
-	}
-	if fn != nil {
-		fn(info)
-	}
 }
 
-// Initialize 通过 WireCodec 执行标准 ACP initialize 握手并归一化 v1/v2 能力与协议形态。
+// Initialize 通过 WireCodec 执行标准 ACP initialize 握手并归一化 v1/v2 能力与协议形态：
+// 支持方言指定 InitProtocolVersion；默认发送双写 v2+v1 帧，若遇严格 v1 CLI 返回 -32602 拒绝 protocolVersion=2 则自动回退 v1 重试一次。
 func (c *Connection) Initialize(ctx context.Context, timeout time.Duration) (InitializeResult, error) {
-	body, err := EncodeInitializeRequestForDialect(ProtocolVersionV2, c.clientInfo, c.clientCaps, c.dialect, nil)
+	targetVer := ProtocolVersionV2
+	if ipd, ok := c.dialect.(InitProtocolDialect); ok && ipd != nil {
+		if v := ipd.InitProtocolVersion(); v == ProtocolVersionV1 || v == ProtocolVersionV2 {
+			targetVer = v
+		}
+	}
+	body, err := EncodeInitializeRequestForDialect(targetVer, c.clientInfo, c.clientCaps, c.dialect, nil)
 	if err != nil {
 		return InitializeResult{}, err
 	}
 	raw, err := c.rpc.Request(ctx, "initialize", body, timeout)
+	if err != nil && targetVer >= ProtocolVersionV2 && shouldRetryInitWithV1(err) && !c.IsClosed() && (ctx == nil || ctx.Err() == nil) {
+		v1Body, encErr := EncodeInitializeRequestForDialect(ProtocolVersionV1, c.clientInfo, c.clientCaps, c.dialect, nil)
+		if encErr == nil {
+			raw, err = c.rpc.Request(ctx, "initialize", v1Body, timeout)
+		}
+	}
 	if err != nil {
 		return InitializeResult{}, err
 	}
@@ -254,7 +269,12 @@ func (c *Connection) Initialize(ctx context.Context, timeout time.Duration) (Ini
 	return res, nil
 }
 
-// AuthLogin 经 WireCodec 发起协议内登录（v2 -> auth/login，v1 -> authenticate），严格拒绝 terminal 类型。
+func shouldRetryInitWithV1(err error) bool {
+	var rpcErr *RPCError
+	return errors.As(err, &rpcErr) && rpcErr.Code == JSONRPCInvalidParams
+}
+
+// AuthLogin 经 WireCodec 发起协议内登录（v2 -> auth/login，v1 -> authenticate），严格拒绝 terminal 与非 agent 类型。
 func (c *Connection) AuthLogin(ctx context.Context, method AuthMethod, meta map[string]any, timeout time.Duration) (json.RawMessage, error) {
 	rpcMethod, body, err := EncodeAuthLoginRequest(c.Codec(), method, meta)
 	if err != nil {
@@ -308,153 +328,6 @@ func (c *Connection) SupportsAdditionalDirectories() bool {
 // MCPCapabilities 返回远端协商得到的 MCP 传输能力集合（stdio / http / sse / acp）。
 func (c *Connection) MCPCapabilities() MCPCapabilities { return c.agentCapabilities().Session.MCP }
 
-// SessionPrompt 向远端会话发起单次 session/prompt RPC 并按当前协议版本解码响应（v1 为终态，v2 为 ACK）。
-func (c *Connection) SessionPrompt(
-	ctx context.Context,
-	sessionID string,
-	prompt []ContentBlock,
-	meta map[string]any,
-	timeout time.Duration,
-) (PromptResult, error) {
-	body, err := EncodePromptRequest(sessionID, prompt, meta)
-	if err != nil {
-		return PromptResult{}, err
-	}
-	raw, err := c.rpc.Request(ctx, "session/prompt", body, timeout)
-	if err != nil {
-		return PromptResult{}, err
-	}
-	return DecodePromptResponse(c.Codec(), raw)
-}
-
-// AttachTurnTracker 在发送 session/prompt 之前挂载单回合终态状态机，确保捕获早于 ACK 到达的 state_update 与断连。
-func (c *Connection) AttachTurnTracker(sessionID string) (*TurnTracker, func()) {
-	sid := strings.TrimSpace(sessionID)
-	tracker := NewTurnTracker(c.NegotiatedV2())
-	c.mu.Lock()
-	if c.state == ConnStateClosed || c.rpc.IsClosed() {
-		c.mu.Unlock()
-		tracker.OnDisconnect(ErrTurnDisconnected)
-		return tracker, func() {}
-	}
-	c.activeTurns[sid] = tracker
-	c.mu.Unlock()
-
-	var once sync.Once
-	return tracker, func() {
-		once.Do(func() {
-			c.mu.Lock()
-			if c.activeTurns[sid] == tracker {
-				delete(c.activeTurns, sid)
-			}
-			c.mu.Unlock()
-		})
-	}
-}
-
-// RunPromptTurn 使用统一 TurnTracker 驱动整轮 session/prompt：
-// 发请求前先挂接 state_update 监听；v1 由 PromptResponse 终结，v2 由 PromptResponse ACK + state_update(idle) 驱动终态。
-func (c *Connection) RunPromptTurn(
-	ctx context.Context,
-	sessionID string,
-	prompt []ContentBlock,
-	meta map[string]any,
-	rpcTimeout time.Duration,
-) (PromptResult, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	tracker, detach := c.AttachTurnTracker(sessionID)
-	defer detach()
-
-	promptCtx, promptCancel := context.WithCancel(context.Background())
-	defer promptCancel()
-	go func() {
-		res, err := c.SessionPrompt(promptCtx, sessionID, prompt, meta, rpcTimeout)
-		tracker.OnPromptResponse(res, err)
-	}()
-
-	res, err := tracker.Wait(ctx)
-	if err == nil {
-		return res, nil
-	}
-	if ctx.Err() != nil {
-		tracker.MarkCancelling()
-		cancelCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		_ = c.SessionCancel(cancelCtx, sessionID)
-		cancel()
-		graceCtx, graceCancel := context.WithTimeout(context.Background(), CancelGraceDuration)
-		graceRes, graceErr := tracker.Wait(graceCtx)
-		graceCancel()
-		if graceErr == nil {
-			return graceRes, nil
-		}
-		return PromptResult{}, ctx.Err()
-	}
-	return PromptResult{}, err
-}
-
-// SessionCancel 向远端会话发送单向取消通知。
-func (c *Connection) SessionCancel(ctx context.Context, sessionID string) error {
-	return c.rpc.Notify(ctx, "session/cancel", map[string]any{"sessionId": strings.TrimSpace(sessionID)})
-}
-
-// CancelWithGrace 发送 session/cancel 并在宽限期内等待回合收敛；收敛返回 true，超时返回 false。
-func (c *Connection) CancelWithGrace(ctx context.Context, sessionID string, turnDone <-chan struct{}, grace time.Duration) bool {
-	if grace <= 0 {
-		grace = CancelGraceDuration
-	}
-	cancelCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	_ = c.SessionCancel(cancelCtx, sessionID)
-	if turnDone == nil {
-		return true
-	}
-	t := time.NewTimer(grace)
-	defer t.Stop()
-	select {
-	case <-turnDone:
-		return true
-	case <-t.C:
-		return false
-	case <-ctx.Done():
-		select {
-		case <-turnDone:
-			return true
-		default:
-			return false
-		}
-	}
-}
-
-// Dispose 主动关闭协议连接、释放 MCP-over-ACP 路由器与在途 TurnTracker 并关闭底层 JSON-RPC 传输。
-func (c *Connection) Dispose(reason string, err error) {
-	c.mu.Lock()
-	c.state = ConnStateClosed
-	turns := make([]*TurnTracker, 0, len(c.activeTurns))
-	for _, tr := range c.activeTurns {
-		turns = append(turns, tr)
-	}
-	clear(c.activeTurns)
-	c.mu.Unlock()
-
-	for _, tr := range turns {
-		tr.OnDisconnect(err)
-	}
-	if c.mcpBridge != nil {
-		c.mcpBridge.Close()
-	}
-	c.rpc.Dispose(reason, err)
-}
-
-func (c *Connection) callSessionResult(ctx context.Context, method string, params any, timeout time.Duration) (SessionNewResult, error) {
-	raw, err := c.rpc.Request(ctx, method, params, timeout)
-	if err != nil {
-		return SessionNewResult{}, err
-	}
-	return DecodeSessionResult(raw)
-}
-
 func (c *Connection) handleInboundRequest(ctx context.Context, method string, params json.RawMessage) (any, error) {
 	// 安全红线：无论方言是否实现扩展钩子，永久无条件硬拦截 fs/* 与 terminal/* 反向回调。
 	lowMethod := strings.ToLower(strings.TrimSpace(method))
@@ -472,11 +345,16 @@ func (c *Connection) handleInboundRequest(ctx context.Context, method string, pa
 		if err != nil {
 			return nil, &RPCError{Code: JSONRPCInvalidParams, Message: err.Error()}
 		}
+		boundCtx, releaseTurnCtx, rejecting := c.bindTurnContext(ctx, req.SessionID)
+		if rejecting {
+			return EncodePermissionResponse(PermissionOutcome{Outcome: "cancelled"})
+		}
+		defer releaseTurnCtx()
 		var outcome PermissionOutcome
 		if h.OnPermission == nil {
 			outcome = PermissionOutcome{Outcome: "cancelled"}
 		} else {
-			outcome = validatePermissionOptionSelection(req.Options, h.OnPermission(ctx, req))
+			outcome = validatePermissionOptionSelection(req.Options, h.OnPermission(boundCtx, req))
 		}
 		return EncodePermissionResponse(outcome)
 
@@ -486,13 +364,22 @@ func (c *Connection) handleInboundRequest(ctx context.Context, method string, pa
 			return nil, &RPCError{Code: JSONRPCInvalidParams, Message: err.Error()}
 		}
 		var res ElicitationResult
-		switch {
-		case h.OnElicitation != nil:
-			res = h.OnElicitation(ctx, req)
-		case c.elicitation != nil:
-			res = c.elicitation.Dispatch(ctx, req)
-		default:
+		boundCtx, releaseTurnCtx, rejecting := c.bindTurnContext(ctx, req.SessionID)
+		if rejecting {
 			res = ElicitationResult{Action: "cancel"}
+		} else {
+			defer releaseTurnCtx()
+			switch {
+			case h.OnElicitation != nil:
+				res = h.OnElicitation(boundCtx, req)
+			case c.elicitation != nil:
+				res = c.elicitation.Dispatch(boundCtx, req)
+			default:
+				res = ElicitationResult{Action: "cancel"}
+			}
+		}
+		if method == "session/elicitation" || method == "_session/elicitation" {
+			return EncodeLegacySessionElicitationResponse(res)
 		}
 		return EncodeElicitationCreateResponse(res)
 
@@ -553,13 +440,12 @@ func (c *Connection) handleInboundNotification(method string, params json.RawMes
 		if nested, ok := body["update"].(map[string]any); ok {
 			update = nested
 		}
+		c.observeSessionConfigAndModeNotification(sessionID, update)
 		if upd, ok := ExtractStateUpdate(update); ok && sessionID != "" {
-			c.mu.RLock()
-			tr := c.activeTurns[sessionID]
-			c.mu.RUnlock()
-			if tr != nil {
-				tr.ObserveStateUpdate(upd)
-			}
+			c.observeSessionStateUpdate(sessionID, upd)
+		}
+		if c.shouldDropStaleTurnUpdate(sessionID, update) {
+			return
 		}
 		if h.OnSessionUpdate != nil {
 			h.OnSessionUpdate(sessionID, update)

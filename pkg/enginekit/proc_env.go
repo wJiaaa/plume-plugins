@@ -41,6 +41,7 @@ var (
 	dangerousApprovalModes = map[string]bool{
 		"yolo":      true,
 		"auto_edit": true,
+		"auto-edit": true,
 		"never":     true,
 	}
 	dangerousSandboxModes = map[string]bool{
@@ -83,6 +84,13 @@ func isForbiddenDirectEnvKey(key string) bool {
 		forbiddenDirectEnvExact[upper]
 }
 
+// isInheritedSessionMarkerEnvKey 识别仅应从父进程继承环境中剥离的外部代理会话印记变量
+// （不禁止插件经 spec.Env 显式注入自身合法变量，如 CODEX_INTERNAL_ORIGINATOR_OVERRIDE）。
+func isInheritedSessionMarkerEnvKey(key string) bool {
+	upper := strings.ToUpper(strings.TrimSpace(key))
+	return upper == "CLAUDECODE" || strings.HasPrefix(upper, "CODEX_")
+}
+
 func buildDirectEnv(
 	inherited []string,
 	stripPatterns []string,
@@ -93,7 +101,7 @@ func buildDirectEnv(
 	env := make(map[string]string, len(inherited)+len(extra)+2)
 	for _, entry := range inherited {
 		k, v, ok := strings.Cut(entry, "=")
-		if !ok || k == "" || isForbiddenDirectEnvKey(k) {
+		if !ok || k == "" || isForbiddenDirectEnvKey(k) || isInheritedSessionMarkerEnvKey(k) {
 			continue
 		}
 		setEnvCaseAware(env, k, v, caseInsensitive)

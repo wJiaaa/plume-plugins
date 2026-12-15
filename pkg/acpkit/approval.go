@@ -95,7 +95,7 @@ func ExtractChangedPathsFromRaw(raw map[string]any, unreadable bool) ([]string, 
 	if err != nil {
 		return nil, false
 	}
-	upd, err := DecodeToolCallUpdate(b)
+	upd, err := DecodeToolCallUpdate(NewWireCodecForVersion(ProtocolVersionV1), b)
 	if err != nil {
 		return nil, false
 	}

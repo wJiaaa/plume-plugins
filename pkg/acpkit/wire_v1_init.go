@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"sort"
 	"strconv"
 	"strings"
@@ -47,72 +48,90 @@ func EncodeInitializeRequestForDialect(targetVersion int, info Implementation, c
 	return EncodeInitializeRequest(targetVersion, info, MergeDialectClientCapabilitiesMeta(dialect, caps), meta)
 }
 
-// EncodeInitializeRequest 按目标协议版本（1 或 2）构造标准 initialize 请求载荷。
-// 无论 v1 或 v2，本地文件系统与终端反向回调均永久禁用；v2 不发射已废弃的 fs/terminal 顶层键。
+// EncodeInitializeRequest 按目标协议版本（1 或 2）构造标准 initialize 请求载荷：
+//   - ProtocolVersionV2 协商帧同时双写 v2（info/capabilities）与 v1（clientInfo/clientCapabilities）两套字段，
+//     彻底避免 OpenCode / Qwen / Kiro 等 v1 CLI 静默丢失 clientCapabilities 与 _meta；
+//   - 无论 v1 或 v2，本地文件系统（fs）与终端反向回调（terminal）均永久禁用；v2 capabilities 不发射已废弃的 fs/terminal 键。
 func EncodeInitializeRequest(targetVersion int, info Implementation, caps ClientCapabilities, meta map[string]any) (map[string]any, error) {
 	name := strings.TrimSpace(info.Name)
 	version := strings.TrimSpace(info.Version)
 	if name == "" || version == "" {
 		return nil, errors.New("acpkit: initialize requires client info name and version")
 	}
-	impl := map[string]any{
-		"name":    name,
-		"version": version,
-	}
-	if title := strings.TrimSpace(info.Title); title != "" {
-		impl["title"] = title
-	}
-	if len(info.Meta) > 0 {
-		impl["_meta"] = info.Meta
-	}
-
-	elicit := encodeClientElicitationCaps(caps.Elicitation)
-
-	if targetVersion >= ProtocolVersionV2 {
-		clientCaps := map[string]any{}
-		if caps.TerminalAuth {
-			clientCaps["auth"] = map[string]any{"terminal": map[string]any{}}
+	buildImpl := func() map[string]any {
+		m := map[string]any{
+			"name":    name,
+			"version": version,
 		}
-		if len(elicit) > 0 {
-			clientCaps["elicitation"] = elicit
+		if title := strings.TrimSpace(info.Title); title != "" {
+			m["title"] = title
+		}
+		if len(info.Meta) > 0 {
+			m["_meta"] = maps.Clone(info.Meta)
+		}
+		return m
+	}
+
+	buildV1ClientCaps := func() map[string]any {
+		v1Caps := map[string]any{
+			"fs": map[string]any{
+				"readTextFile":  false,
+				"writeTextFile": false,
+			},
+			"terminal": false,
+			"auth": map[string]any{
+				"terminal": caps.TerminalAuth,
+			},
+			"session": map[string]any{
+				"notices":    map[string]any{},
+				"compaction": map[string]any{},
+			},
+		}
+		if elicit := encodeClientElicitationCaps(caps.Elicitation); len(elicit) > 0 {
+			v1Caps["elicitation"] = elicit
 		}
 		if len(caps.Meta) > 0 {
-			clientCaps["_meta"] = caps.Meta
+			v1Caps["_meta"] = maps.Clone(caps.Meta)
+		}
+		return v1Caps
+	}
+
+	if targetVersion >= ProtocolVersionV2 {
+		v2Caps := map[string]any{
+			"session": map[string]any{
+				"notices":    map[string]any{},
+				"compaction": map[string]any{},
+			},
+		}
+		if caps.TerminalAuth {
+			v2Caps["auth"] = map[string]any{"terminal": map[string]any{}}
+		}
+		if elicit := encodeClientElicitationCaps(caps.Elicitation); len(elicit) > 0 {
+			v2Caps["elicitation"] = elicit
+		}
+		if len(caps.Meta) > 0 {
+			v2Caps["_meta"] = maps.Clone(caps.Meta)
 		}
 		out := map[string]any{
-			"protocolVersion": ProtocolVersionV2,
-			"info":            impl,
-			"capabilities":    clientCaps,
+			"protocolVersion":    ProtocolVersionV2,
+			"info":               buildImpl(),
+			"capabilities":       v2Caps,
+			"clientInfo":         buildImpl(),
+			"clientCapabilities": buildV1ClientCaps(),
 		}
 		if len(meta) > 0 {
-			out["_meta"] = meta
+			out["_meta"] = maps.Clone(meta)
 		}
 		return out, nil
 	}
 
-	clientCaps := map[string]any{
-		"fs": map[string]any{
-			"readTextFile":  false,
-			"writeTextFile": false,
-		},
-		"terminal": false,
-		"auth": map[string]any{
-			"terminal": caps.TerminalAuth,
-		},
-	}
-	if len(elicit) > 0 {
-		clientCaps["elicitation"] = elicit
-	}
-	if len(caps.Meta) > 0 {
-		clientCaps["_meta"] = caps.Meta
-	}
 	out := map[string]any{
 		"protocolVersion":    ProtocolVersionV1,
-		"clientInfo":         impl,
-		"clientCapabilities": clientCaps,
+		"clientInfo":         buildImpl(),
+		"clientCapabilities": buildV1ClientCaps(),
 	}
 	if len(meta) > 0 {
-		out["_meta"] = meta
+		out["_meta"] = maps.Clone(meta)
 	}
 	return out, nil
 }
@@ -355,7 +374,11 @@ func decodeAuthMethod(raw json.RawMessage) (AuthMethod, bool) {
 		return AuthMethod{}, false
 	}
 	typ := AuthMethodType(strings.ToLower(strings.TrimSpace(wire.Type)))
-	if typ == "" {
+	if hasTerminalAuthMeta(wire.Meta) {
+		// Qwen 等 v1 CLI 将终端认证藏在 _meta.type=="terminal" 或 _meta["terminal-auth"]!=nil 中，
+		// 必须升级为 AuthMethodTypeTerminal，防止自动调 authenticate 清空用户已缓存凭据。
+		typ = AuthMethodTypeTerminal
+	} else if typ == "" {
 		typ = AuthMethodTypeAgent
 	}
 	return AuthMethod{
@@ -367,6 +390,22 @@ func decodeAuthMethod(raw json.RawMessage) (AuthMethod, bool) {
 		Env:         decodeEnvVariables(wire.Env),
 		Meta:        wire.Meta,
 	}, true
+}
+
+func hasTerminalAuthMeta(meta map[string]any) bool {
+	if len(meta) == 0 {
+		return false
+	}
+	if rawType, ok := meta["type"].(string); ok && strings.EqualFold(strings.TrimSpace(rawType), string(AuthMethodTypeTerminal)) {
+		return true
+	}
+	if ta, exists := meta["terminal-auth"]; exists && ta != nil {
+		if b, isBool := ta.(bool); isBool {
+			return b
+		}
+		return true
+	}
+	return false
 }
 
 func decodeEnvVariables(raw json.RawMessage) []EnvVariable {
@@ -394,10 +433,13 @@ func decodeEnvVariables(raw json.RawMessage) []EnvVariable {
 }
 
 // EncodeAuthLoginRequest 将认证请求编码为对应版本的 RPC 方法名与载荷（v2: auth/login，v1: authenticate）。
-// 严格禁止将 terminal 类型认证方式发送给协议登录端点。
+// 严格禁止将 terminal 或 env_var 等非 agent 认证方式发送给协议登录端点。
 func EncodeAuthLoginRequest(codec WireCodec, method AuthMethod, meta map[string]any) (string, map[string]any, error) {
 	if method.IsTerminal() {
 		return "", nil, errors.New("acpkit: terminal auth method must not be sent to protocol login")
+	}
+	if !method.IsAutoLoginEligible() {
+		return "", nil, fmt.Errorf("acpkit: auth method %q (type=%q) is not eligible for protocol login", method.MethodID, method.Type)
 	}
 	methodID := strings.TrimSpace(method.MethodID)
 	if methodID == "" {

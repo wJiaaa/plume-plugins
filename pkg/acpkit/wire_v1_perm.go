@@ -126,7 +126,7 @@ func decodePermissionSubject(raw json.RawMessage) (*PermissionSubject, error) {
 }
 
 func decodeToolCallSnapshot(raw json.RawMessage) (*ToolCall, error) {
-	upd, err := DecodeToolCallUpdate(raw)
+	upd, err := DecodeToolCallUpdate(NewWireCodecForVersion(ProtocolVersionV1), raw)
 	if err != nil {
 		return nil, err
 	}
@@ -222,7 +222,7 @@ func DecodeElicitationCreateRequest(raw json.RawMessage) (ElicitationRequest, er
 	return req, nil
 }
 
-// EncodeElicitationCreateResponse 将征询结果编码为标准 CreateElicitationResponse 线层对象。
+// EncodeElicitationCreateResponse 将征询结果编码为标准 elicitation/create 扁平线层对象。
 func EncodeElicitationCreateResponse(res ElicitationResult) (map[string]any, error) {
 	action := strings.ToLower(strings.TrimSpace(res.Action))
 	switch action {
@@ -236,6 +236,25 @@ func EncodeElicitationCreateResponse(res ElicitationResult) (map[string]any, err
 	}
 	if len(res.Meta) > 0 {
 		out["_meta"] = res.Meta
+	}
+	return out, nil
+}
+
+// EncodeLegacySessionElicitationResponse 将征询结果编码为旧版 session/elicitation / _session/elicitation
+// 所要求的外层 action 包装对象（{"action": {"action": "...", "content": ...}}）。
+func EncodeLegacySessionElicitationResponse(res ElicitationResult) (map[string]any, error) {
+	flat, err := EncodeElicitationCreateResponse(res)
+	if err != nil {
+		return nil, err
+	}
+	var topMeta any
+	if m, hasMeta := flat["_meta"]; hasMeta {
+		topMeta = m
+		delete(flat, "_meta")
+	}
+	out := map[string]any{"action": flat}
+	if topMeta != nil {
+		out["_meta"] = topMeta
 	}
 	return out, nil
 }
@@ -376,8 +395,10 @@ func (t *ToolCall) ApplyUpdate(upd ToolCallUpdate) {
 	}
 }
 
-// DecodeToolCallUpdate 解码单次 tool_call 或 tool_call_update 增量对象，精确区分字段省略、显式 null 与非空值。
-func DecodeToolCallUpdate(raw json.RawMessage) (ToolCallUpdate, error) {
+// DecodeToolCallUpdate 按协议版本解码单次 tool_call 或 tool_call_update 增量对象：
+// 仅 ACP v2（codec.IsV2() == true）将显式 null 置位 Clear* 清空对应字段；
+// ACP v1 遵循规范将 null 与字段省略同等视为保持原值不变，防止清空标题/类型/路径。
+func DecodeToolCallUpdate(codec WireCodec, raw json.RawMessage) (ToolCallUpdate, error) {
 	if !isNonNullJSON(raw) {
 		return ToolCallUpdate{}, errors.New("acpkit: empty tool call update")
 	}
@@ -409,6 +430,7 @@ func DecodeToolCallUpdate(raw json.RawMessage) (ToolCallUpdate, error) {
 			}
 		}
 	}
+	allowNullClear := codec.IsV2()
 	upd := ToolCallUpdate{
 		ToolCallID:     strings.TrimSpace(wire.ToolCallID),
 		Name:           wire.Name,
@@ -419,14 +441,14 @@ func DecodeToolCallUpdate(raw json.RawMessage) (ToolCallUpdate, error) {
 		RawOutput:      wire.RawOutput,
 		Locations:      wire.Locations,
 		Content:        wire.Content,
-		ClearName:      isExplicitNullField(fields, "name"),
-		ClearTitle:     isExplicitNullField(fields, "title"),
-		ClearKind:      isExplicitNullField(fields, "kind"),
-		ClearStatus:    isExplicitNullField(fields, "status"),
-		ClearRawInput:  isExplicitNullField(fields, "rawInput"),
-		ClearRawOutput: isExplicitNullField(fields, "rawOutput"),
-		ClearLocations: isExplicitNullField(fields, "locations"),
-		ClearContent:   isExplicitNullField(fields, "content"),
+		ClearName:      allowNullClear && isExplicitNullField(fields, "name"),
+		ClearTitle:     allowNullClear && isExplicitNullField(fields, "title"),
+		ClearKind:      allowNullClear && isExplicitNullField(fields, "kind"),
+		ClearStatus:    allowNullClear && isExplicitNullField(fields, "status"),
+		ClearRawInput:  allowNullClear && isExplicitNullField(fields, "rawInput"),
+		ClearRawOutput: allowNullClear && isExplicitNullField(fields, "rawOutput"),
+		ClearLocations: allowNullClear && isExplicitNullField(fields, "locations"),
+		ClearContent:   allowNullClear && isExplicitNullField(fields, "content"),
 		Meta:           wire.Meta,
 	}
 	if locRaw, ok := fields["locations"]; ok && isNonNullJSON(locRaw) {
@@ -446,16 +468,17 @@ func isExplicitNullField(fields map[string]json.RawMessage, key string) bool {
 	return strings.TrimSpace(string(raw)) == "null"
 }
 
-// DecodeStateUpdate 解码 ACP v2 state_update 通知体（running / requires_action / idle + stopReason/usage）。
+// DecodeStateUpdate 解码 ACP v2 state_update 通知体（running / requires_action / idle + stopReason/usage/error）。
 func DecodeStateUpdate(raw json.RawMessage) (StateUpdate, error) {
 	if !isNonNullJSON(raw) {
 		return StateUpdate{}, errors.New("acpkit: empty state_update")
 	}
 	var wire struct {
-		State      string         `json:"state"`
-		StopReason string         `json:"stopReason"`
-		Usage      *PromptUsage   `json:"usage"`
-		Meta       map[string]any `json:"_meta"`
+		State      string          `json:"state"`
+		StopReason string          `json:"stopReason"`
+		Usage      *PromptUsage    `json:"usage"`
+		Error      json.RawMessage `json:"error"`
+		Meta       map[string]any  `json:"_meta"`
 	}
 	if err := json.Unmarshal(raw, &wire); err != nil {
 		return StateUpdate{}, fmt.Errorf("acpkit: decode state_update: %w", err)
@@ -468,8 +491,36 @@ func DecodeStateUpdate(raw json.RawMessage) (StateUpdate, error) {
 		State:      st,
 		StopReason: strings.TrimSpace(wire.StopReason),
 		Usage:      wire.Usage,
+		Error:      decodeStateUpdateError(wire.Error),
 		Meta:       wire.Meta,
 	}, nil
+}
+
+func decodeStateUpdateError(raw json.RawMessage) *RPCError {
+	if !isNonNullJSON(raw) {
+		return nil
+	}
+	var rpcErr RPCError
+	if json.Unmarshal(raw, &rpcErr) == nil && (rpcErr.Code != 0 || strings.TrimSpace(rpcErr.Message) != "" || rpcErr.Data != nil) {
+		rpcErr.Message = strings.TrimSpace(rpcErr.Message)
+		if rpcErr.Message == "" {
+			var obj map[string]any
+			if json.Unmarshal(raw, &obj) == nil {
+				rpcErr.Message = firstStringMap(obj, "message", "detail", "details", "reason", "error")
+			}
+		}
+		if rpcErr.Message == "" && rpcErr.Code != 0 {
+			rpcErr.Message = fmt.Sprintf("ACP state_update error %d", rpcErr.Code)
+		}
+		if rpcErr.Code != 0 || rpcErr.Message != "" || rpcErr.Data != nil {
+			return &rpcErr
+		}
+	}
+	var errStr string
+	if json.Unmarshal(raw, &errStr) == nil && strings.TrimSpace(errStr) != "" {
+		return &RPCError{Code: JSONRPCInternalError, Message: strings.TrimSpace(errStr)}
+	}
+	return nil
 }
 
 // DecodeUsageUpdate 解码会话级 usage_update（used / size / cost）。

@@ -26,6 +26,7 @@ const (
 	SearchHintRootHome         = "home"
 	SearchHintRootPath         = "path"
 	SearchHintRootApplications = "applications"
+	SearchHintRootAppData      = "appData"
 	SearchHintRootLocalAppData = "localAppData"
 	SearchHintRootProgramFiles = "programFiles"
 	SearchHintRootOpt          = "opt"
@@ -100,6 +101,8 @@ type DirectProcess struct {
 
 	waitDone chan struct{}
 	waitErr  error
+
+	platform procPlatformState
 
 	cleanupMu   sync.Mutex
 	cleanupDirs []string
@@ -215,6 +218,7 @@ func SpawnDirectProcess(ctx context.Context, spec ProcessSpec) (Process, error) 
 	if cmd.Process != nil {
 		pid = cmd.Process.Pid
 	}
+	platform := attachProcessTree(cmd)
 	dp := &DirectProcess{
 		cmd:         cmd,
 		pid:         pid,
@@ -224,6 +228,7 @@ func SpawnDirectProcess(ctx context.Context, spec ProcessSpec) (Process, error) 
 		stdout:      stdoutR,
 		stderr:      stderrR,
 		waitDone:    make(chan struct{}),
+		platform:    platform,
 		cleanupDirs: cleanupDirs,
 	}
 	succeeded = true
@@ -260,6 +265,7 @@ func closeAllFiles(files ...*os.File) {
 func (p *DirectProcess) waitLoop() {
 	err := p.cmd.Wait()
 	p.waitErr = err
+	releaseProcessTree(&p.platform)
 	p.cleanupTempDirs()
 	close(p.waitDone)
 }
@@ -343,7 +349,7 @@ func (p *DirectProcess) Kill() error {
 	}
 	var killErr error
 	if p.cmd != nil && p.cmd.Process != nil {
-		killErr = signalKill(p.cmd.Process)
+		killErr = signalKill(p.cmd.Process, &p.platform)
 	}
 	<-p.waitDone
 	if killErr != nil && !errors.Is(killErr, os.ErrProcessDone) {

@@ -10,7 +10,6 @@ import (
 	"maps"
 	"strconv"
 	"strings"
-	"unicode"
 )
 
 // Dialect 封装不同 ACP Agent 之间的协议方言差异；
@@ -44,6 +43,43 @@ type ClientCapabilitiesDialect interface {
 // （例如 Qwen 的 craft/drainMidTurnQueue 与 _qwencode/start_turn）。
 type InboundExtensionDialect interface {
 	HandleDialectRequest(ctx context.Context, method string, params json.RawMessage) (reply any, handled bool, err error)
+}
+
+// InitProtocolDialect 为可选方言扩展接口，允许特定 CLI 指定 initialize 首轮请求的协议版本（1 或 2）。
+type InitProtocolDialect interface {
+	InitProtocolVersion() int
+}
+
+// AuthPolicyDialect 为可选方言扩展接口，允许方言禁用自动协议认证（如 OpenCode 空壳实现）
+// 或精准覆写认证错误判定（如过滤 Kiro 模型不可用 / Qwen workspace_change_in_progress 等非认证 -32000）。
+type AuthPolicyDialect interface {
+	DisableAutoAuthenticate() bool
+	IsAuthRequiredError(err error) (isAuth bool, decided bool)
+}
+
+// MCPPolicyDialect 为可选方言扩展接口，允许已核验方言声明支持未在 initialize 中显式宣告的 HTTP MCP
+// （如 Antigravity 开启后避免错误退化至 Stdio Bridge）。
+type MCPPolicyDialect interface {
+	AcceptsUnadvertisedHTTPMCP() bool
+}
+
+// CompactionDialect 为可选方言扩展接口，允许方言声明专属压缩 RPC 方法（如 Kiro 的 "_kiro/session/compact"）
+// 或专属压缩斜杠命令（如 Qwen 的 "/compress"）。
+type CompactionDialect interface {
+	CompactMethod() string
+	CompactSlashCommand() string
+}
+
+// ModePolicyDialect 为可选方言扩展接口，允许方言显式禁用 session/set_mode
+// （例如 Kiro 的 mode 为 Agent 选单，切换会重置模型，需改走 autopilot 配置项）。
+type ModePolicyDialect interface {
+	ForbidsSetMode() bool
+}
+
+// ModelPolicyDialect 为可选方言扩展接口，允许方言显式禁止旧版 session/set_model
+// （例如 Qwen 调 session/set_model 会改写本地 settings.json，固定走 set_config_option("model")）。
+type ModelPolicyDialect interface {
+	ForbidsSetModel() bool
 }
 
 // MergeDialectClientCapabilitiesMeta 将方言宣告的 ClientCapabilitiesMeta 浅合并进 caps.Meta，
@@ -231,12 +267,21 @@ func ParseChildActivityPayload(payload map[string]any) (ChildActivity, bool) {
 	if act.Line == "" && upd != nil {
 		act.Line = strings.TrimSpace(firstStringMap(upd, "summary", "output", "message", "text", "delta", "title"))
 	}
-	if errText := strings.TrimSpace(firstStringMap(payload, "error")); errText != "" {
+	if errText := extractErrorFieldText(payload["error"]); errText != "" {
 		act.IsError = true
 		if act.Line == "" {
 			act.Line = "Error: " + errText
 		} else if !strings.Contains(act.Line, errText) {
 			act.Line = act.Line + " (" + errText + ")"
+		}
+	} else if upd != nil {
+		if errText := extractErrorFieldText(upd["error"]); errText != "" {
+			act.IsError = true
+			if act.Line == "" {
+				act.Line = "Error: " + errText
+			} else if !strings.Contains(act.Line, errText) {
+				act.Line = act.Line + " (" + errText + ")"
+			}
 		}
 	}
 	if payload["isError"] == true || (upd != nil && upd["isError"] == true) {
@@ -246,9 +291,24 @@ func ParseChildActivityPayload(payload map[string]any) (ChildActivity, bool) {
 	return act, true
 }
 
+func extractErrorFieldText(raw any) string {
+	switch x := raw.(type) {
+	case string:
+		return strings.TrimSpace(x)
+	case map[string]any:
+		if msg := firstStringMap(x, "message", "detail", "details", "reason", "error"); msg != "" {
+			return msg
+		}
+		if nested, ok := x["error"]; ok {
+			return extractErrorFieldText(nested)
+		}
+	}
+	return ""
+}
+
 func isTerminalSubagentStatus(status string) bool {
 	switch strings.ToLower(strings.TrimSpace(status)) {
-	case "completed", "done", "succeeded", "success", "failed", "error", "cancelled", "canceled", "aborted":
+	case "completed", "done", "succeeded", "success", "failed", "error", "cancelled", "canceled", "aborted", "interrupted", "stopped":
 		return true
 	default:
 		return false
@@ -257,7 +317,7 @@ func isTerminalSubagentStatus(status string) bool {
 
 func isErrorSubagentStatus(status string) bool {
 	switch strings.ToLower(strings.TrimSpace(status)) {
-	case "failed", "error", "cancelled", "canceled", "aborted":
+	case "failed", "error", "cancelled", "canceled", "aborted", "interrupted", "stopped":
 		return true
 	default:
 		return false
@@ -373,232 +433,4 @@ func finitePosInt(v any) int {
 		}
 	}
 	return 0
-}
-
-var (
-	canonicalToolInputKeyMap = map[string]string{
-		"Path": "path", "AbsolutePath": "path", "TargetFile": "path", "FilePath": "path",
-		"file_path": "path", "filePath": "path", "target_file": "path", "absolute_path": "path",
-		"DirectoryPath": "path", "SearchPath": "path", "SearchDirectory": "path", "TargetDir": "path",
-		"CommandLine": "command", "Command": "command", "command_line": "command", "commandLine": "command",
-		"Cwd": "cwd", "WorkingDirectory": "cwd", "working_dir": "cwd", "workingDir": "cwd",
-		"Content": "content", "CodeContent": "content", "StartLine": "start_line", "EndLine": "end_line",
-		"TargetContent": "old_string", "target_content": "old_string",
-		"ReplacementContent": "new_string", "replacement_content": "new_string",
-		"Query": "query", "Pattern": "pattern", "Description": "description", "toolSummary": "description",
-		"Url": "url", "URL": "url",
-	}
-	canonicalToolNameMap = map[string]string{
-		"read": "read", "read_file": "read", "view_file": "read", "read_text_file": "read",
-		"get_file_contents": "read", "read_file_content": "read", "fs_read": "read",
-		"write": "write", "write_file": "write", "write_to_file": "write", "create_file": "write",
-		"write_text_file": "write", "fs_write": "write",
-		"edit": "edit", "edit_file": "edit", "replace_file_content": "edit", "multi_replace_file_content": "edit",
-		"apply_patch": "edit", "patch_file": "edit", "str_replace": "edit", "str_replace_editor": "edit",
-		"ls": "ls", "list_dir": "ls", "list_directory": "ls", "list_files": "ls", "ls_dir": "ls",
-		"glob": "glob", "find_by_name": "glob", "glob_files": "glob", "find_files": "glob", "search_files": "glob",
-		"grep": "grep", "grep_search": "grep", "ripgrep": "grep", "search_content": "grep",
-		"text_search": "grep", "search_in_files": "grep",
-		"bash": "bash", "run_command": "bash", "execute_command": "bash", "exec_command": "bash",
-		"exec": "bash", "shell": "bash", "run_shell_command": "bash", "execute_bash": "bash", "terminal": "bash",
-		"web_search": "web_search", "search_web": "web_search", "google_search": "web_search",
-		"web_fetch": "web_fetch", "read_url_content": "web_fetch", "fetch_url": "web_fetch", "http_fetch": "web_fetch",
-		"call_mcp_tool": "mcp_call", "todo_write": "todo_write", "update_steps": "todo_write", "write_todos": "todo_write",
-	}
-	acpKindToCanonicalTool = map[string]string{
-		"execute": "bash", "command": "bash", "shell": "bash", "bash": "bash", "terminal": "bash",
-		"read": "read", "edit": "edit", "write": "write", "search": "grep", "fetch": "web_fetch",
-	}
-)
-
-// NormalizeToolInput 将不同 ACP CLI 的 PascalCase/camelCase 工具入参键归一化为 Plume 规范 snake_case
-// （path/command/pattern/cwd/old_string/new_string/edits 等），保留原值字符不做 Trim，供各预设方言复用或二次扩展。
-func NormalizeToolInput(raw map[string]any) map[string]any {
-	if len(raw) == 0 {
-		return map[string]any{}
-	}
-	_, hasReplacement := raw["Replacement"]
-	out := make(map[string]any, len(raw))
-
-	for k, v := range raw {
-		if _, isMapped := canonicalToolInputKeyMap[k]; isMapped ||
-			k == "Edits" || k == "Replacement" || k == "ReplacementChunks" || k == "replacement_chunks" {
-			continue
-		}
-		if k == "Target" && hasReplacement {
-			continue
-		}
-		if k == "edits" {
-			if arr, ok := v.([]any); ok {
-				out["edits"] = normalizeToolEditSlice(arr)
-				continue
-			}
-		}
-		out[k] = v
-	}
-
-	for k, v := range raw {
-		switch {
-		case k == "Edits" || k == "ReplacementChunks" || k == "replacement_chunks":
-			if _, exists := out["edits"]; !exists {
-				if arr, ok := v.([]any); ok {
-					out["edits"] = normalizeToolEditSlice(arr)
-				} else {
-					out["edits"] = v
-				}
-			}
-		case k == "Target" && hasReplacement:
-			if _, exists := out["old_string"]; !exists {
-				out["old_string"] = v
-			}
-		case k == "Replacement":
-			if _, exists := out["new_string"]; !exists {
-				out["new_string"] = v
-			}
-		default:
-			if mapped, ok := canonicalToolInputKeyMap[k]; ok {
-				if _, exists := out[mapped]; !exists {
-					out[mapped] = v
-				}
-			}
-		}
-	}
-	return out
-}
-
-func normalizeToolEditSlice(items []any) []any {
-	mapped := make([]any, len(items))
-	for i, item := range items {
-		m, ok := item.(map[string]any)
-		if !ok {
-			mapped[i] = item
-			continue
-		}
-		entry := make(map[string]any, len(m))
-		for k, val := range m {
-			switch k {
-			case "Target":
-				if _, exists := entry["old_string"]; !exists {
-					entry["old_string"] = val
-				}
-			case "Replacement":
-				if _, exists := entry["new_string"]; !exists {
-					entry["new_string"] = val
-				}
-			default:
-				if mk, ok := canonicalToolInputKeyMap[k]; ok {
-					if _, exists := entry[mk]; !exists {
-						entry[mk] = val
-					}
-				} else {
-					entry[k] = val
-				}
-			}
-		}
-		mapped[i] = entry
-	}
-	return mapped
-}
-
-// CanonicalizeToolName 将各家 ACP CLI 的原始工具名与 kind 归一化为 Plume 基线规范工具名
-// （read/edit/write/bash/grep/glob/ls/web_fetch/web_search/todo_write/mcp__*），供 UI 分组与审批卡统一消费。
-func CanonicalizeToolName(rawName, kind string, hasExplicit bool) string {
-	trimmed := strings.TrimSpace(rawName)
-	if trimmed == "" {
-		if kindMapped, ok := acpKindToCanonicalTool[strings.ToLower(strings.TrimSpace(kind))]; ok {
-			return kindMapped
-		}
-		return "tool"
-	}
-	if stripped, ok := stripRunToolPrefix(trimmed); ok {
-		trimmed = stripped
-	}
-	lower := strings.ToLower(trimmed)
-	if mapped, ok := canonicalToolNameMap[lower]; ok {
-		return mapped
-	}
-	if strings.HasPrefix(lower, "mcp:") {
-		return "mcp__" + strings.ReplaceAll(trimmed[4:], ":", "__")
-	}
-	if strings.HasPrefix(lower, "mcp_") && !strings.HasPrefix(lower, "mcp__") && lower != "mcp_search" && lower != "mcp_call" {
-		return "mcp__" + trimmed[4:]
-	}
-	kindLower := strings.ToLower(strings.TrimSpace(kind))
-	if kindMapped, ok := acpKindToCanonicalTool[kindLower]; ok && !hasExplicit && (hasUnicodeSpace(trimmed) || lower == kindLower) {
-		return kindMapped
-	}
-	return trimmed
-}
-
-// InferToolCallName 从 ToolCall 的显式名称、_meta.toolName 或标题/类型推断原始工具名并标明是否显式声明。
-func InferToolCallName(tc *ToolCall) (string, bool) {
-	if tc == nil {
-		return "", false
-	}
-	if s := strings.TrimSpace(tc.Name); s != "" {
-		return s, true
-	}
-	if len(tc.Meta) > 0 {
-		for _, k := range []string{"toolName", "name"} {
-			if s, ok := tc.Meta[k].(string); ok && strings.TrimSpace(s) != "" {
-				return strings.TrimSpace(s), true
-			}
-		}
-		if agy, ok := tc.Meta["antigravity"].(map[string]any); ok {
-			if s, ok := agy["toolName"].(string); ok && strings.TrimSpace(s) != "" {
-				return strings.TrimSpace(s), true
-			}
-		}
-	}
-	if s := strings.TrimSpace(tc.Title); s != "" {
-		return s, false
-	}
-	if s := strings.TrimSpace(tc.Kind); s != "" {
-		return s, false
-	}
-	return "", false
-}
-
-// CanonicalToolCallName 综合 ToolCall 与可选 PermissionSubject 返回 Plume 规范工具名。
-func CanonicalToolCallName(tc *ToolCall, subject *PermissionSubject) string {
-	rawName, hasExplicit := InferToolCallName(tc)
-	kind := ""
-	if tc != nil {
-		kind = tc.Kind
-	}
-	if kind == "" && subject != nil && subject.Type == PermissionSubjectCommand {
-		kind = "execute"
-	}
-	if rawName == "" && subject != nil && subject.Type == PermissionSubjectCommand {
-		return "bash"
-	}
-	return CanonicalizeToolName(rawName, kind, hasExplicit)
-}
-
-func stripRunToolPrefix(raw string) (string, bool) {
-	trimmed := strings.TrimSpace(raw)
-	lower := strings.ToLower(trimmed)
-	var rest string
-	switch {
-	case strings.HasPrefix(lower, "running "):
-		rest = strings.TrimSpace(trimmed[len("running "):])
-	case strings.HasPrefix(lower, "run "):
-		rest = strings.TrimSpace(trimmed[len("run "):])
-	default:
-		return trimmed, false
-	}
-	rest = strings.TrimSuffix(rest, "?")
-	if rest == "" || hasUnicodeSpace(rest) {
-		return trimmed, false
-	}
-	return rest, true
-}
-
-func hasUnicodeSpace(s string) bool {
-	for _, r := range s {
-		if unicode.IsSpace(r) {
-			return true
-		}
-	}
-	return false
 }

@@ -1,5 +1,5 @@
-// session.go 实现 ACP 能力驱动建联状态机（预注册回放防污染 + 非终端自动认证重试 + resume -> load -> new）、
-// 会话级生命周期 RPC、mode->model->thinking 有序配置更新、三档 MCP 装配与零凭据指纹复用。
+// session.go 实现 ACP 能力驱动建联状态机（预注册回放防污染 + 白名单非终端自动认证重试 + 瞬态保护 resume/load -> new）、
+// mode->model->thinking 有序配置更新（含异步推送合并与切模型后失效思考档位重算）及三档 MCP 装配。
 package acpkit
 
 import (
@@ -29,13 +29,14 @@ const (
 
 // MCPBuildOptions 描述按协议版本与对端能力构造 session/new|resume|load|fork mcpServers 载荷的输入。
 type MCPBuildOptions struct {
-	WireVersion    int
-	SupportsHTTP   bool
-	SupportsACP    bool
-	SupportsStdio  bool
-	Servers        []pluginapi.EngineMCPServer
-	SelfExecutable string
-	Router         *MCPBridgeRouter // 可选：命中 Tier 2（MCP-over-ACP）时自动注册唯一 serverId
+	WireVersion                int
+	SupportsHTTP               bool
+	AcceptsUnadvertisedHTTPMCP bool // 允许已核验方言（如 Antigravity）在未显式宣告 http 能力时仍走 Tier 1 HTTP MCP
+	SupportsACP                bool
+	SupportsStdio              bool
+	Servers                    []pluginapi.EngineMCPServer
+	SelfExecutable             string
+	Router                     *MCPBridgeRouter // 可选：命中 Tier 2（MCP-over-ACP）时自动注册唯一 serverId
 }
 
 // MCPBuildResult 汇总三档 MCP 协商结果、可直接序列化发送的线格式列表与已注册 serverId。
@@ -81,6 +82,26 @@ type MCPWireStdioServer struct {
 	Env     []MCPWireEnvVar `json:"env"`
 }
 
+// PersistedSessionState 描述持久化在 session_store 中的 ACP 会话绑定状态（严禁含明文令牌）。
+type PersistedSessionState struct {
+	EngineID                  string   `json:"engineId,omitempty"`
+	LaunchConfigFingerprint   string   `json:"launchConfigFingerprint,omitempty"`
+	NativeSessionID           string   `json:"nativeSessionId"`
+	CanonicalCWD              string   `json:"canonicalCwd"`
+	AdditionalDirectories     []string `json:"additionalDirectories,omitempty"`
+	Poisoned                  bool     `json:"poisoned,omitempty"`
+	ModelID                   string   `json:"modelId,omitempty"`
+	SupportsPlanMode          bool     `json:"supportsPlanMode,omitempty"`
+	BriefingDelivered         bool     `json:"briefingDelivered,omitempty"`
+	SystemPromptHash          string   `json:"systemPromptHash,omitempty"`
+	PeakContextTokens         int      `json:"peakContextTokens,omitempty"`
+	PendingCompactionReinject bool     `json:"pendingCompactionReinject,omitempty"`
+	MCPFingerprint            string   `json:"mcpFingerprint,omitempty"`
+	MCPServerKeys             []string `json:"mcpServerKeys,omitempty"`
+	CompletedTurns            int      `json:"completedTurns,omitempty"`
+	UpdatedAt                 int64    `json:"updatedAt,omitempty"`
+}
+
 // EstablishSessionInput 描述建立或恢复远端 ACP 会话的策略输入。
 type EstablishSessionInput struct {
 	EngineID                  string
@@ -99,8 +120,9 @@ type EstablishSessionInput struct {
 	ReplayFrom                *ReplayFrom
 	Dialect                   Dialect
 	Timeout                   time.Duration
-	AuthMethodID              string // 可选：指定协议内非 terminal 认证方式 ID（空则选取首个非 terminal 方式）
+	AuthMethodID              string // 可选：指定协议内非 terminal/env_var 认证方式 ID（空则按白名单选取首个 agent 方式）
 	AuthenticateBeforeSession bool   // 是否在首次建连/恢复前主动执行一次非 terminal 协议登录
+	DisableAutoAuthenticate   bool   // 设为 true 时禁用自动 auth/login 或 authenticate 重试
 	IsFatalAuthErr            func(error) bool
 	// OnBeforeRecovery 在发出 session/resume 或 session/load 之前被调用，
 	// 供调用方预注册 nativeSessionID 并将阶段切至 replaying，返回的函数在恢复返回后立即切回 live。
@@ -117,113 +139,14 @@ type EstablishSessionResult struct {
 	AppliedServers []MCPServer
 }
 
-// SessionNew 创建新的远端 ACP 会话。
-func (c *Connection) SessionNew(ctx context.Context, params SessionNewParams, timeout time.Duration) (SessionNewResult, error) {
-	body, err := EncodeSessionNewRequest(c.Codec(), c.agentCapabilities(), params)
-	if err != nil {
-		return SessionNewResult{}, err
-	}
-	return c.callSessionResult(ctx, "session/new", body, timeout)
-}
-
-// SessionResume 恢复已有远端 ACP 会话（支持 v2 replayFrom 与 additionalDirectories）。
-func (c *Connection) SessionResume(ctx context.Context, params SessionResumeParams, timeout time.Duration) (SessionNewResult, error) {
-	body, err := EncodeSessionResumeRequest(c.Codec(), c.agentCapabilities(), "session/resume", params)
-	if err != nil {
-		return SessionNewResult{}, err
-	}
-	return c.callSessionResult(ctx, "session/resume", body, timeout)
-}
-
-// SessionLoad 加载已有远端 ACP 会话历史（v1 能力驱动回退路径）。
-func (c *Connection) SessionLoad(ctx context.Context, params SessionResumeParams, timeout time.Duration) (SessionNewResult, error) {
-	body, err := EncodeSessionResumeRequest(c.Codec(), c.agentCapabilities(), "session/load", params)
-	if err != nil {
-		return SessionNewResult{}, err
-	}
-	return c.callSessionResult(ctx, "session/load", body, timeout)
-}
-
-// SessionFork 从指定远端会话分叉新会话。
-func (c *Connection) SessionFork(ctx context.Context, params SessionForkRequest, timeout time.Duration) (SessionNewResult, error) {
-	body, err := EncodeSessionForkRequest(c.Codec(), c.agentCapabilities(), params)
-	if err != nil {
-		return SessionNewResult{}, err
-	}
-	return c.callSessionResult(ctx, "session/fork", body, timeout)
-}
-
-// SessionList 按协商能力枚举远端持久会话列表。
-func (c *Connection) SessionList(ctx context.Context, params SessionListParams, timeout time.Duration) (SessionListResult, error) {
-	raw, err := c.rpc.Request(ctx, "session/list", EncodeSessionListRequest(params), timeout)
-	if err != nil {
-		return SessionListResult{}, err
-	}
-	return DecodeSessionListResponse(raw)
-}
-
-// SessionClose 显式关闭指定远端会话。
-func (c *Connection) SessionClose(ctx context.Context, sessionID string, timeout time.Duration) error {
-	body, err := EncodeSessionCloseRequest(sessionID, nil)
-	if err != nil {
-		return err
-	}
-	_, err = c.rpc.Request(ctx, "session/close", body, timeout)
-	return err
-}
-
-// SessionDelete 显式删除指定远端会话。
-func (c *Connection) SessionDelete(ctx context.Context, sessionID string, timeout time.Duration) error {
-	body, err := EncodeSessionDeleteRequest(sessionID, nil)
-	if err != nil {
-		return err
-	}
-	_, err = c.rpc.Request(ctx, "session/delete", body, timeout)
-	return err
-}
-
-// SessionSetMode 设置远端会话模式（兼容 v1 session/set_mode）。
-func (c *Connection) SessionSetMode(ctx context.Context, sessionID, modeID string, timeout time.Duration) error {
-	_, err := c.rpc.Request(ctx, "session/set_mode", map[string]any{
-		"sessionId": strings.TrimSpace(sessionID),
-		"modeId":    strings.TrimSpace(modeID),
-	}, timeout)
-	return err
-}
-
-// SessionSetConfigOption 经 WireCodec 设置单个会话配置项（同时支持 select/id 与 boolean）并返回最新配置快照。
-func (c *Connection) SessionSetConfigOption(ctx context.Context, sessionID string, opt ConfigOptionSetValue, timeout time.Duration) ([]ConfigOption, error) {
-	body, err := EncodeSetConfigOptionRequest(c.Codec(), sessionID, opt)
-	if err != nil {
-		return nil, err
-	}
-	raw, err := c.rpc.Request(ctx, "session/set_config_option", body, timeout)
-	if err != nil {
-		return nil, err
-	}
-	return DecodeSetConfigOptionResponse(raw)
-}
-
-// SessionSetModel 仅在已核验方言显式允许（SupportsLegacySetModel）时调用旧版 session/set_model。
-func (c *Connection) SessionSetModel(ctx context.Context, sessionID, modelID string, timeout time.Duration) error {
-	if !c.dialect.SupportsLegacySetModel(c.InitResult()) {
-		return fmt.Errorf("acpkit: dialect %q does not permit legacy session/set_model", c.dialect.Name())
-	}
-	_, err := c.rpc.Request(ctx, "session/set_model", map[string]any{
-		"sessionId": strings.TrimSpace(sessionID),
-		"modelId":   strings.TrimSpace(modelID),
-	}, timeout)
-	return err
-}
-
 // BuildMCPServerConfigs 按「1. Direct HTTP -> 2. MCP-over-ACP -> 3. 纯 Go Stdio Bridge」优先级生成 mcpServers 线格式。
-// v1 协议下 stdio 为所有 Agent 必选基础传输；v2 协议下仅在对端显式宣告 SupportsStdio 时启用 Tier 3。
+// 支持 AcceptsUnadvertisedHTTPMCP 供已核验方言（如 Antigravity）在未宣告 http 能力时仍走 HTTP 而不退化 Stdio。
 func BuildMCPServerConfigs(opts MCPBuildOptions) (MCPBuildResult, error) {
 	servers := filterValidMCPServers(opts.Servers)
 	if len(servers) == 0 {
 		return MCPBuildResult{Tier: MCPTierNone, WireServers: []any{}}, nil
 	}
-	if opts.SupportsHTTP {
+	if opts.SupportsHTTP || opts.AcceptsUnadvertisedHTTPMCP {
 		wire := make([]any, 0, len(servers))
 		for _, srv := range servers {
 			wire = append(wire, MCPWireHTTPServer{Type: "http", Name: srv.Name, URL: srv.URL, Headers: buildSortedMCPHeaders(srv.Headers)})
@@ -321,7 +244,7 @@ func buildMCPStdioBridgeEnv(srv pluginapi.EngineMCPServer) []MCPWireEnvVar {
 	return append(env, MCPWireEnvVar{Name: enginekit.EnvMCPBridgeURL, Value: srv.URL})
 }
 
-// BuildSessionMCPServers 按对端协商能力（1. Direct HTTP -> 2. MCP-over-ACP -> 3. 纯 Go Stdio Bridge）
+// BuildSessionMCPServers 按对端协商能力与方言 MCPPolicyDialect（AcceptsUnadvertisedHTTPMCP）
 // 构造领域 []MCPServer 并自动向 conn.MCPBridge() 注册 Tier 2 serverId。
 func BuildSessionMCPServers(
 	conn *Connection,
@@ -332,14 +255,19 @@ func BuildSessionMCPServers(
 		return []MCPServer{}, MCPBuildResult{Tier: MCPTierNone, WireServers: []any{}}, nil
 	}
 	mcpCaps := conn.MCPCapabilities()
+	acceptsUnadvertisedHTTP := false
+	if mp, ok := conn.Dialect().(MCPPolicyDialect); ok && mp != nil {
+		acceptsUnadvertisedHTTP = mp.AcceptsUnadvertisedHTTPMCP()
+	}
 	buildRes, err := BuildMCPServerConfigs(MCPBuildOptions{
-		WireVersion:    conn.ProtocolVersion(),
-		SupportsHTTP:   mcpCaps.HTTP,
-		SupportsACP:    mcpCaps.ACP,
-		SupportsStdio:  mcpCaps.Stdio,
-		Servers:        servers,
-		SelfExecutable: selfExecutable,
-		Router:         conn.MCPBridge(),
+		WireVersion:                conn.ProtocolVersion(),
+		SupportsHTTP:               mcpCaps.HTTP,
+		AcceptsUnadvertisedHTTPMCP: acceptsUnadvertisedHTTP,
+		SupportsACP:                mcpCaps.ACP,
+		SupportsStdio:              mcpCaps.Stdio,
+		Servers:                    servers,
+		SelfExecutable:             selfExecutable,
+		Router:                     conn.MCPBridge(),
 	})
 	if err != nil {
 		return nil, MCPBuildResult{}, err
@@ -366,12 +294,17 @@ func BuildSessionMCPServers(
 	return domain, buildRes, nil
 }
 
-// EstablishSession 按能力驱动（SelectSessionRecoveryMethods）与 MCP 复用规则执行 resume -> load -> new 状态机；
-// 支持显式配置或在收到 -32000 认证错误时对非 terminal 认证方式自动调用一次 AuthLogin 重试，
-// 并在任何失败路径统一回收本轮新注册的 Tier 2 MCP serverId。
+// EstablishSession 按能力驱动与瞬态保护策略执行 resume -> load -> new 状态机：
+//   - 严格过滤 * / ? 非法 AdditionalDirectories；
+//   - 自动认证重试 4 道防线：禁用方言开关 + 白名单仅放行非 terminal/env_var 的 agent + 过滤非认证 -32000；
+//   - 恢复失败仅在确认会话无效/不存在/跨目录不兼容（ErrCatSessionInvalid / -32601 / -32602）时回落 session/new，
+//     超时 / session_busy / 断连保留原 NativeSessionID 不清空历史。
 func EstablishSession(ctx context.Context, conn *Connection, in EstablishSessionInput) (EstablishSessionResult, error) {
 	if conn == nil {
 		return EstablishSessionResult{}, errors.New("acpkit.EstablishSession requires non-nil Connection")
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	mcpServers := in.MCPServers
 	var mcpTier MCPTransportTier
@@ -393,7 +326,7 @@ func EstablishSession(ctx context.Context, conn *Connection, in EstablishSession
 
 	var extraDirs []string
 	if conn.SupportsAdditionalDirectories() && len(in.AdditionalDirectories) > 0 {
-		extraDirs = append([]string(nil), in.AdditionalDirectories...)
+		extraDirs = NormalizeAdditionalDirectories(in.AdditionalDirectories)
 	}
 
 	canonicalCWD := enginekit.CanonicalizeWorkspacePath(in.CWD)
@@ -407,10 +340,16 @@ func EstablishSession(ctx context.Context, conn *Connection, in EstablishSession
 	if dialect == nil {
 		dialect = conn.Dialect()
 	}
+	disableAutoAuth := in.DisableAutoAuthenticate
+	if !disableAutoAuth {
+		if ap, ok := dialect.(AuthPolicyDialect); ok && ap != nil && ap.DisableAutoAuthenticate() {
+			disableAutoAuth = true
+		}
+	}
 
 	authAttempted := false
 	runAuthOnce := func(triggerErr error) (bool, error) {
-		if authAttempted {
+		if disableAutoAuth || authAttempted {
 			return false, triggerErr
 		}
 		authAttempted = true
@@ -426,7 +365,7 @@ func EstablishSession(ctx context.Context, conn *Connection, in EstablishSession
 				return false, triggerErr
 			}
 			if strings.TrimSpace(in.AuthMethodID) != "" {
-				return false, fmt.Errorf("acpkit: requested auth method %q not advertised by agent", in.AuthMethodID)
+				return false, fmt.Errorf("acpkit: requested auth method %q not advertised or not eligible for protocol login", in.AuthMethodID)
 			}
 			return false, nil
 		}
@@ -436,7 +375,7 @@ func EstablishSession(ctx context.Context, conn *Connection, in EstablishSession
 		return true, nil
 	}
 
-	if in.AuthenticateBeforeSession {
+	if in.AuthenticateBeforeSession && !disableAutoAuth {
 		if _, err := runAuthOnce(nil); err != nil {
 			cleanupMCP()
 			return EstablishSessionResult{}, err
@@ -444,7 +383,7 @@ func EstablishSession(ctx context.Context, conn *Connection, in EstablishSession
 	}
 
 	for {
-		res, action, authRetryErr, err := establishSessionOnce(ctx, conn, in, canReuse, extraDirs, mcpServers)
+		res, action, authRetryErr, err := establishSessionOnce(ctx, conn, in, dialect, canReuse, extraDirs, mcpServers)
 		if err == nil {
 			return EstablishSessionResult{
 				Session:        res,
@@ -455,7 +394,7 @@ func EstablishSession(ctx context.Context, conn *Connection, in EstablishSession
 				AppliedServers: mcpServers,
 			}, nil
 		}
-		if authRetryErr != nil && !authAttempted && ctx.Err() == nil {
+		if authRetryErr != nil && !disableAutoAuth && !authAttempted && ctx.Err() == nil {
 			retried, authErr := runAuthOnce(authRetryErr)
 			if authErr != nil {
 				cleanupMCP()
@@ -474,6 +413,7 @@ func establishSessionOnce(
 	ctx context.Context,
 	conn *Connection,
 	in EstablishSessionInput,
+	dialect Dialect,
 	canReuse bool,
 	extraDirs []string,
 	mcpServers []MCPServer,
@@ -490,18 +430,23 @@ func establishSessionOnce(
 			Meta:                  in.Meta,
 		}
 		for _, method := range SelectSessionRecoveryMethods(conn.agentCapabilities()) {
-			var finishReplay func()
-			if in.OnBeforeRecovery != nil {
-				finishReplay = in.OnBeforeRecovery(prevID)
-			}
-			if method == "session/resume" {
-				res, err = conn.SessionResume(ctx, resumeParams, in.Timeout)
-			} else {
-				res, err = conn.SessionLoad(ctx, resumeParams, in.Timeout)
-			}
-			if finishReplay != nil {
-				finishReplay()
-			}
+			res, err = invokeSessionOpWithBusyRetry(ctx, conn, func() (SessionNewResult, error) {
+				var finishReplay func()
+				if in.OnBeforeRecovery != nil {
+					finishReplay = in.OnBeforeRecovery(prevID)
+				}
+				var callRes SessionNewResult
+				var callErr error
+				if method == "session/resume" {
+					callRes, callErr = conn.SessionResume(ctx, resumeParams, in.Timeout)
+				} else {
+					callRes, callErr = conn.SessionLoad(ctx, resumeParams, in.Timeout)
+				}
+				if finishReplay != nil {
+					finishReplay()
+				}
+				return callRes, callErr
+			})
 			if err == nil {
 				if res.SessionID == "" {
 					res.SessionID = prevID
@@ -511,24 +456,30 @@ func establishSessionOnce(
 				}
 				return res, "loaded", nil, nil
 			}
-			if isAuthRequiredError(err) {
+			if isAuthRequiredError(err, dialect) {
 				return SessionNewResult{}, "", err, err
 			}
 			if ctx.Err() != nil || (in.IsFatalAuthErr != nil && in.IsFatalAuthErr(err)) {
 				return SessionNewResult{}, "", nil, err
 			}
+			if !shouldFallbackToNewSession(err, dialect) {
+				// 瞬态恢复保护：超时、session_busy、断连等非会话失效错误严禁回落 session/new 清空原历史。
+				return SessionNewResult{}, "", nil, err
+			}
 		}
 	}
 
-	res, err = conn.SessionNew(ctx, SessionNewParams{
-		CWD:                   in.CWD,
-		AdditionalDirectories: extraDirs,
-		MCPServers:            mcpServers,
-		SystemPrompt:          in.SystemPrompt,
-		Meta:                  in.Meta,
-	}, in.Timeout)
+	res, err = invokeSessionOpWithBusyRetry(ctx, conn, func() (SessionNewResult, error) {
+		return conn.SessionNew(ctx, SessionNewParams{
+			CWD:                   in.CWD,
+			AdditionalDirectories: extraDirs,
+			MCPServers:            mcpServers,
+			SystemPrompt:          in.SystemPrompt,
+			Meta:                  in.Meta,
+		}, in.Timeout)
+	})
 	if err != nil {
-		if isAuthRequiredError(err) {
+		if isAuthRequiredError(err, dialect) {
 			return SessionNewResult{}, "", err, err
 		}
 		return SessionNewResult{}, "", nil, err
@@ -536,9 +487,53 @@ func establishSessionOnce(
 	return res, "created", nil, nil
 }
 
-func isAuthRequiredError(err error) bool {
+func invokeSessionOpWithBusyRetry(ctx context.Context, conn *Connection, fn func() (SessionNewResult, error)) (SessionNewResult, error) {
+	for attempt := 0; ; attempt++ {
+		res, err := fn()
+		if err == nil || ctx.Err() != nil || conn.IsClosed() {
+			return res, err
+		}
+		if attempt >= sessionBusyMaxRetries || !IsSessionBusyError(err) {
+			return res, err
+		}
+		if !waitBackoffContext(ctx, sessionBusyRetryDelays[attempt]) {
+			return SessionNewResult{}, ctx.Err()
+		}
+	}
+}
+
+func shouldFallbackToNewSession(err error, dialect Dialect) bool {
+	if err == nil {
+		return false
+	}
 	var rpcErr *RPCError
-	return errors.As(err, &rpcErr) && rpcErr.Code == JSONRPCAuthRequired
+	rpcCode := 0
+	if errors.As(err, &rpcErr) {
+		rpcCode = rpcErr.Code
+	}
+	if rpcCode == JSONRPCMethodNotFound || rpcCode == JSONRPCInvalidParams {
+		return true
+	}
+	return ClassifyErrorWithDialect(err, rpcCode, dialect) == ErrCatSessionInvalid
+}
+
+func isAuthRequiredError(err error, dialect Dialect) bool {
+	if err == nil {
+		return false
+	}
+	if ap, ok := dialect.(AuthPolicyDialect); ok && ap != nil {
+		if isAuth, decided := ap.IsAuthRequiredError(err); decided {
+			return isAuth
+		}
+	}
+	var rpcErr *RPCError
+	if !errors.As(err, &rpcErr) {
+		return false
+	}
+	if rpcErr.Code != JSONRPCAuthRequired {
+		return false
+	}
+	return ClassifyErrorWithDialect(err, rpcErr.Code, dialect) == ErrCatAuthRequired
 }
 
 func selectNonTerminalAuthMethod(initRes *InitializeResult, preferredID string) (method AuthMethod, found bool, terminalOnly bool) {
@@ -552,6 +547,9 @@ func selectNonTerminalAuthMethod(initRes *InitializeResult, preferredID string) 
 				if m.IsTerminal() {
 					return AuthMethod{}, false, true
 				}
+				if !m.IsAutoLoginEligible() {
+					return AuthMethod{}, false, false
+				}
 				return m, true, false
 			}
 		}
@@ -563,39 +561,9 @@ func selectNonTerminalAuthMethod(initRes *InitializeResult, preferredID string) 
 			sawTerminal = true
 			continue
 		}
-		if strings.TrimSpace(m.MethodID) != "" {
+		if m.IsAutoLoginEligible() {
 			return m, true, false
 		}
 	}
 	return AuthMethod{}, false, sawTerminal
-}
-
-// ApplyConfigOptionsOrdered 复用 PlanOrderedConfigUpdates 按 mode -> model -> thinking -> other 确定性顺序下发配置项，
-// 若前序变更已级联使目标项等于目标值则自动跳过冗余请求（同时支持 select/id 与 boolean 配置项）。
-func (c *Connection) ApplyConfigOptionsOrdered(
-	ctx context.Context,
-	sessionID string,
-	updates []ConfigOptionSetValue,
-	current []ConfigOption,
-	timeout time.Duration,
-) ([]ConfigOption, error) {
-	if len(updates) == 0 {
-		return current, nil
-	}
-	latest := append([]ConfigOption(nil), current...)
-	planned := PlanOrderedConfigUpdates(latest, updates)
-	for _, upd := range planned {
-		// 每次前序更新可能级联修改其他选项，逐项再次比对 latest 跳过冗余下发。
-		if len(PlanOrderedConfigUpdates(latest, []ConfigOptionSetValue{upd})) == 0 {
-			continue
-		}
-		next, err := c.SessionSetConfigOption(ctx, sessionID, upd, timeout)
-		if err != nil {
-			return latest, err
-		}
-		if len(next) > 0 {
-			latest = next
-		}
-	}
-	return latest, nil
 }

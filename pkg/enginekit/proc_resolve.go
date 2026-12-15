@@ -162,12 +162,22 @@ func collectResolveDirs(goos string, inWSL bool, env map[string]string, hints []
 			addDir(d)
 		}
 	}
-	// 追加常规跨平台用户安装目录兜底，覆盖非登录桌面进程 PATH 偏短的情况。
+	// 追加常规跨平台用户安装与包管理器目录兜底，覆盖非登录桌面进程 PATH 偏短的情况。
 	if home := resolveHomeDirForOS(goos, env); home != "" {
-		addDir(filepath.Join(home, ".local", "bin"))
-		addDir(filepath.Join(home, "bin"))
+		addDir(joinDirForOS(home, isWin, ".local", "bin"))
+		addDir(joinDirForOS(home, isWin, "bin"))
+		addDir(joinDirForOS(home, isWin, ".bun", "bin"))
+		addDir(joinDirForOS(home, isWin, ".volta", "bin"))
 	}
-	if !isWin {
+	if isWin {
+		// Windows 全局 npm（gemini.cmd / qwen.cmd）与 pnpm 默认安装目录兜底。
+		if appData := normalizeSearchDir(envGetCaseAware(env, "APPDATA", true), true); appData != "" {
+			addDir(joinDirForOS(appData, true, "npm"))
+		}
+		if localAppData := normalizeSearchDir(envGetCaseAware(env, "LOCALAPPDATA", true), true); localAppData != "" {
+			addDir(joinDirForOS(localAppData, true, "pnpm"))
+		}
+	} else {
 		if goos == "darwin" {
 			addDir("/opt/homebrew/bin")
 		}
@@ -212,7 +222,7 @@ func expandBinarySearchHint(h BinarySearchHint, goos string, env map[string]stri
 func validateBinarySearchHint(h BinarySearchHint) error {
 	switch h.Root {
 	case SearchHintRootHome, SearchHintRootPath, SearchHintRootApplications,
-		SearchHintRootLocalAppData, SearchHintRootProgramFiles, SearchHintRootOpt, SearchHintRootUsrLocal:
+		SearchHintRootAppData, SearchHintRootLocalAppData, SearchHintRootProgramFiles, SearchHintRootOpt, SearchHintRootUsrLocal:
 	default:
 		return fmt.Errorf("enginekit: unsupported searchHint root %q", h.Root)
 	}
@@ -263,6 +273,10 @@ func resolveHintRoots(root, goos string, env map[string]string) []string {
 	case SearchHintRootApplications:
 		if goos == "darwin" {
 			return []string{"/Applications"}
+		}
+	case SearchHintRootAppData:
+		if v := normalizeSearchDir(envGetCaseAware(env, "APPDATA", true), true); v != "" {
+			return []string{v}
 		}
 	case SearchHintRootLocalAppData:
 		if v := normalizeSearchDir(envGetCaseAware(env, "LOCALAPPDATA", true), true); v != "" {
@@ -482,7 +496,11 @@ func normalizeSearchDir(raw string, isWin bool) string {
 		if !isWindowsDrivePath(trimmed) && !isUNCPath(trimmed) {
 			return ""
 		}
-		return filepath.Clean(trimmed)
+		cleaned := filepath.Clean(trimmed)
+		if runtime.GOOS != "windows" {
+			return strings.ReplaceAll(cleaned, "/", `\`)
+		}
+		return cleaned
 	}
 	if !strings.HasPrefix(trimmed, "/") {
 		return ""
@@ -542,93 +560,15 @@ func isExistingDir(p string) bool {
 	return err == nil && info.IsDir()
 }
 
-// compareNaturalVersionDesc 按自然版本号降序比较目录名（v0.10.2 > v0.9.9，正式版 > 预发布版）。
-func compareNaturalVersionDesc(a, b string) int {
-	aNorm, aVer := normalizeVersionCandidate(a)
-	bNorm, bVer := normalizeVersionCandidate(b)
-	if aVer != bVer {
-		if aVer {
-			return -1
-		}
-		return 1
+func joinDirForOS(base string, isWin bool, elem ...string) string {
+	if isWin && runtime.GOOS != "windows" {
+		parts := make([]string, 0, 1+len(elem))
+		parts = append(parts, strings.TrimRight(base, `\/`))
+		parts = append(parts, elem...)
+		return strings.Join(parts, `\`)
 	}
-	if aVer {
-		aMain, aPre, aHasPre := strings.Cut(aNorm, "-")
-		bMain, bPre, bHasPre := strings.Cut(bNorm, "-")
-		if c := compareNaturalChunksDesc(aMain, bMain); c != 0 {
-			return c
-		}
-		if aHasPre != bHasPre {
-			if !aHasPre {
-				return -1
-			}
-			return 1
-		}
-		if aHasPre {
-			if c := compareNaturalChunksDesc(aPre, bPre); c != 0 {
-				return c
-			}
-		}
-	} else if c := compareNaturalChunksDesc(a, b); c != 0 {
-		return c
-	}
-	return strings.Compare(b, a)
+	parts := make([]string, 0, 1+len(elem))
+	parts = append(parts, base)
+	parts = append(parts, elem...)
+	return filepath.Join(parts...)
 }
-
-func normalizeVersionCandidate(s string) (string, bool) {
-	if len(s) >= 2 && (s[0] == 'v' || s[0] == 'V') && isASCIIDigit(s[1]) {
-		return s[1:], true
-	}
-	if len(s) >= 1 && isASCIIDigit(s[0]) {
-		return s, true
-	}
-	return s, false
-}
-
-func compareNaturalChunksDesc(a, b string) int {
-	ia, ib := 0, 0
-	for ia < len(a) && ib < len(b) {
-		da, db := isASCIIDigit(a[ia]), isASCIIDigit(b[ib])
-		if da && db {
-			naStart, nbStart := ia, ib
-			for ia < len(a) && isASCIIDigit(a[ia]) {
-				ia++
-			}
-			for ib < len(b) && isASCIIDigit(b[ib]) {
-				ib++
-			}
-			na := strings.TrimLeft(a[naStart:ia], "0")
-			nb := strings.TrimLeft(b[nbStart:ib], "0")
-			if len(na) != len(nb) {
-				if len(na) > len(nb) {
-					return -1
-				}
-				return 1
-			}
-			if na != nb {
-				if na > nb {
-					return -1
-				}
-				return 1
-			}
-			continue
-		}
-		if a[ia] != b[ib] {
-			if a[ia] > b[ib] {
-				return -1
-			}
-			return 1
-		}
-		ia++
-		ib++
-	}
-	if len(a)-ia != len(b)-ib {
-		if len(a)-ia > len(b)-ib {
-			return -1
-		}
-		return 1
-	}
-	return 0
-}
-
-func isASCIIDigit(c byte) bool { return c >= '0' && c <= '9' }

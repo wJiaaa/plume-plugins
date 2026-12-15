@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
+	"sort"
 	"strings"
 	"sync"
 
@@ -30,6 +32,7 @@ type SessionKV interface {
 type SessionBindingStore[T any] struct {
 	key           string
 	onInvalidated func(sessionID string)
+	onEvicted     func(sessionID string, prev T, hadPrev bool)
 
 	mu    sync.RWMutex
 	cache map[string]T
@@ -43,6 +46,23 @@ func NewSessionBindingStore[T any](key string, onInvalidated func(sessionID stri
 		onInvalidated: onInvalidated,
 		cache:         make(map[string]T),
 	}
+}
+
+// SetOnEvicted 注册在缓存驱逐前取出旧记录并回调的处理器（供删会话时拿到旧 NativeSessionID 异步执行 session/close）。
+// 单会话清理触发 fn(sid, prev, hadPrev)；全量清理按 key 排序逐条触发 fn(k, prev, true)。
+func (s *SessionBindingStore[T]) SetOnEvicted(fn func(sessionID string, prev T, hadPrev bool)) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.onEvicted = fn
+	s.mu.Unlock()
+}
+
+// WithOnEvicted 以链式风格注册带旧记录参数的驱逐回调并返回当前存储器。
+func (s *SessionBindingStore[T]) WithOnEvicted(fn func(sessionID string, prev T, hadPrev bool)) *SessionBindingStore[T] {
+	s.SetOnEvicted(fn)
+	return s
 }
 
 // Key 返回该存储器对应的 session_store 键名。
@@ -193,16 +213,44 @@ func (s *SessionBindingStore[T]) HandleStateSync(body pluginapi.StateSyncBody) (
 }
 
 func (s *SessionBindingStore[T]) evictAndNotify(sid string) {
+	var (
+		prev      T
+		hadPrev   bool
+		allPrev   map[string]T
+		evictFn   func(sessionID string, prev T, hadPrev bool)
+		invalidFn func(sessionID string)
+	)
 	s.mu.Lock()
 	if sid == "" {
+		if len(s.cache) > 0 && s.onEvicted != nil {
+			allPrev = maps.Clone(s.cache)
+		}
 		clear(s.cache)
 	} else {
+		prev, hadPrev = s.cache[sid]
 		delete(s.cache, sid)
 	}
-	fn := s.onInvalidated
+	evictFn = s.onEvicted
+	invalidFn = s.onInvalidated
 	s.mu.Unlock()
 
-	if fn != nil {
-		fn(sid)
+	if evictFn != nil {
+		if sid == "" {
+			if len(allPrev) > 0 {
+				keys := make([]string, 0, len(allPrev))
+				for k := range allPrev {
+					keys = append(keys, k)
+				}
+				sort.Strings(keys)
+				for _, k := range keys {
+					evictFn(k, allPrev[k], true)
+				}
+			}
+		} else {
+			evictFn(sid, prev, hadPrev)
+		}
+	}
+	if invalidFn != nil {
+		invalidFn(sid)
 	}
 }

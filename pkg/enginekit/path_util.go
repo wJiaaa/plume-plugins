@@ -183,3 +183,94 @@ func evalSymlinksWithAncestor(absPath string) string {
 		}
 	}
 }
+
+// compareNaturalVersionDesc 按自然版本号降序比较目录名（v0.10.2 > v0.9.9，正式版 > 预发布版）。
+func compareNaturalVersionDesc(a, b string) int {
+	aNorm, aVer := normalizeVersionCandidate(a)
+	bNorm, bVer := normalizeVersionCandidate(b)
+	if aVer != bVer {
+		if aVer {
+			return -1
+		}
+		return 1
+	}
+	if aVer {
+		aMain, aPre, aHasPre := strings.Cut(aNorm, "-")
+		bMain, bPre, bHasPre := strings.Cut(bNorm, "-")
+		if c := compareNaturalChunksDesc(aMain, bMain); c != 0 {
+			return c
+		}
+		if aHasPre != bHasPre {
+			if !aHasPre {
+				return -1
+			}
+			return 1
+		}
+		if aHasPre {
+			if c := compareNaturalChunksDesc(aPre, bPre); c != 0 {
+				return c
+			}
+		}
+	} else if c := compareNaturalChunksDesc(a, b); c != 0 {
+		return c
+	}
+	return strings.Compare(b, a)
+}
+
+func normalizeVersionCandidate(s string) (string, bool) {
+	if len(s) >= 2 && (s[0] == 'v' || s[0] == 'V') && isASCIIDigit(s[1]) {
+		return s[1:], true
+	}
+	if len(s) >= 1 && isASCIIDigit(s[0]) {
+		return s, true
+	}
+	return s, false
+}
+
+func compareNaturalChunksDesc(a, b string) int {
+	ia, ib := 0, 0
+	for ia < len(a) && ib < len(b) {
+		da, db := isASCIIDigit(a[ia]), isASCIIDigit(b[ib])
+		if da && db {
+			naStart, nbStart := ia, ib
+			for ia < len(a) && isASCIIDigit(a[ia]) {
+				ia++
+			}
+			for ib < len(b) && isASCIIDigit(b[ib]) {
+				ib++
+			}
+			na := strings.TrimLeft(a[naStart:ia], "0")
+			nb := strings.TrimLeft(b[nbStart:ib], "0")
+			if len(na) != len(nb) {
+				if len(na) > len(nb) {
+					return -1
+				}
+				return 1
+			}
+			if na != nb {
+				if na > nb {
+					return -1
+				}
+				return 1
+			}
+			continue
+		}
+		if a[ia] != b[ib] {
+			if a[ia] > b[ib] {
+				return -1
+			}
+			return 1
+		}
+		ia++
+		ib++
+	}
+	if len(a)-ia != len(b)-ib {
+		if len(a)-ia > len(b)-ib {
+			return -1
+		}
+		return 1
+	}
+	return 0
+}
+
+func isASCIIDigit(c byte) bool { return c >= '0' && c <= '9' }
