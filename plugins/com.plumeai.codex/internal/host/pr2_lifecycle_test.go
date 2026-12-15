@@ -17,7 +17,7 @@ func TestPR2OptOutPreservesMCPStartupStatus(t *testing.T) {
 }
 
 func TestPR2RateLimitDeterministicCodexBucketAndForeignFilter(t *testing.T) {
-	h := New(Options{ProcessStdio: newMockHostStdio(), DisableIdleTimeout: true})
+	h := New(Options{Spawn: newMockHostSpawner().Spawn, DisableIdleTimeout: true})
 	defer h.Shutdown("test_done")
 
 	for i := 0; i < 50; i++ {
@@ -49,7 +49,7 @@ func TestPR2RateLimitDeterministicCodexBucketAndForeignFilter(t *testing.T) {
 }
 
 func TestPR2ChildThreadFileChangeRoutesToOnChildFileChange(t *testing.T) {
-	h := New(Options{ProcessStdio: newMockHostStdio(), DisableIdleTimeout: true})
+	h := New(Options{Spawn: newMockHostSpawner().Spawn, DisableIdleTimeout: true})
 	defer h.Shutdown("test_done")
 
 	var childMethods []string
@@ -86,8 +86,8 @@ func TestPR2ChildThreadFileChangeRoutesToOnChildFileChange(t *testing.T) {
 }
 
 func TestPR5HostBackgroundTerminalsTurnsPaginationRevertAndFork(t *testing.T) {
-	stdio := newMockHostStdio()
-	stdio.onWrite = func(procID string, line []byte) {
+	spawner := newMockHostSpawner()
+	spawner.onWrite = func(p *mockDirectProcess, line []byte) {
 		var msg map[string]any
 		if json.Unmarshal(line, &msg) != nil {
 			return
@@ -96,11 +96,11 @@ func TestPR5HostBackgroundTerminalsTurnsPaginationRevertAndFork(t *testing.T) {
 		params, _ := msg["params"].(map[string]any)
 		switch method {
 		case "initialize":
-			stdio.emitJSON(procID, map[string]any{"id": msg["id"], "result": map[string]any{"userAgent": "codex/0.174.0"}})
+			go p.emitJSON(map[string]any{"id": msg["id"], "result": map[string]any{"userAgent": "codex/0.174.0"}})
 		case protocol.MethodThreadBackgroundTerminalsList:
 			cur, _ := params["cursor"].(string)
 			if cur == "" {
-				stdio.emitJSON(procID, map[string]any{
+				go p.emitJSON(map[string]any{
 					"id": msg["id"],
 					"result": map[string]any{
 						"data":       []map[string]any{{"itemId": "c1", "processId": "p1", "command": "sleep 10", "cwd": "/repo"}},
@@ -108,7 +108,7 @@ func TestPR5HostBackgroundTerminalsTurnsPaginationRevertAndFork(t *testing.T) {
 					},
 				})
 			} else {
-				stdio.emitJSON(procID, map[string]any{
+				go p.emitJSON(map[string]any{
 					"id": msg["id"],
 					"result": map[string]any{
 						"data":       []map[string]any{{"itemId": "c2", "processId": "p2", "command": "sleep 20", "cwd": "/repo"}},
@@ -119,7 +119,7 @@ func TestPR5HostBackgroundTerminalsTurnsPaginationRevertAndFork(t *testing.T) {
 		case protocol.MethodThreadTurnsList:
 			cur, _ := params["cursor"].(string)
 			if cur == "" {
-				stdio.emitJSON(procID, map[string]any{
+				go p.emitJSON(map[string]any{
 					"id": msg["id"],
 					"result": map[string]any{
 						"data":       []map[string]any{{"id": "turn-1", "status": "completed"}},
@@ -127,7 +127,7 @@ func TestPR5HostBackgroundTerminalsTurnsPaginationRevertAndFork(t *testing.T) {
 					},
 				})
 			} else {
-				stdio.emitJSON(procID, map[string]any{
+				go p.emitJSON(map[string]any{
 					"id": msg["id"],
 					"result": map[string]any{
 						"data":       []map[string]any{{"id": "turn-2", "status": "completed"}},
@@ -136,23 +136,23 @@ func TestPR5HostBackgroundTerminalsTurnsPaginationRevertAndFork(t *testing.T) {
 				})
 			}
 		case protocol.MethodThreadRevert:
-			stdio.emitJSON(procID, map[string]any{"id": msg["id"], "result": map[string]any{}})
+			go p.emitJSON(map[string]any{"id": msg["id"], "result": map[string]any{}})
 		case protocol.MethodThreadFork:
 			if params["threadSource"] != nil {
-				stdio.emitJSON(procID, map[string]any{
+				go p.emitJSON(map[string]any{
 					"id":    msg["id"],
 					"error": map[string]any{"code": -32602, "message": "unknown field threadSource"},
 				})
 				return
 			}
-			stdio.emitJSON(procID, map[string]any{
+			go p.emitJSON(map[string]any{
 				"id":     msg["id"],
 				"result": map[string]any{"thread": map[string]any{"id": "thr-new"}, "model": "gpt-5-codex"},
 			})
 		}
 	}
 
-	h := New(Options{ProcessStdio: stdio, DisableIdleTimeout: true})
+	h := New(Options{Spawn: spawner.Spawn, DisableIdleTimeout: true})
 	defer h.Shutdown("test_done")
 	if _, err := h.EnsureStarted(context.Background(), "0.174.0"); err != nil {
 		t.Fatal(err)

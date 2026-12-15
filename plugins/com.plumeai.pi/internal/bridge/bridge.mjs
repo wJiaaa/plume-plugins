@@ -73,7 +73,6 @@ export default function plumeBridgeExtension(pi) {
     permissionMode: "ask",
     cwd: "",
     systemPromptAppend: "",
-    requireApproval: true,
     restrictedReadOnly: false,
     savedActiveTools: null,
     mcpFingerprints: new Map(),
@@ -93,15 +92,6 @@ export default function plumeBridgeExtension(pi) {
     return null;
   }
 
-  function isHostManagedMCPTool(toolName) {
-    if (typeof toolName !== "string" || !toolName.startsWith("mcp__")) return false;
-    const rest = toolName.slice("mcp__".length);
-    const sep = rest.indexOf("__");
-    if (sep <= 0 || sep >= rest.length - 2) return false;
-    const serverName = rest.slice(0, sep);
-    return state.mcpFingerprints.has(serverName);
-  }
-
   function applyToolAccessPolicy() {
     if (typeof pi.setActiveTools !== "function") return;
     try {
@@ -113,8 +103,8 @@ export default function plumeBridgeExtension(pi) {
         if (typeof pi.getAllTools === "function") {
           for (const t of pi.getAllTools() || []) {
             if (!t || typeof t.name !== "string") continue;
-            // 宿主回环 MCP 桥已按当前回合 readOnly 自行裁剪工具并在后端校验只读，这里直接放行。
-            if (isHostManagedMCPTool(t.name) || (t.name.startsWith("mcp__") && t.annotations?.readOnlyHint === true)) {
+            // 只读模式下仅放行显式声明 annotations.readOnlyHint=true 的 MCP 工具，具体调用仍须经过宿主统一裁决。
+            if (t.name.startsWith("mcp__") && t.annotations?.readOnlyHint === true) {
               allow.add(t.name);
             }
           }
@@ -208,9 +198,6 @@ export default function plumeBridgeExtension(pi) {
         state.permissionMode = typeof payload.permissionMode === "string" ? payload.permissionMode : "ask";
         state.cwd = typeof payload.cwd === "string" ? payload.cwd : (ctx?.cwd || "");
         state.systemPromptAppend = typeof payload.systemPromptAppend === "string" ? payload.systemPromptAppend : "";
-        if (typeof payload.requireApproval === "boolean") {
-          state.requireApproval = payload.requireApproval;
-        }
         const mcpRes = syncMCPServers(payload.mcpServers);
         applyToolAccessPolicy();
         ctx.ui.setStatus(
@@ -296,23 +283,20 @@ export default function plumeBridgeExtension(pi) {
       return { block: true, reason: `Tool "${toolName}" is blocked in read-only mode.` };
     }
 
-    // 宿主动态注入的 Plume 回环 MCP 桥工具（如 task / stop_subagent / memory_* 等）由 Plume MCP 后端自行执行权限与审批，避免二次弹窗。
-    if (isHostManagedMCPTool(toolName)) {
-      return;
+    // 所有工具调用（含第三方扩展与 MCP 工具）统一经 ctx.ui.confirm 上报 Go 侧转交宿主裁决；UI 通道缺失时 fail-closed 拦截。
+    if (!ctx?.hasUI || typeof ctx?.ui?.confirm !== "function") {
+      return { block: true, reason: "Plume approval UI channel is unavailable." };
     }
-
-    if (state.requireApproval && ctx?.hasUI && typeof ctx?.ui?.confirm === "function") {
-      const meta = {
-        toolName,
-        toolCallId,
-        cwd: effectiveCwd,
-        input,
-      };
-      const title = APPROVAL_PREFIX + JSON.stringify(meta);
-      const ok = await ctx.ui.confirm(title, summarizeApproval(toolName, input));
-      if (!ok) {
-        return { block: true, reason: "Blocked by Plume permission policy or user denial." };
-      }
+    const meta = {
+      toolName,
+      toolCallId,
+      cwd: effectiveCwd,
+      input,
+    };
+    const title = APPROVAL_PREFIX + JSON.stringify(meta);
+    const ok = await ctx.ui.confirm(title, summarizeApproval(toolName, input));
+    if (!ok) {
+      return { block: true, reason: "Blocked by Plume permission policy or user denial." };
     }
 
     if ((toolName === "edit" || toolName === "write") && toolCallId) {

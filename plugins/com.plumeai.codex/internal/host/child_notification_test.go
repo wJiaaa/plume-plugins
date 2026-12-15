@@ -8,7 +8,7 @@ import (
 )
 
 func TestChildThreadNotificationsRouteToRootOnChildNotification(t *testing.T) {
-	h := New(Options{ProcessStdio: newMockHostStdio(), DisableIdleTimeout: true})
+	h := New(Options{Spawn: newMockHostSpawner().Spawn, DisableIdleTimeout: true})
 	defer h.Shutdown("test_done")
 	var got []string
 	var fileChanges []string

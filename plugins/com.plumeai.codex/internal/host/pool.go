@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/wJiaaa/plume-plugins/pkg/enginekit"
@@ -15,7 +16,7 @@ import (
 
 const (
 	sharedServerPoolKey        = "codex-app-server"
-	defaultClientVersion       = "0.4.0"
+	defaultClientVersion       = "0.5.0"
 	defaultIdleTimeout         = 10 * time.Minute
 	defaultMaxStartAttempts    = 3
 	defaultRequestTimeout      = 30 * time.Second
@@ -25,9 +26,9 @@ const (
 	unsubscribeShutdownTimeout = 300 * time.Millisecond
 )
 
-// Options 配置 AppServerHost 的受控子进程客户端、超时与回调。
+// Options 配置 AppServerHost 的直跑子进程启动器、超时与回调。
 type Options struct {
-	ProcessStdio       protocol.ProcessStdio
+	Spawn              func(ctx context.Context, spec enginekit.ProcessSpec) (enginekit.Process, error)
 	GetSettings        func(ctx context.Context) (protocol.PluginSettings, error)
 	ClientVersion      string
 	IdleTimeout        time.Duration
@@ -56,13 +57,13 @@ type Status struct {
 }
 
 type activeSession struct {
-	procID          string
-	pid             int
-	client          *protocol.Client
-	initResp        protocol.InitializeResponse
-	exitedCh        chan struct{}
-	exitedOnce      sync.Once
-	unsubscribeExit func()
+	proc       enginekit.Process
+	procID     string
+	pid        int
+	client     *protocol.Client
+	initResp   protocol.InitializeResponse
+	exitedCh   chan struct{}
+	exitedOnce sync.Once
 }
 
 func (s *activeSession) markExited() {
@@ -84,9 +85,8 @@ type startFlight struct {
 	err  error
 }
 
-// AppServerHost 管理单个共享 codex app-server 子进程及其多线程事件路由。
+// AppServerHost 管理单个共享 codex app-server 直跑子进程及其多线程事件路由。
 type AppServerHost struct {
-	stdio              protocol.ProcessStdio
 	pool               *enginekit.ProcessPool
 	getSettings        func(ctx context.Context) (protocol.PluginSettings, error)
 	clientVersion      string
@@ -100,6 +100,7 @@ type AppServerHost struct {
 	onRateLimitsUpdate func(*protocol.AccountRateLimitSnapshot)
 	onSkillsChanged    func()
 	onMCPStartupStatus func(protocol.MCPStartupStatus)
+	nextProcSeq        atomic.Uint64
 
 	mu                  sync.Mutex
 	session             *activeSession
@@ -157,7 +158,6 @@ func New(opts Options) *AppServerHost {
 	}
 	sctx, scancel := context.WithCancel(context.Background())
 	h := &AppServerHost{
-		stdio:               opts.ProcessStdio,
 		getSettings:         opts.GetSettings,
 		clientVersion:       clientVer,
 		idleTimeout:         idle,
@@ -181,18 +181,16 @@ func New(opts Options) *AppServerHost {
 		mcpStartupStatuses:  make(map[string]protocol.MCPStartupStatus),
 		threadStatuses:      make(map[string]string),
 	}
-	if opts.ProcessStdio != nil {
-		pool, err := enginekit.NewProcessPool(enginekit.ProcessPoolOptions{
-			Bridge:              opts.ProcessStdio,
-			MaxConcurrentStarts: 1,
-			IdleTimeout:         idle,
-			DisableIdleTimeout:  opts.DisableIdleTimeout,
-			GracefulStopWait:    graceful,
-			OnRetire:            h.onPoolRetire,
-		})
-		if err == nil {
-			h.pool = pool
-		}
+	pool, err := enginekit.NewProcessPool(enginekit.ProcessPoolOptions{
+		Spawn:               opts.Spawn,
+		MaxConcurrentStarts: 1,
+		IdleTimeout:         idle,
+		DisableIdleTimeout:  opts.DisableIdleTimeout,
+		GracefulStopWait:    graceful,
+		OnRetire:            h.onPoolRetire,
+	})
+	if err == nil {
+		h.pool = pool
 	}
 	return h
 }

@@ -1,4 +1,4 @@
-// engine_media.go 实现 media.rw 分块只读读取、光栅图魔数 MIME 嗅探与 UTF-8/UTF-16 文本解码。
+// engine_media.go 实现 media.rw 分块只读读取、工具输出光栅图安全校验与落盘（严格禁止 SVG）以及 UTF-8/UTF-16 文本解码。
 package app
 
 import (
@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"unicode/utf16"
 	"unicode/utf8"
@@ -71,6 +72,34 @@ func readMediaChunked(ctx context.Context, host *pluginsdk.Host, uri string) ([]
 		offset = chunk.NextOffset
 	}
 	return buf, mimeType, false, nil
+}
+
+// processToolOutputImage 校验工具输出中的图片块：
+// 严守零协议扩张，仅放行 PNG/JPEG/WEBP/BMP 光栅图（按字节魔数核验，严禁 SVG），在 ToolOutput 输出安全文本占位提示。
+func processToolOutputImage(declaredMIME, dataBase64 string) string {
+	normDeclared := normalizeAttachmentMIME(declaredMIME)
+	if strings.Contains(normDeclared, "svg") {
+		return "[image blocked: SVG is not permitted]"
+	}
+	rawB64 := strings.TrimSpace(dataBase64)
+	if rawB64 == "" {
+		return ""
+	}
+	if base64.StdEncoding.DecodedLen(len(rawB64)) > MaxAttachmentImageBytes {
+		return "[image omitted: exceeds 10 MiB limit]"
+	}
+	raw, err := base64.StdEncoding.DecodeString(rawB64)
+	if err != nil || len(raw) == 0 {
+		return "[image omitted: invalid base64 image payload]"
+	}
+	if len(raw) > MaxAttachmentImageBytes {
+		return "[image omitted: exceeds 10 MiB limit]"
+	}
+	sniffed := sniffRasterImageMIME(raw)
+	if sniffed == "" || !supportedRasterImageMimes[sniffed] {
+		return "[image blocked: unsupported or non-raster image format]"
+	}
+	return fmt.Sprintf("[image output: %s, %d bytes]", sniffed, len(raw))
 }
 
 func normalizeAttachmentMIME(raw string) string {

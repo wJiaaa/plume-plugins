@@ -244,7 +244,6 @@ func (c *SessionCoordinator) RunStandardTurn(ctx context.Context, run TurnRun) p
 		cwd, _ = os.Getwd()
 	}
 	reqModel := strings.TrimSpace(req.ModelID)
-	supportsGranular := ver == "" || host.IsCodexVersionAtLeast(ver, 0, 143, 0)
 	supportsExcludeTurns := ver == "" || host.IsCodexVersionAtLeast(ver, 0, 125, 0)
 	var reqMeta *CachedModelMeta
 	if reqModel != "" {
@@ -257,7 +256,7 @@ func (c *SessionCoordinator) RunStandardTurn(ctx context.Context, run TurnRun) p
 	mcpCfg, mcpFP, mcpNames := BuildCodexMCPConfigWithNames(req.MCPServers)
 	basePolicy := policy.ResolveTurnPolicy(policy.TurnPolicyInput{
 		PermissionMode: req.PermissionMode, ReadOnly: req.ReadOnly, Model: reqModel,
-		DeveloperInstructions: devInstr, ExtraWritableRoots: req.ExtraRoots, SupportsGranularApproval: &supportsGranular,
+		DeveloperInstructions: devInstr, ExtraWritableRoots: req.ExtraRoots,
 	})
 	var reqSupportsFast *bool
 	if reqMeta != nil {
@@ -292,14 +291,14 @@ func (c *SessionCoordinator) RunStandardTurn(ctx context.Context, run TurnRun) p
 	effort := resolveValidatedEffort(req.ThinkingEffort, settings.DefaultEffort, modelMeta)
 	turnPolicy := policy.ResolveTurnPolicy(policy.TurnPolicyInput{
 		PermissionMode: req.PermissionMode, ReadOnly: req.ReadOnly, Model: effectiveModel, Effort: effort,
-		DeveloperInstructions: devInstr, ExtraWritableRoots: req.ExtraRoots, SupportsGranularApproval: &supportsGranular,
+		DeveloperInstructions: devInstr, ExtraWritableRoots: req.ExtraRoots,
 	})
 	var effSupportsFast *bool
 	if modelMeta != nil {
 		effSupportsFast = modelMeta.SupportsFast
 	}
 	tierVal, hasTier, tierNull := c.resolveTurnServiceTier(threadID, settings, effSupportsFast)
-	return c.executeTurnOnThread(ctx, run, ensured, cwd, effectiveModel, effort, ver, turnPolicy, tierVal, hasTier, tierNull, mcpFP, mcpNames, devInstrHash, c.resolveProtectedDirs(cli))
+	return c.executeTurnOnThread(ctx, run, ensured, cwd, effectiveModel, effort, ver, turnPolicy, tierVal, hasTier, tierNull, mcpFP, mcpNames, devInstrHash)
 }
 
 // SteerTurn 向运行中的 Codex 回合发送 turn/steer 追问。

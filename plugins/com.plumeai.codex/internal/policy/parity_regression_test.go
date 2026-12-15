@@ -71,11 +71,11 @@ func TestMcpURLElicitationCancelVsDeclineSemantics(t *testing.T) {
 	}
 }
 
-func TestMcpToolCallApprovalPropagatesPersistMeta(t *testing.T) {
+func TestMcpToolCallApprovalNeverWritesCodexSidePersistMeta(t *testing.T) {
 	router := NewServerRequestRouter()
 
-	// 当服务端声明 _meta.persist=["session","always"] 且用户勾选 Always，回传 _meta: {"persist": "session"}。
-	actorAlways := &parityStubActor{approveRes: pluginsdk.ApproveResult{Approved: true, Always: true}}
+	// Plume 独占永久授权：即使宿主返回 AlwaysAllow 且对端声明 persist/allowPersistentApproval，回传 _meta 恒为 nil。
+	actorAlways := &parityStubActor{approveRes: pluginsdk.ApproveResult{Decision: pluginsdk.ApproveDecisionAlwaysAllow}}
 	res, err := router.HandleRequest(context.Background(), protocol.MethodMcpServerElicitationRequest, map[string]any{
 		"mode":            "form",
 		"serverName":      "linear",
@@ -91,12 +91,10 @@ func TestMcpToolCallApprovalPropagatesPersistMeta(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	m := res.(map[string]any)
-	meta, _ := m["_meta"].(map[string]any)
-	if m["action"] != "accept" || meta == nil || meta["persist"] != "session" {
-		t.Fatalf("expected _meta.persist=session, got %#v", m)
+	if m["action"] != "accept" || m["_meta"] != nil {
+		t.Fatalf("expected single accept with _meta=nil (Plume-exclusive AlwaysAllow), got %#v", m)
 	}
 
-	// 仅支持 allowPersistentApproval 时回传 persist="always"。
 	resAlways, err := router.HandleRequest(context.Background(), protocol.MethodMcpServerElicitationRequest, map[string]any{
 		"mode":            "form",
 		"serverName":      "linear",
@@ -109,8 +107,8 @@ func TestMcpToolCallApprovalPropagatesPersistMeta(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	meta2, _ := resAlways.(map[string]any)["_meta"].(map[string]any)
-	if meta2 == nil || meta2["persist"] != "always" {
-		t.Fatalf("expected _meta.persist=always, got %#v", resAlways)
+	m2 := resAlways.(map[string]any)
+	if m2["action"] != "accept" || m2["_meta"] != nil {
+		t.Fatalf("expected single accept with _meta=nil, got %#v", m2)
 	}
 }

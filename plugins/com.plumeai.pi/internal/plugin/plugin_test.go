@@ -1,10 +1,11 @@
 package plugin
 
 import (
+	"bufio"
 	"context"
 	"encoding/base64"
 	"encoding/json"
-	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -18,7 +19,6 @@ import (
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.pi/internal/host"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.pi/internal/protocol"
 	"github.com/wJiaaa/plume/pkg/pluginapi"
-	"github.com/wJiaaa/plume/pkg/pluginsdk"
 	"github.com/wJiaaa/plume/pkg/pluginsdk/plugintest"
 	"github.com/wJiaaa/plume/pkg/uischema"
 )
@@ -35,12 +35,24 @@ func TestManifestMatchesCompiledIdentityAndCapabilities(t *testing.T) {
 	if m.ID != PluginID || m.Version != PluginVersion {
 		t.Fatalf("identity mismatch: manifest=(%s,%s) code=(%s,%s)", m.ID, m.Version, PluginID, PluginVersion)
 	}
+	wantAPI := pluginapi.VersionRange{Major: 2, MinMinor: 3, MaxMinor: 3}
+	if m.API != wantAPI {
+		t.Fatalf("api range mismatch: manifest=%+v want=%+v", m.API, wantAPI)
+	}
+	if m.Execution != pluginapi.ExecutionDirect {
+		t.Fatalf("expected execution=%q, got %q", pluginapi.ExecutionDirect, m.Execution)
+	}
+	for _, capDecl := range m.Capabilities {
+		if capDecl.Name == "process.stdio" {
+			t.Fatal("v2.3 direct execution plugin must not declare process.stdio capability")
+		}
+	}
 	if len(m.Engines) != 1 || m.Engines[0].ID != EngineID {
 		t.Fatalf("unexpected engines declaration: %+v", m.Engines)
 	}
 	caps := m.Engines[0].Capabilities
 	if !caps.Compact || !caps.AutoTitle || !caps.OneshotText || !caps.Revert || !caps.Fork || !caps.Steer || !caps.MCPBridge || !caps.CWDCommands {
-		t.Fatalf("expected full Pi v2.2 capabilities declared, got %+v", caps)
+		t.Fatalf("expected full Pi v2.3 capabilities declared, got %+v", caps)
 	}
 	if caps.ApprovalGranularity != pluginapi.EngineApprovalStep {
 		t.Fatalf("expected step approval granularity, got %q", caps.ApprovalGranularity)
@@ -86,97 +98,208 @@ func TestNativeSettingsDocumentValidInChineseAndEnglish(t *testing.T) {
 		if doc.ID != NativeSettingsID || doc.Icon != "terminal" {
 			t.Fatalf("unexpected doc metadata: id=%q icon=%q", doc.ID, doc.Icon)
 		}
+		docStr := string(rawDoc)
+		if strings.Contains(docStr, "sandbox_mode") || strings.Contains(docStr, "enable_bridge") {
+			t.Fatalf("v2.3 settings document must not expose sandbox_mode or enable_bridge: %s", docStr)
+		}
+		if !strings.Contains(docStr, ControlProjectTrust) || !strings.Contains(docStr, ControlLoadUserExtensions) {
+			t.Fatalf("settings document must keep project_trust and load_user_extensions: %s", docStr)
+		}
+	}
+
+	// 桥接加载失败时诊断项应显式提示回合已阻断而非降级纯 RPC。
+	snap.Locale = "en-US"
+	snap.PoolStatus.BridgeError = "disk full"
+	errDoc, _ := json.Marshal(BuildNativeSettingsDocument(snap))
+	if !strings.Contains(string(errDoc), "turns blocked") {
+		t.Fatalf("expected fail-closed bridge error text, got: %s", string(errDoc))
 	}
 }
 
-type harnessFakePiStdio struct {
-	mu       sync.Mutex
-	nextProc int
-	handlers map[string]func(pluginapi.ProcessStdioEvent)
+type fakePipeProc struct {
+	pid         int
+	resolvedCWD string
+	stdinR      *io.PipeReader
+	stdinW      *io.PipeWriter
+	stdoutR     *io.PipeReader
+	stdoutW     *io.PipeWriter
+	stderrR     *io.PipeReader
+	stderrW     *io.PipeWriter
+
+	outMu    sync.Mutex
+	exitOnce sync.Once
+	exitDone chan struct{}
+	exitErr  error
 }
 
-func newHarnessFakePiStdio() *harnessFakePiStdio {
-	return &harnessFakePiStdio{handlers: make(map[string]func(pluginapi.ProcessStdioEvent))}
+var _ enginekit.Process = (*fakePipeProc)(nil)
+
+func newFakePipeProc(pid int, cwd string, onLine func(proc *fakePipeProc, line string)) *fakePipeProc {
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	errR, errW := io.Pipe()
+	p := &fakePipeProc{
+		pid:         pid,
+		resolvedCWD: cwd,
+		stdinR:      inR,
+		stdinW:      inW,
+		stdoutR:     outR,
+		stdoutW:     outW,
+		stderrR:     errR,
+		stderrW:     errW,
+		exitDone:    make(chan struct{}),
+	}
+	go func() {
+		sc := bufio.NewScanner(inR)
+		sc.Buffer(make([]byte, 4096), 1024*1024)
+		for sc.Scan() {
+			if onLine != nil {
+				onLine(p, sc.Text())
+			}
+		}
+	}()
+	return p
 }
 
-func (f *harnessFakePiStdio) Resolve(context.Context, pluginsdk.ProcessResolveRequest) (enginekit.ResolveResult, error) {
+func (p *fakePipeProc) Stdin() io.WriteCloser { return p.stdinW }
+func (p *fakePipeProc) Stdout() io.ReadCloser { return p.stdoutR }
+func (p *fakePipeProc) Stderr() io.ReadCloser { return p.stderrR }
+func (p *fakePipeProc) PID() int              { return p.pid }
+func (p *fakePipeProc) ResolvedCWD() string   { return p.resolvedCWD }
+func (p *fakePipeProc) TempDir() string       { return "" }
+func (p *fakePipeProc) CloseStdin() error     { return p.stdinW.Close() }
+func (p *fakePipeProc) Wait() error           { <-p.exitDone; return p.exitErr }
+func (p *fakePipeProc) Terminate(time.Duration) error {
+	p.finish(nil)
+	return nil
+}
+func (p *fakePipeProc) Kill() error {
+	p.finish(nil)
+	return nil
+}
+
+func (p *fakePipeProc) writeStdout(s string) {
+	p.outMu.Lock()
+	defer p.outMu.Unlock()
+	_, _ = p.stdoutW.Write([]byte(s))
+}
+
+func (p *fakePipeProc) sendJSON(v any) {
+	raw, _ := json.Marshal(v)
+	p.writeStdout(string(raw) + "\n")
+}
+
+func (p *fakePipeProc) finish(err error) {
+	p.exitOnce.Do(func() {
+		p.exitErr = err
+		_ = p.stdoutW.Close()
+		_ = p.stderrW.Close()
+		_ = p.stdinW.Close()
+		_ = p.stdinR.Close()
+		close(p.exitDone)
+	})
+}
+
+type pluginFakePiRuntime struct {
+	mu          sync.Mutex
+	nextProc    int
+	packages    []string
+	spawnedCmds [][]string
+	emitExtUI   bool
+}
+
+func newPluginFakePiRuntime(initialPackages ...string) *pluginFakePiRuntime {
+	return &pluginFakePiRuntime{
+		packages: append([]string(nil), initialPackages...),
+	}
+}
+
+func (f *pluginFakePiRuntime) ResolveBinary(context.Context, enginekit.ResolveBinarySpec) (enginekit.ResolveResult, error) {
 	return enginekit.ResolveResult{Found: true, Path: "/usr/local/bin/pi", Fingerprint: "fp-harness"}, nil
 }
 
-func (f *harnessFakePiStdio) Spawn(_ context.Context, req pluginsdk.ProcessSpawnRequest) (pluginsdk.ProcessSpawnResult, error) {
+func (f *pluginFakePiRuntime) Spawn(_ context.Context, spec enginekit.ProcessSpec) (enginekit.Process, error) {
 	f.mu.Lock()
 	f.nextProc++
-	pid := fmt.Sprintf("hp-%d", f.nextProc)
+	pid := 3000 + f.nextProc
+	argsCopy := append([]string(nil), spec.Args...)
+	f.spawnedCmds = append(f.spawnedCmds, argsCopy)
 	f.mu.Unlock()
-	if len(req.Args) == 1 && req.Args[0] == "--version" {
-		go func() {
-			time.Sleep(5 * time.Millisecond)
-			f.emitStdout(pid, "1.8.0\n")
-			f.emit(pluginapi.ProcessStdioEvent{ProcID: pid, Kind: "exit", ExitCode: 0})
-		}()
-	} else if len(req.Args) > 0 && req.Args[0] == "list" {
-		go func() {
-			time.Sleep(5 * time.Millisecond)
-			f.emitStdout(pid, "User packages:\n  None\n")
-			f.emit(pluginapi.ProcessStdioEvent{ProcID: pid, Kind: "exit", ExitCode: 0})
-		}()
-	}
-	return pluginsdk.ProcessSpawnResult{ProcID: pid, PID: 3000 + f.nextProc, ResolvedCWD: req.CWD}, nil
-}
 
-func (f *harnessFakePiStdio) Write(_ context.Context, procID string, data []byte) (pluginsdk.ProcessWriteResult, error) {
-	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
-		if strings.TrimSpace(line) == "" {
-			continue
-		}
+	proc := newFakePipeProc(pid, spec.CWD, func(p *fakePipeProc, line string) {
 		var msg map[string]any
-		if json.Unmarshal([]byte(line), &msg) != nil {
-			continue
+		if json.Unmarshal([]byte(strings.TrimSpace(line)), &msg) != nil {
+			return
 		}
-		go f.reply(procID, msg)
+		go f.replyRPC(p, msg)
+	})
+
+	if len(argsCopy) > 0 {
+		switch argsCopy[0] {
+		case "--version":
+			go func() {
+				proc.writeStdout("1.8.0\n")
+				proc.finish(nil)
+			}()
+		case "list":
+			go func() {
+				f.mu.Lock()
+				listCopy := append([]string(nil), f.packages...)
+				f.mu.Unlock()
+				var sb strings.Builder
+				sb.WriteString("User packages:\n")
+				if len(listCopy) == 0 {
+					sb.WriteString("  None\n")
+				} else {
+					for _, src := range listCopy {
+						sb.WriteString("  " + src + "\n")
+						sb.WriteString("    /home/.pi/agent/packages/" + src + "\n")
+					}
+				}
+				proc.writeStdout(sb.String())
+				proc.finish(nil)
+			}()
+		case "install":
+			go func() {
+				if len(argsCopy) >= 2 {
+					f.mu.Lock()
+					f.packages = append(f.packages, argsCopy[1])
+					f.mu.Unlock()
+				}
+				proc.writeStdout("Installed\n")
+				proc.finish(nil)
+			}()
+		case "remove":
+			go func() {
+				if len(argsCopy) >= 2 {
+					f.mu.Lock()
+					filtered := f.packages[:0]
+					for _, src := range f.packages {
+						if src != argsCopy[1] {
+							filtered = append(filtered, src)
+						}
+					}
+					f.packages = filtered
+					f.mu.Unlock()
+				}
+				proc.writeStdout("Removed\n")
+				proc.finish(nil)
+			}()
+		case "update":
+			go func() {
+				proc.writeStdout("Updated all\n")
+				proc.finish(nil)
+			}()
+		}
 	}
-	return pluginsdk.ProcessWriteResult{BytesWritten: len(data)}, nil
+	return proc, nil
 }
 
-func (f *harnessFakePiStdio) CloseStdin(context.Context, string) error { return nil }
-func (f *harnessFakePiStdio) Kill(_ context.Context, procID string, _ bool) (pluginsdk.ProcessKillResult, error) {
-	f.emit(pluginapi.ProcessStdioEvent{ProcID: procID, Kind: "exit", ExitCode: 0})
-	return pluginsdk.ProcessKillResult{OK: true, Exited: true}, nil
-}
-func (f *harnessFakePiStdio) OnEvent(procID string, fn func(pluginapi.ProcessStdioEvent)) func() {
-	f.mu.Lock()
-	f.handlers[procID] = fn
-	f.mu.Unlock()
-	return func() {
-		f.mu.Lock()
-		delete(f.handlers, procID)
-		f.mu.Unlock()
-	}
-}
-func (f *harnessFakePiStdio) emit(ev pluginapi.ProcessStdioEvent) {
-	f.mu.Lock()
-	h := f.handlers[ev.ProcID]
-	f.mu.Unlock()
-	if h != nil {
-		h(ev)
-	}
-}
-func (f *harnessFakePiStdio) emitStdout(procID, s string) {
-	f.emit(pluginapi.ProcessStdioEvent{
-		ProcID:     procID,
-		Kind:       "stdout",
-		DataBase64: base64.StdEncoding.EncodeToString([]byte(s)),
-	})
-}
-func (f *harnessFakePiStdio) sendJSON(procID string, v any) {
-	raw, _ := json.Marshal(v)
-	f.emitStdout(procID, string(raw)+"\n")
-}
-func (f *harnessFakePiStdio) reply(procID string, msg map[string]any) {
+func (f *pluginFakePiRuntime) replyRPC(proc *fakePipeProc, msg map[string]any) {
 	typ, _ := msg["type"].(string)
 	id, _ := msg["id"].(string)
 	okResp := func(data any) {
-		f.sendJSON(procID, map[string]any{"id": id, "type": "response", "command": typ, "success": true, "data": data})
+		proc.sendJSON(map[string]any{"id": id, "type": "response", "command": typ, "success": true, "data": data})
 	}
 	switch typ {
 	case protocol.CmdGetState:
@@ -202,7 +325,7 @@ func (f *harnessFakePiStdio) reply(procID string, msg map[string]any) {
 			var sp bridge.SyncPayload
 			_ = json.Unmarshal(rawJSON, &sp)
 			ack, _ := json.Marshal(bridge.Ack{Op: "sync", ReqID: sp.ReqID, OK: true, MCPSupported: true})
-			f.sendJSON(procID, map[string]any{
+			proc.sendJSON(map[string]any{
 				"type": "extension_ui_request", "id": "st-1", "method": "setStatus",
 				"statusKey": bridge.StatusAckKey, "statusText": string(ack),
 			})
@@ -210,17 +333,42 @@ func (f *harnessFakePiStdio) reply(procID string, msg map[string]any) {
 			return
 		}
 		okResp(map[string]any{"disposition": "started"})
-		f.sendJSON(procID, map[string]any{"type": "turn_start"})
-		f.sendJSON(procID, map[string]any{"type": "message_start", "message": map[string]any{"role": "assistant"}})
-		f.sendJSON(procID, map[string]any{"type": "message_update", "assistantMessageEvent": map[string]any{"type": "text_delta", "contentIndex": 0, "delta": "pong"}})
-		f.sendJSON(procID, map[string]any{"type": "message_end", "message": map[string]any{"role": "assistant", "usage": map[string]any{"input": 50, "output": 10}}})
-		f.sendJSON(procID, map[string]any{"type": "agent_settled", "aborted": false})
+		proc.sendJSON(map[string]any{"type": "turn_start"})
+		if f.emitExtUI {
+			proc.sendJSON(map[string]any{
+				"type": "extension_ui_request", "id": "st-user", "method": "setStatus",
+				"statusKey": "git-guard", "statusText": "clean",
+			})
+			proc.sendJSON(map[string]any{
+				"type": "extension_ui_request", "id": "wd-user", "method": "setWidget",
+				"widgetKey": "subagents", "widgetLines": []string{"researcher: done", "reviewer: idle"},
+				"widgetPlacement": "aboveEditor",
+			})
+		}
+		proc.sendJSON(map[string]any{"type": "message_start", "message": map[string]any{"role": "assistant"}})
+		proc.sendJSON(map[string]any{"type": "message_update", "assistantMessageEvent": map[string]any{"type": "text_delta", "contentIndex": 0, "delta": "pong"}})
+		proc.sendJSON(map[string]any{"type": "message_end", "message": map[string]any{"role": "assistant", "usage": map[string]any{"input": 50, "output": 10}}})
+		proc.sendJSON(map[string]any{"type": "agent_settled", "aborted": false})
 	}
 }
 
+func (f *pluginFakePiRuntime) countCmd(subcmd string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n := 0
+	for _, args := range f.spawnedCmds {
+		if len(args) > 0 && args[0] == subcmd {
+			n++
+		}
+	}
+	return n
+}
+
 func TestPluginHarnessModelsTurnUIAndStateSync(t *testing.T) {
+	rt := newPluginFakePiRuntime()
 	p, err := New(Options{
-		ProcessStdio:       newHarnessFakePiStdio(),
+		Spawn:              rt.Spawn,
+		ResolveBinary:      rt.ResolveBinary,
 		BridgeDir:          t.TempDir(),
 		DisableIdleTimeout: true,
 	})
@@ -277,9 +425,7 @@ func TestPluginHarnessModelsTurnUIAndStateSync(t *testing.T) {
 		"actionId": ActionSaveSettings,
 		"values": map[string]any{
 			ControlDefaultThinking:    "high",
-			ControlSandboxMode:        "none",
 			ControlProjectTrust:       "saved",
-			ControlEnableBridge:       true,
 			ControlLoadUserExtensions: false,
 			ControlOverridePath:       "/usr/local/bin/pi",
 			ControlExtraArgs:          "--offline",

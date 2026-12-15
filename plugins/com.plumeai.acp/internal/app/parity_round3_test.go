@@ -8,28 +8,27 @@ import (
 	"testing"
 
 	"github.com/wJiaaa/plume-plugins/pkg/acpkit"
+	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/antigravity"
 	"github.com/wJiaaa/plume/pkg/pluginapi"
 	"github.com/wJiaaa/plume/pkg/pluginsdk"
 	"github.com/wJiaaa/plume/pkg/pluginsdk/plugintest"
 )
 
 func TestSystemPromptAppendRealAgyMetaPathAndGroupedConfigOptions(t *testing.T) {
-	// 1. 真实 agy 路径：agentCapabilities._meta.antigravity.systemPrompt.append == true（中间不含 capabilities）。
 	initRes := &acpkit.InitializeResult{
-		AgentCapabilities: map[string]any{
-			"_meta": map[string]any{
+		Capabilities: acpkit.AgentCapabilities{
+			Meta: map[string]any{
 				"antigravity": map[string]any{
 					"systemPrompt": map[string]any{"append": true},
 				},
 			},
 		},
 	}
-	delivery := ResolveSystemPromptDelivery(initRes, 2, "Be concise.")
+	delivery := ResolveSystemPromptDelivery(antigravity.DefaultDialect, initRes, "Be concise.")
 	if delivery.SessionMeta == nil || delivery.FallbackText != "" {
-		t.Fatalf("expected native SessionMeta delivery for agentCapabilities._meta.antigravity.systemPrompt.append, got %+v", delivery)
+		t.Fatalf("expected native SessionMeta delivery for capabilities._meta.antigravity.systemPrompt.append, got %+v", delivery)
 	}
 
-	// 2. ACP v2 分组 ConfigOption 反序列化拍平。
 	rawOpt := []byte(`{
 		"id": "model",
 		"category": "model",
@@ -42,22 +41,28 @@ func TestSystemPromptAppendRealAgyMetaPathAndGroupedConfigOptions(t *testing.T) 
 			{"value": "claude-sonnet", "name": "Claude Sonnet"}
 		]
 	}`)
-	var parsed acpkit.ConfigOption
-	if err := json.Unmarshal(rawOpt, &parsed); err != nil {
-		t.Fatalf("unmarshal grouped ConfigOption failed: %v", err)
+	parsed, err := acpkit.DecodeConfigOption(rawOpt)
+	if err != nil {
+		t.Fatalf("DecodeConfigOption failed: %v", err)
 	}
-	if len(parsed.Options) != 3 || parsed.Options[0].Value != "gemini-2.5-pro" || parsed.Options[2].Value != "claude-sonnet" {
-		t.Fatalf("expected 3 flattened options, got %+v", parsed.Options)
+	if parsed.ConfigID != "model" || len(parsed.Options) != 3 || parsed.Options[0].Value != "gemini-2.5-pro" || parsed.Options[2].Value != "claude-sonnet" {
+		t.Fatalf("expected 3 flattened options with ConfigID=model, got %+v", parsed)
 	}
 }
 
 func TestPromptBlocksBMPAndAudioAndEmbeddedTextResource(t *testing.T) {
+	// 验证未宣告 promptCapabilities 时默认 Image=false（移除旧默认 Image:true）。
+	if defCaps := ResolvePromptCapabilities(&acpkit.InitializeResult{}); defCaps.Image {
+		t.Fatalf("expected default Image=false when unadvertised, got %+v", defCaps)
+	}
 	initRes := &acpkit.InitializeResult{
-		AgentCapabilities: map[string]any{
-			"promptCapabilities": map[string]any{
-				"image":           true,
-				"audio":           true,
-				"embeddedContext": true,
+		Capabilities: acpkit.AgentCapabilities{
+			Session: acpkit.SessionCapabilities{
+				Prompt: acpkit.PromptCapabilities{
+					Image:           true,
+					Audio:           true,
+					EmbeddedContext: true,
+				},
 			},
 		},
 	}

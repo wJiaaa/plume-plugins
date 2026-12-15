@@ -6,7 +6,7 @@ import (
 	"testing"
 
 	"github.com/wJiaaa/plume-plugins/pkg/acpkit"
-	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/antigravity"
+	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/presets"
 	"github.com/wJiaaa/plume/pkg/pluginapi"
 	"github.com/wJiaaa/plume/pkg/pluginsdk"
 	"github.com/wJiaaa/plume/pkg/pluginsdk/plugintest"
@@ -15,7 +15,7 @@ import (
 func TestStreamSplitChunkNoticeRedactionAndZeroLatencyNormalText(t *testing.T) {
 	var emitted []pluginapi.EngineTurnEvent
 	srv := newParityTestServer(t, func(ctx context.Context, run pluginsdk.EngineTurnRun) (pluginapi.EngineTurnResult, error) {
-		st := newTurnStreamState(ctx, run, antigravity.DefaultDialect, acpkit.PermissionEvalContext{})
+		st := newTurnStreamState(ctx, run, presets.Default(), acpkit.ApprovalBridgeContext{})
 		defer st.dispose()
 
 		// 1. 普通正文必须零缓冲立即发射（handleMessageChunk 返回前即写入 textBuf）。
@@ -72,8 +72,8 @@ func TestCanReuseMCPServersAllowsAdditionsResetsOnRemovalOrURLChange(t *testing.
 	srvB := pluginapi.EngineMCPServer{Name: "github", URL: "http://127.0.0.1:9002/mcp"}
 	srvAChanged := pluginapi.EngineMCPServer{Name: "plume", URL: "http://127.0.0.1:9999/mcp"}
 
-	keysA := CollectMCPServerKeys([]pluginapi.EngineMCPServer{srvA})
-	fpA := ComputeMCPServersFingerprint([]pluginapi.EngineMCPServer{srvA})
+	keysA := acpkit.CollectMCPServerKeys([]pluginapi.EngineMCPServer{srvA})
+	fpA := acpkit.ComputeMCPFingerprint([]pluginapi.EngineMCPServer{srvA})
 	persisted := &acpkit.PersistedSessionState{
 		NativeSessionID: "nat-1",
 		MCPFingerprint:  fpA,
@@ -81,23 +81,23 @@ func TestCanReuseMCPServersAllowsAdditionsResetsOnRemovalOrURLChange(t *testing.
 	}
 
 	// 新增 srvB 允许复用。
-	keysAB := CollectMCPServerKeys([]pluginapi.EngineMCPServer{srvA, srvB})
-	fpAB := ComputeMCPServersFingerprint([]pluginapi.EngineMCPServer{srvA, srvB})
-	if !canReuseMCPServers(persisted, keysAB, fpAB) {
+	keysAB := acpkit.CollectMCPServerKeys([]pluginapi.EngineMCPServer{srvA, srvB})
+	fpAB := acpkit.ComputeMCPFingerprint([]pluginapi.EngineMCPServer{srvA, srvB})
+	if !acpkit.CanReuseMCPServers(persisted.MCPServerKeys, persisted.MCPFingerprint, keysAB, fpAB) {
 		t.Fatal("adding a new MCP server should reuse existing session")
 	}
 
 	// 移除 srvA 必须换新会话。
-	keysB := CollectMCPServerKeys([]pluginapi.EngineMCPServer{srvB})
-	fpB := ComputeMCPServersFingerprint([]pluginapi.EngineMCPServer{srvB})
-	if canReuseMCPServers(persisted, keysB, fpB) {
+	keysB := acpkit.CollectMCPServerKeys([]pluginapi.EngineMCPServer{srvB})
+	fpB := acpkit.ComputeMCPFingerprint([]pluginapi.EngineMCPServer{srvB})
+	if acpkit.CanReuseMCPServers(persisted.MCPServerKeys, persisted.MCPFingerprint, keysB, fpB) {
 		t.Fatal("removing a persisted MCP server must reset session")
 	}
 
 	// 修改 srvA 的 URL 必须换新会话。
-	keysAC := CollectMCPServerKeys([]pluginapi.EngineMCPServer{srvAChanged})
-	fpAC := ComputeMCPServersFingerprint([]pluginapi.EngineMCPServer{srvAChanged})
-	if canReuseMCPServers(persisted, keysAC, fpAC) {
+	keysAC := acpkit.CollectMCPServerKeys([]pluginapi.EngineMCPServer{srvAChanged})
+	fpAC := acpkit.ComputeMCPFingerprint([]pluginapi.EngineMCPServer{srvAChanged})
+	if acpkit.CanReuseMCPServers(persisted.MCPServerKeys, persisted.MCPFingerprint, keysAC, fpAC) {
 		t.Fatal("changing a persisted MCP server URL must reset session")
 	}
 }

@@ -1,18 +1,16 @@
-// discovery.go 实现 Antigravity 模型目录、思考档位、上下文窗口与斜杠命令的隔离探测与指纹缓存。
+// discovery.go 实现 ACP 引擎模型目录、思考档位、上下文窗口与斜杠命令的直跑隔离探测与指纹缓存。
 package antigravity
 
 import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/wJiaaa/plume-plugins/pkg/acpkit"
 	"github.com/wJiaaa/plume-plugins/pkg/enginekit"
-	"github.com/wJiaaa/plume/pkg/pluginsdk"
 )
 
 const (
@@ -28,7 +26,7 @@ type StoreBridge interface {
 	Set(ctx context.Context, key string, val any) error
 }
 
-// DiscoveredModel 描述单个探测到的 Antigravity 模型及其思考档位和上下文窗口。
+// DiscoveredModel 描述单个探测到的 ACP 模型及其思考档位和上下文窗口。
 type DiscoveredModel struct {
 	ID              string   `json:"id"`
 	Name            string   `json:"name"`
@@ -42,6 +40,7 @@ type DiscoveredModel struct {
 // DiscoveredCatalog 描述可按 CLI 指纹持久化的模型与斜杠命令目录快照。
 type DiscoveredCatalog struct {
 	SchemaVersion  int                   `json:"schemaVersion"`
+	EngineID       string                `json:"engineId,omitempty"`
 	Fingerprint    string                `json:"fingerprint"`
 	Version        string                `json:"version"`
 	Models         []DiscoveredModel     `json:"models"`
@@ -50,17 +49,26 @@ type DiscoveredCatalog struct {
 	FetchedAtMs    int64                 `json:"fetchedAtMs"`
 }
 
-// DiscoverModelsOptions 配置模型目录探测参数。
+// DiscoverModelsOptions 配置模型目录探测参数（支持任意 ACP 预设复用与测试注入）。
 type DiscoverModelsOptions struct {
-	Bridge        enginekit.StdioBridge
-	Store         StoreBridge
-	OverridePath  string
-	Force         bool
-	VersionResult *VersionCheckResult
-	ClientName    string
-	ClientVersion string
-	CommandsWait  time.Duration
-	UsageWait     time.Duration
+	EngineID           string
+	Store              StoreBridge
+	StoreKey           string
+	OverridePath       string
+	ProcessSpec        *enginekit.ProcessSpec
+	ResolveSpec        *enginekit.ResolveBinarySpec
+	Dialect            acpkit.Dialect
+	ClientCapabilities *acpkit.ClientCapabilities
+	SkipVersionGate    bool
+	DeleteSessionAfter bool
+	Force              bool
+	VersionResult      *VersionCheckResult
+	ClientName         string
+	ClientVersion      string
+	CommandsWait       time.Duration
+	UsageWait          time.Duration
+	Resolve            func(context.Context, enginekit.ResolveBinarySpec) (enginekit.ResolveResult, error)
+	Spawn              func(context.Context, enginekit.ProcessSpec) (enginekit.Process, error)
 }
 
 // DiscoverModelsResult 表示模型目录探测的最终输出。
@@ -70,24 +78,47 @@ type DiscoverModelsResult struct {
 	FromCache bool
 }
 
-// DiscoverModels 优先命中指纹缓存；缓存失效或 Force=true 时拉起只读隔离 agy 探测全部模型、思考档位、窗口与斜杠命令。
+// DiscoverModels 优先命中指纹缓存；缓存失效或 Force=true 时拉起隔离直跑 ACP 进程探测全部模型、思考档位、窗口与斜杠命令。
 // 报错或空模型列表绝不写入正缓存，且所有真实错误原样返回。
 func DiscoverModels(ctx context.Context, opts DiscoverModelsOptions) (DiscoverModelsResult, error) {
-	if opts.Bridge == nil {
-		return DiscoverModelsResult{}, errors.New("DiscoverModels requires Bridge")
-	}
 	if !opts.Force && opts.Store != nil {
 		if hit, ok := tryLoadCachedCatalog(ctx, opts); ok {
 			return hit, nil
 		}
 	}
 
+	resolveFn := opts.Resolve
+	if resolveFn == nil {
+		resolveFn = enginekit.ResolveBinary
+	}
+
 	var cli VersionCheckResult
 	if opts.VersionResult != nil {
 		cli = *opts.VersionResult
+	} else if opts.SkipVersionGate {
+		rSpec := resolveSpecForDiscovery(opts)
+		resolved, err := resolveFn(ctx, rSpec)
+		if err != nil {
+			return DiscoverModelsResult{}, err
+		}
+		cli = VersionCheckResult{
+			Found:       resolved.Found,
+			Path:        resolved.Path,
+			Fingerprint: resolved.Fingerprint,
+			SSHEnvVar:   resolved.SSHEnvVar,
+			Platform:    resolved.Platform,
+			Supported:   resolved.Found,
+		}
+		if !resolved.Found {
+			cli.Error = "CLI binary not found on PATH: " + rSpec.Binary
+		}
 	} else {
 		var err error
-		cli, err = CheckVersion(ctx, VersionCheckOptions{Bridge: opts.Bridge, OverridePath: opts.OverridePath})
+		cli, err = CheckVersion(ctx, VersionCheckOptions{
+			OverridePath: opts.OverridePath,
+			Resolve:      opts.Resolve,
+			Spawn:        opts.Spawn,
+		})
 		if err != nil {
 			return DiscoverModelsResult{}, err
 		}
@@ -95,7 +126,7 @@ func DiscoverModels(ctx context.Context, opts DiscoverModelsOptions) (DiscoverMo
 	if !cli.Found || !cli.Supported {
 		msg := cli.Error
 		if msg == "" {
-			msg = fmt.Sprintf("agy CLI 不可用或版本低于 %s。", MinVersion)
+			msg = MsgCLIUnavailable(MinVersion)
 		}
 		return DiscoverModelsResult{CLI: cli}, errors.New(msg)
 	}
@@ -106,20 +137,53 @@ func DiscoverModels(ctx context.Context, opts DiscoverModelsOptions) (DiscoverMo
 	}
 	if opts.Store != nil && len(cat.Models) > 0 {
 		// 仅非空模型目录写入缓存；缓存持久化失败不阻断本次探测返回。
-		_ = opts.Store.Set(ctx, CatalogCacheStoreKey, cat)
+		_ = opts.Store.Set(ctx, discoveryStoreKey(opts), cat)
 	}
 	return DiscoverModelsResult{Catalog: cat, CLI: cli, FromCache: false}, nil
 }
 
-func tryLoadCachedCatalog(ctx context.Context, opts DiscoverModelsOptions) (DiscoverModelsResult, bool) {
-	resolved, err := opts.Bridge.Resolve(ctx, pluginsdk.ProcessResolveRequest{
+func discoveryStoreKey(opts DiscoverModelsOptions) string {
+	if k := strings.TrimSpace(opts.StoreKey); k != "" {
+		return k
+	}
+	return CatalogCacheStoreKey
+}
+
+func discoveryEngineID(opts DiscoverModelsOptions) string {
+	if id := strings.TrimSpace(opts.EngineID); id != "" {
+		return id
+	}
+	return EngineID
+}
+
+func resolveSpecForDiscovery(opts DiscoverModelsOptions) enginekit.ResolveBinarySpec {
+	if opts.ResolveSpec != nil {
+		return *opts.ResolveSpec
+	}
+	if opts.ProcessSpec != nil {
+		return enginekit.ResolveBinarySpec{
+			Binary:       opts.ProcessSpec.Binary,
+			OverridePath: opts.ProcessSpec.OverridePath,
+			SearchHints:  opts.ProcessSpec.SearchHints,
+		}
+	}
+	return enginekit.ResolveBinarySpec{
 		Binary:       BinaryName,
 		OverridePath: strings.TrimSpace(opts.OverridePath),
-	})
+		SearchHints:  BinarySearchHints(),
+	}
+}
+
+func tryLoadCachedCatalog(ctx context.Context, opts DiscoverModelsOptions) (DiscoverModelsResult, bool) {
+	resolveFn := opts.Resolve
+	if resolveFn == nil {
+		resolveFn = enginekit.ResolveBinary
+	}
+	resolved, err := resolveFn(ctx, resolveSpecForDiscovery(opts))
 	if err != nil || !resolved.Found || resolved.Fingerprint == "" {
 		return DiscoverModelsResult{}, false
 	}
-	raw, exists, err := opts.Store.Get(ctx, CatalogCacheStoreKey)
+	raw, exists, err := opts.Store.Get(ctx, discoveryStoreKey(opts))
 	if err != nil || !exists || len(raw) == 0 {
 		return DiscoverModelsResult{}, false
 	}
@@ -130,28 +194,33 @@ func tryLoadCachedCatalog(ctx context.Context, opts DiscoverModelsOptions) (Disc
 	if cached.SchemaVersion != CatalogCacheSchemaVersion || cached.Fingerprint != resolved.Fingerprint || len(cached.Models) == 0 {
 		return DiscoverModelsResult{}, false
 	}
-	if cmp, err := CompareSemver(cached.Version, MinVersion); err != nil || cmp < 0 {
-		return DiscoverModelsResult{}, false
+	if !opts.SkipVersionGate {
+		if cmp, err := CompareSemver(cached.Version, MinVersion); err != nil || cmp < 0 {
+			return DiscoverModelsResult{}, false
+		}
 	}
-	cached.Commands = FilterSlashCommands(cached.Commands)
+	dialect := opts.Dialect
+	if dialect == nil {
+		dialect = DefaultDialect
+	}
+	cached.Commands = dialect.FilterSlashCommands(cached.Commands)
+	if cached.EngineID == "" {
+		cached.EngineID = discoveryEngineID(opts)
+	}
 	cli := VersionCheckResult{
-		Found:         true,
-		Path:          resolved.Path,
-		Fingerprint:   resolved.Fingerprint,
-		SSHEnvVar:     resolved.SSHEnvVar,
-		Platform:      resolved.Platform,
-		ProtectedDirs: sanitizeProtectedDirs(resolved.ProtectedDirs),
-		Version:       cached.Version,
-		Supported:     true,
+		Found:       true,
+		Path:        resolved.Path,
+		Fingerprint: resolved.Fingerprint,
+		SSHEnvVar:   resolved.SSHEnvVar,
+		Platform:    resolved.Platform,
+		Version:     cached.Version,
+		Supported:   true,
 	}
 	return DiscoverModelsResult{Catalog: cached, CLI: cli, FromCache: true}, true
 }
 
-// DiscoverModelsLive 强制拉起隔离临时 agy 子进程执行实时模型、思考档位、上下文窗口与斜杠命令探测。
+// DiscoverModelsLive 强制拉起隔离临时直跑 ACP 子进程执行实时模型、思考档位、上下文窗口与斜杠命令探测。
 func DiscoverModelsLive(ctx context.Context, opts DiscoverModelsOptions, cli VersionCheckResult) (DiscoveredCatalog, error) {
-	if opts.Bridge == nil {
-		return DiscoveredCatalog{}, errors.New("DiscoverModelsLive requires Bridge")
-	}
 	commandsWait := opts.CommandsWait
 	if commandsWait <= 0 {
 		commandsWait = DefaultCommandsWait
@@ -160,8 +229,21 @@ func DiscoverModelsLive(ctx context.Context, opts DiscoverModelsOptions, cli Ver
 	if usageWait <= 0 {
 		usageWait = DefaultUsageWait
 	}
-	spec := BuildIsolatedProbeLaunchSpec(opts.OverridePath)
-	spawned, err := opts.Bridge.Spawn(ctx, spec.ToSpawnRequest())
+	spawnFn := opts.Spawn
+	if spawnFn == nil {
+		spawnFn = enginekit.SpawnDirectProcess
+	}
+	dialect := opts.Dialect
+	if dialect == nil {
+		dialect = DefaultDialect
+	}
+	var spec enginekit.ProcessSpec
+	if opts.ProcessSpec != nil {
+		spec = *opts.ProcessSpec
+	} else {
+		spec = BuildIsolatedProbeProcessSpec(opts.OverridePath)
+	}
+	proc, err := spawnFn(ctx, spec)
 	if err != nil {
 		return DiscoveredCatalog{}, err
 	}
@@ -171,15 +253,11 @@ func DiscoverModelsLive(ctx context.Context, opts DiscoverModelsOptions, cli Ver
 		if rpc != nil {
 			rpc.Dispose("discovery_done", nil)
 		}
-		kctx, kcancel := context.WithTimeout(context.Background(), 3*time.Second)
-		// 探测子进程退出清理，若已退出则忽略 kill 错误。
-		_, _ = opts.Bridge.Kill(kctx, spawned.ProcID, true)
-		kcancel()
+		_ = proc.Terminate(3 * time.Second)
 	}()
 
 	rpc, err = acpkit.NewRPCClient(acpkit.RPCClientOptions{
-		Bridge:         opts.Bridge,
-		ProcID:         spawned.ProcID,
+		Process:        proc,
 		DefaultTimeout: 20 * time.Second,
 	})
 	if err != nil {
@@ -198,9 +276,10 @@ func DiscoverModelsLive(ctx context.Context, opts DiscoverModelsOptions, cli Ver
 		latestCfgOpts []acpkit.ConfigOption
 	)
 	conn, err := acpkit.NewConnection(acpkit.ConnectionOptions{
-		RPC:        rpc,
-		Dialect:    DefaultDialect,
-		ClientInfo: acpkit.ClientInfo{Name: opts.ClientName, Version: opts.ClientVersion},
+		RPC:                rpc,
+		Dialect:            dialect,
+		ClientInfo:         acpkit.ClientInfo{Name: opts.ClientName, Version: opts.ClientVersion},
+		ClientCapabilities: opts.ClientCapabilities,
 		Handlers: acpkit.ConnectionHandlers{
 			OnSessionUpdate: func(_ string, upd acpkit.RawSessionUpdate) {
 				switch firstString(upd, "sessionUpdate", "type") {
@@ -226,8 +305,7 @@ func DiscoverModelsLive(ctx context.Context, opts DiscoverModelsOptions, cli Ver
 				case "config_option_update":
 					if rawOpts, ok := upd["configOptions"]; ok {
 						if b, err := json.Marshal(rawOpts); err == nil {
-							var parsed []acpkit.ConfigOption
-							if json.Unmarshal(b, &parsed) == nil && len(parsed) > 0 {
+							if parsed, err := acpkit.DecodeConfigOptions(b); err == nil && len(parsed) > 0 {
 								mu.Lock()
 								latestCfgOpts = parsed
 								mu.Unlock()
@@ -247,8 +325,8 @@ func DiscoverModelsLive(ctx context.Context, opts DiscoverModelsOptions, cli Ver
 	}
 	sessStart := time.Now()
 	sessRes, err := conn.SessionNew(ctx, acpkit.SessionNewParams{
-		CWD:        spawned.ResolvedCWD,
-		MCPServers: []acpkit.HTTPMCPServer{},
+		CWD:        proc.ResolvedCWD(),
+		MCPServers: []acpkit.MCPServer{},
 	}, 20*time.Second)
 	if err != nil {
 		return DiscoveredCatalog{}, err
@@ -313,7 +391,7 @@ func DiscoverModelsLive(ctx context.Context, opts DiscoverModelsOptions, cli Ver
 		mu.Lock()
 		prevSeq := usageSeq
 		mu.Unlock()
-		updatedOpts, err := conn.SessionSetConfigOption(ctx, sessRes.SessionID, modelOptID, m.ID, 15*time.Second)
+		updatedOpts, err := conn.SessionSetConfigOption(ctx, sessRes.SessionID, acpkit.NewSelectConfigValue(modelOptID, m.ID), 15*time.Second)
 		if err != nil {
 			if ctx.Err() != nil {
 				return DiscoveredCatalog{}, ctx.Err()
@@ -331,7 +409,13 @@ func DiscoverModelsLive(ctx context.Context, opts DiscoverModelsOptions, cli Ver
 	}
 	if modelOptID != "" && defaultModelID != "" && currentModelID != defaultModelID && sessRes.SessionID != "" {
 		// 探测完毕切回默认模型，失败不影响目录返回。
-		_, _ = conn.SessionSetConfigOption(ctx, sessRes.SessionID, modelOptID, defaultModelID, 10*time.Second)
+		_, _ = conn.SessionSetConfigOption(ctx, sessRes.SessionID, acpkit.NewSelectConfigValue(modelOptID, defaultModelID), 10*time.Second)
+	}
+	if opts.DeleteSessionAfter && sessRes.SessionID != "" && conn.SupportsSessionDelete() {
+		// OpenCode 等持久会话型 CLI 探测结束后主动清理临时会话，忽略失败不阻断目录返回。
+		dctx, dcancel := context.WithTimeout(context.Background(), 3*time.Second)
+		_ = conn.SessionDelete(dctx, sessRes.SessionID, 3*time.Second)
+		dcancel()
 	}
 	fillFamilyContextWindows(models, defaultModelID)
 
@@ -357,11 +441,12 @@ func DiscoverModelsLive(ctx context.Context, opts DiscoverModelsOptions, cli Ver
 	}
 
 	mu.Lock()
-	finalCmds := FilterSlashCommands(commands)
+	finalCmds := dialect.FilterSlashCommands(commands)
 	mu.Unlock()
 
 	return DiscoveredCatalog{
 		SchemaVersion:  CatalogCacheSchemaVersion,
+		EngineID:       discoveryEngineID(opts),
 		Fingerprint:    cli.Fingerprint,
 		Version:        cli.Version,
 		Models:         models,

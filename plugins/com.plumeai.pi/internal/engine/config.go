@@ -20,9 +20,7 @@ const (
 	// 插件持久化设置键名。
 	SettingsKeyOverridePath       = "overridePath"
 	SettingsKeyDefaultThinking    = "defaultThinking"
-	SettingsKeySandboxMode        = "sandboxMode"
 	SettingsKeyProjectTrust       = "projectTrust"
-	SettingsKeyEnableBridge       = "enableBridge"
 	SettingsKeyLoadUserExtensions = "loadUserExtensions"
 	SettingsKeyExtraArgs          = "extraArgs"
 
@@ -64,18 +62,6 @@ func ValidateDefaultThinking(raw string) (string, error) {
 	}
 	if !validThinkingLevels[norm] {
 		return "", fmt.Errorf("unsupported thinking level %q", raw)
-	}
-	return norm, nil
-}
-
-// ValidateSandboxMode 校验子进程沙箱模式设置值（workspace-write 或 none）。
-func ValidateSandboxMode(raw string) (string, error) {
-	norm := strings.ToLower(strings.TrimSpace(raw))
-	if norm == "" {
-		return "workspace-write", nil
-	}
-	if norm != "workspace-write" && norm != "none" {
-		return "", fmt.Errorf("unsupported sandbox mode %q", raw)
 	}
 	return norm, nil
 }
@@ -272,7 +258,7 @@ func BuildThinkingOptionsForModel(reasoning bool, levelMap map[string]*string) [
 	return out
 }
 
-// MapPiModel 将单个 PiModel 转换为 Plume v2.2 EngineModel。
+// MapPiModel 将单个 PiModel 转换为 Plume v2.3 EngineModel。
 func MapPiModel(m protocol.PiModel) (pluginapi.EngineModel, bool) {
 	modelID := EncodeModelID(m.Provider, m.ID)
 	if modelID == "" {

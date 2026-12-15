@@ -9,7 +9,7 @@ import (
 func TestExtractInitialModelsFiltersPlaceholdersAndFamilyKeyVariants(t *testing.T) {
 	cfgOpts := []acpkit.ConfigOption{
 		{
-			ID:           "model",
+			ConfigID:     "model",
 			Category:     "model",
 			CurrentValue: "gemini-2.5-pro",
 			Options: []acpkit.ConfigOptionValue{

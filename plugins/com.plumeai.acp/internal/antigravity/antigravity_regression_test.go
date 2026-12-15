@@ -12,8 +12,6 @@ import (
 
 	"github.com/wJiaaa/plume-plugins/pkg/acpkit"
 	"github.com/wJiaaa/plume-plugins/pkg/enginekit"
-	"github.com/wJiaaa/plume/pkg/pluginapi"
-	"github.com/wJiaaa/plume/pkg/pluginsdk"
 )
 
 func TestToolPrefixStripUpdateStepsConversionAndWindowsShellUnwrap(t *testing.T) {
@@ -217,20 +215,52 @@ func TestSubagentTrackerOrderSerializationAndBoundedLinesAndNestedChildID(t *tes
 }
 
 func TestDiscoveryUsageTimeoutNoStaleReuseAndCancelAborts(t *testing.T) {
-	// 1. 模型 B 切换后未回报 usage_update，超时返回 0（不复用模型 A 的 1_000_000 窗口）。
-	br := newMockDiscoveryBridge()
-	origWrite := br.Write
-	_ = origWrite
-	// 使用自定义 mock bridge 构造不同家族的两个模型（m1=1M，m2 无 usage_update）。
-	custom := &discoveryRegressionBridge{
-		listeners: make(map[string]func(pluginapi.ProcessStdioEvent)),
+	makeSpawn := func(blockOnSetM bool) func(context.Context, enginekit.ProcessSpec) (enginekit.Process, error) {
+		return func(_ context.Context, _ enginekit.ProcessSpec) (enginekit.Process, error) {
+			return newFakeRPCProcess(func(req map[string]any, emit func(any)) {
+				id := req["id"]
+				switch req["method"] {
+				case "initialize":
+					go emit(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"protocolVersion": 2}})
+				case "session/new":
+					go emit(map[string]any{
+						"jsonrpc": "2.0", "id": id,
+						"result": map[string]any{
+							"sessionId": "s-reg",
+							"configOptions": []any{
+								map[string]any{
+									"id": "model", "category": "model", "currentValue": "claude-opus",
+									"options": []any{
+										map[string]any{"value": "gemini-pro", "name": "Gemini Pro"},
+										map[string]any{"value": "claude-opus", "name": "Claude Opus"},
+									},
+								},
+							},
+						},
+					})
+				case "session/set_config_option":
+					params, _ := req["params"].(map[string]any)
+					val, _ := params["value"].(string)
+					if blockOnSetM {
+						return
+					}
+					go func(rid any, target string) {
+						emit(map[string]any{"jsonrpc": "2.0", "id": rid, "result": map[string]any{"configOptions": []any{}}})
+						if target == "gemini-pro" {
+							emit(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{"sessionId": "s-reg", "update": map[string]any{"sessionUpdate": "usage_update", "size": 1000000, "used": 0}}})
+						}
+					}(id, val)
+				}
+			}), nil
+		}
 	}
+
 	res, err := DiscoverModels(context.Background(), DiscoverModelsOptions{
-		Bridge:        custom,
 		Force:         true,
 		VersionResult: &VersionCheckResult{Found: true, Supported: true, Version: "1.6.0", Fingerprint: "fp-reg"},
 		CommandsWait:  20 * time.Millisecond,
 		UsageWait:     20 * time.Millisecond,
+		Spawn:         makeSpawn(false),
 	})
 	if err != nil {
 		t.Fatalf("DiscoverModels failed: %v", err)
@@ -238,106 +268,25 @@ func TestDiscoveryUsageTimeoutNoStaleReuseAndCancelAborts(t *testing.T) {
 	if len(res.Catalog.Models) != 2 {
 		t.Fatalf("expected 2 models, got %+v", res.Catalog.Models)
 	}
-	// 模型 1 是默认模型（1_000_000），模型 2 切入后没有新 usage_update（且非同家族时 fillFamilyContextWindows 会用 defaultWin 回填，
-	// 但验证期间模型 2 在切换循环内不应拿到模型 1 的 stale size：若模型 1 先报告 200_000 而模型 2 在未发新 usage 前直接被设为 200_000 会被 fillFamilyContextWindows 掩盖，
-	// 因此这里让 default model = m2 (无初始 usage)，m1 先报告 1_000_000，m3 无 usage 且不同家族，确认 m3 不偷 m1 的 1_000_000）。
 	if res.Catalog.Models[0].ContextWindow != 1000000 || res.Catalog.Models[1].ContextWindow != 0 {
 		t.Fatalf("expected m1=1000000 and m2=0 (no stale reuse), got %+v", res.Catalog.Models)
 	}
 
-	// 2. 探测中途 ctx 取消时必须返回错误，绝不把残缺目录当成功缓存。
-	cancelBridge := &discoveryRegressionBridge{
-		listeners:   make(map[string]func(pluginapi.ProcessStdioEvent)),
-		blockOnSetM: true,
-	}
 	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
 	defer cancel()
 	store := &memStore{m: map[string]json.RawMessage{}}
 	_, err = DiscoverModels(ctx, DiscoverModelsOptions{
-		Bridge:        cancelBridge,
 		Store:         store,
 		Force:         true,
 		VersionResult: &VersionCheckResult{Found: true, Supported: true, Version: "1.6.0", Fingerprint: "fp-cancel"},
 		CommandsWait:  20 * time.Millisecond,
 		UsageWait:     20 * time.Millisecond,
+		Spawn:         makeSpawn(true),
 	})
 	if err == nil || (!errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled)) {
 		t.Fatalf("expected context cancel/deadline error, got %v", err)
 	}
 	if _, found, _ := store.Get(context.Background(), CatalogCacheStoreKey); found {
 		t.Fatal("cancelled discovery must NOT cache partial catalog")
-	}
-}
-
-type discoveryRegressionBridge struct {
-	mu          sync.Mutex
-	seq         int
-	listeners   map[string]func(pluginapi.ProcessStdioEvent)
-	blockOnSetM bool
-}
-
-func (b *discoveryRegressionBridge) Resolve(_ context.Context, _ pluginsdk.ProcessResolveRequest) (enginekit.ResolveResult, error) {
-	return enginekit.ResolveResult{Found: true, Path: "/bin/agy", Fingerprint: "fp-reg"}, nil
-}
-
-func (b *discoveryRegressionBridge) Spawn(_ context.Context, _ pluginsdk.ProcessSpawnRequest) (pluginsdk.ProcessSpawnResult, error) {
-	b.mu.Lock()
-	b.seq++
-	id := fmt.Sprintf("dr-%d", b.seq)
-	b.mu.Unlock()
-	return pluginsdk.ProcessSpawnResult{ProcID: id, PID: b.seq, ResolvedCWD: "/tmp/empty"}, nil
-}
-
-func (b *discoveryRegressionBridge) Write(_ context.Context, procID string, data []byte) (pluginsdk.ProcessWriteResult, error) {
-	var msg map[string]any
-	if json.Unmarshal(data, &msg) != nil {
-		return pluginsdk.ProcessWriteResult{BytesWritten: len(data)}, nil
-	}
-	b.mu.Lock()
-	fn := b.listeners[procID]
-	block := b.blockOnSetM
-	b.mu.Unlock()
-	if fn == nil {
-		return pluginsdk.ProcessWriteResult{BytesWritten: len(data)}, nil
-	}
-	emit := func(s string) {
-		fn(pluginapi.ProcessStdioEvent{ProcID: procID, Kind: "stdout", Text: s + "\n"})
-	}
-	switch msg["method"] {
-	case "initialize":
-		go emit(fmt.Sprintf(`{"jsonrpc":"2.0","id":%v,"result":{"protocolVersion":2}}`, msg["id"]))
-	case "session/new":
-		// 默认模型为 alpha-default（不上报 usage_update），模型 1=gemini-pro（上报 1M），模型 2=claude-opus（不上报 usage_update）。
-		go emit(fmt.Sprintf(`{"jsonrpc":"2.0","id":%v,"result":{"sessionId":"s-reg","configOptions":[{"id":"model","category":"model","currentValue":"claude-opus","options":[{"value":"gemini-pro","name":"Gemini Pro"},{"value":"claude-opus","name":"Claude Opus"}]}]}}`, msg["id"]))
-	case "session/set_config_option":
-		params, _ := msg["params"].(map[string]any)
-		val, _ := params["value"].(string)
-		if block {
-			return pluginsdk.ProcessWriteResult{BytesWritten: len(data)}, nil
-		}
-		go func() {
-			emit(fmt.Sprintf(`{"jsonrpc":"2.0","id":%v,"result":{"configOptions":[]}}`, msg["id"]))
-			if val == "gemini-pro" {
-				emit(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-reg","update":{"sessionUpdate":"usage_update","size":1000000,"used":0}}}`)
-			}
-		}()
-	}
-	return pluginsdk.ProcessWriteResult{BytesWritten: len(data)}, nil
-}
-
-func (b *discoveryRegressionBridge) CloseStdin(_ context.Context, _ string) error { return nil }
-
-func (b *discoveryRegressionBridge) Kill(_ context.Context, _ string, _ bool) (pluginsdk.ProcessKillResult, error) {
-	return pluginsdk.ProcessKillResult{OK: true}, nil
-}
-
-func (b *discoveryRegressionBridge) OnEvent(procID string, fn func(pluginapi.ProcessStdioEvent)) func() {
-	b.mu.Lock()
-	b.listeners[procID] = fn
-	b.mu.Unlock()
-	return func() {
-		b.mu.Lock()
-		delete(b.listeners, procID)
-		b.mu.Unlock()
 	}
 }

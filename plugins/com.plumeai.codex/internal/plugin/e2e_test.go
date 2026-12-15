@@ -2,31 +2,74 @@
 package plugin
 
 import (
+	"bufio"
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/wJiaaa/plume-plugins/pkg/enginekit"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.codex/internal/engine"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.codex/internal/host"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.codex/internal/protocol"
 	"github.com/wJiaaa/plume/pkg/pluginapi"
-	"github.com/wJiaaa/plume/pkg/pluginsdk"
 	"github.com/wJiaaa/plume/pkg/pluginsdk/plugintest"
 	"github.com/wJiaaa/plume/pkg/uischema"
 )
+
+type fakeCodexProcess struct {
+	id      string
+	pid     int
+	stdinR  *io.PipeReader
+	stdinW  *io.PipeWriter
+	stdoutR *io.PipeReader
+	stdoutW *io.PipeWriter
+	stderrR *io.PipeReader
+	stderrW *io.PipeWriter
+	exitCh  chan struct{}
+	once    sync.Once
+	writeMu sync.Mutex
+}
+
+func (p *fakeCodexProcess) Stdin() io.WriteCloser { return p.stdinW }
+func (p *fakeCodexProcess) Stdout() io.ReadCloser { return p.stdoutR }
+func (p *fakeCodexProcess) Stderr() io.ReadCloser { return p.stderrR }
+func (p *fakeCodexProcess) PID() int              { return p.pid }
+func (p *fakeCodexProcess) ResolvedCWD() string   { return "/tmp/isolated" }
+func (p *fakeCodexProcess) TempDir() string       { return "" }
+func (p *fakeCodexProcess) Wait() error {
+	<-p.exitCh
+	return nil
+}
+func (p *fakeCodexProcess) CloseStdin() error             { return p.stdinW.Close() }
+func (p *fakeCodexProcess) Terminate(time.Duration) error { p.finish(); return nil }
+func (p *fakeCodexProcess) Kill() error                   { p.finish(); return nil }
+
+func (p *fakeCodexProcess) writeStdout(raw []byte) {
+	p.writeMu.Lock()
+	defer p.writeMu.Unlock()
+	_, _ = p.stdoutW.Write(raw)
+}
+
+func (p *fakeCodexProcess) finish() {
+	p.once.Do(func() {
+		_ = p.stdoutW.Close()
+		_ = p.stderrW.Close()
+		_ = p.stdinW.Close()
+		close(p.exitCh)
+	})
+}
 
 type fakeCodexRuntime struct {
 	mu         sync.Mutex
 	nextProc   int
 	nextTurn   int
 	activeTurn string
-	handlers   map[string][]func(pluginapi.ProcessStdioEvent)
-	anyHandler []func(pluginapi.ProcessStdioEvent)
+	procs      map[string]*fakeCodexProcess
 	steerCh    chan string
 	turnReady  chan string
 	holdTurn   bool
@@ -35,14 +78,14 @@ type fakeCodexRuntime struct {
 
 func newFakeCodexRuntime() *fakeCodexRuntime {
 	return &fakeCodexRuntime{
-		handlers:  make(map[string][]func(pluginapi.ProcessStdioEvent)),
+		procs:     make(map[string]*fakeCodexProcess),
 		steerCh:   make(chan string, 2),
 		turnReady: make(chan string, 2),
 	}
 }
 
-func (f *fakeCodexRuntime) Resolve(context.Context, pluginsdk.ProcessResolveRequest) (protocol.ResolveResult, error) {
-	return protocol.ResolveResult{
+func (f *fakeCodexRuntime) Resolve(context.Context, enginekit.ResolveBinarySpec) (enginekit.ResolveResult, error) {
+	return enginekit.ResolveResult{
 		Found:       true,
 		Path:        "/usr/local/bin/codex",
 		Fingerprint: "codex-fp-1",
@@ -50,37 +93,56 @@ func (f *fakeCodexRuntime) Resolve(context.Context, pluginsdk.ProcessResolveRequ
 	}, nil
 }
 
-func (f *fakeCodexRuntime) Spawn(_ context.Context, req pluginsdk.ProcessSpawnRequest) (pluginsdk.ProcessSpawnResult, error) {
+func (f *fakeCodexRuntime) Spawn(_ context.Context, spec enginekit.ProcessSpec) (enginekit.Process, error) {
 	f.mu.Lock()
 	f.nextProc++
 	pid := 4000 + f.nextProc
 	procID := fmt.Sprintf("codex-%d", f.nextProc)
+	stdinR, stdinW := io.Pipe()
+	stdoutR, stdoutW := io.Pipe()
+	stderrR, stderrW := io.Pipe()
+	p := &fakeCodexProcess{
+		id:      procID,
+		pid:     pid,
+		stdinR:  stdinR,
+		stdinW:  stdinW,
+		stdoutR: stdoutR,
+		stdoutW: stdoutW,
+		stderrR: stderrR,
+		stderrW: stderrW,
+		exitCh:  make(chan struct{}),
+	}
+	f.procs[procID] = p
 	f.mu.Unlock()
 
-	if len(req.Args) > 0 && req.Args[0] == "--version" {
+	if len(spec.Args) > 0 && spec.Args[0] == "--version" {
 		go func() {
-			f.emit(pluginapi.ProcessStdioEvent{ProcID: procID, Kind: "stdout", Text: "codex-cli 0.155.0\n"})
-			f.emit(pluginapi.ProcessStdioEvent{ProcID: procID, Kind: "exit", ExitCode: 0})
+			p.writeStdout([]byte("codex-cli 0.155.0\n"))
+			p.finish()
 		}()
+		return p, nil
 	}
-	return pluginsdk.ProcessSpawnResult{ProcID: procID, PID: pid}, nil
-}
 
-func (f *fakeCodexRuntime) Write(_ context.Context, procID string, data []byte) (pluginsdk.ProcessWriteResult, error) {
-	for _, rawLine := range strings.Split(strings.TrimSpace(string(data)), "\n") {
-		if rawLine == "" {
-			continue
+	go func() {
+		defer func() { _ = stdinR.Close() }()
+		sc := bufio.NewScanner(stdinR)
+		sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+		for sc.Scan() {
+			rawLine := strings.TrimSpace(sc.Text())
+			if rawLine == "" {
+				continue
+			}
+			var frame map[string]any
+			if json.Unmarshal([]byte(rawLine), &frame) != nil {
+				continue
+			}
+			method, _ := frame["method"].(string)
+			id := frame["id"]
+			params, _ := frame["params"].(map[string]any)
+			go f.handleFrame(procID, method, id, params)
 		}
-		var frame map[string]any
-		if json.Unmarshal([]byte(rawLine), &frame) != nil {
-			continue
-		}
-		method, _ := frame["method"].(string)
-		id := frame["id"]
-		params, _ := frame["params"].(map[string]any)
-		go f.handleFrame(procID, method, id, params)
-	}
-	return pluginsdk.ProcessWriteResult{BytesWritten: len(data)}, nil
+	}()
+	return p, nil
 }
 
 func (f *fakeCodexRuntime) handleFrame(procID, method string, id any, params map[string]any) {
@@ -187,56 +249,20 @@ func (f *fakeCodexRuntime) handleFrame(procID, method string, id any, params map
 	}
 }
 
-func (f *fakeCodexRuntime) CloseStdin(_ context.Context, procID string) error {
-	go f.emit(pluginapi.ProcessStdioEvent{ProcID: procID, Kind: "exit", ExitCode: 0})
-	return nil
-}
-
-func (f *fakeCodexRuntime) Kill(_ context.Context, procID string, _ bool) (pluginsdk.ProcessKillResult, error) {
-	go f.emit(pluginapi.ProcessStdioEvent{ProcID: procID, Kind: "exit", ExitCode: 137})
-	return pluginsdk.ProcessKillResult{}, nil
-}
-
-func (f *fakeCodexRuntime) OnEvent(procID string, fn func(pluginapi.ProcessStdioEvent)) func() {
-	f.mu.Lock()
-	f.handlers[procID] = append(f.handlers[procID], fn)
-	f.mu.Unlock()
-	return func() {}
-}
-
-func (f *fakeCodexRuntime) OnAnyEvent(fn func(pluginapi.ProcessStdioEvent)) func() {
-	f.mu.Lock()
-	f.anyHandler = append(f.anyHandler, fn)
-	f.mu.Unlock()
-	return func() {}
-}
-
-func (f *fakeCodexRuntime) emit(ev pluginapi.ProcessStdioEvent) {
-	f.mu.Lock()
-	list := append([]func(pluginapi.ProcessStdioEvent){}, f.handlers[ev.ProcID]...)
-	anyList := append([]func(pluginapi.ProcessStdioEvent){}, f.anyHandler...)
-	f.mu.Unlock()
-	for _, fn := range list {
-		fn(ev)
-	}
-	for _, fn := range anyList {
-		fn(ev)
-	}
-}
-
 func (f *fakeCodexRuntime) emitJSON(procID string, obj any) {
+	f.mu.Lock()
+	p := f.procs[procID]
+	f.mu.Unlock()
+	if p == nil {
+		return
+	}
 	raw, _ := json.Marshal(obj)
-	raw = append(raw, '\n')
-	f.emit(pluginapi.ProcessStdioEvent{
-		ProcID:     procID,
-		Kind:       "stdout",
-		DataBase64: base64.StdEncoding.EncodeToString(raw),
-	})
+	p.writeStdout(append(raw, '\n'))
 }
 
 func TestCodexPluginE2EEngineNativeUIAndRPC(t *testing.T) {
 	rt := newFakeCodexRuntime()
-	p, err := New(Options{ProcessStdio: rt, DisableIdleTimeout: true})
+	p, err := New(Options{ResolveBinary: rt.Resolve, SpawnProcess: rt.Spawn, DisableIdleTimeout: true})
 	if err != nil {
 		t.Fatal(err)
 	}

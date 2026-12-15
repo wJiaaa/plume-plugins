@@ -1,4 +1,5 @@
-// ui_publish.go 实现纯 Go 原生 UI 快照构建与串行单调修订发布（复用 enginekit.PublishDocumentExplicit）。
+// ui_publish.go 实现 5 槽位原生 UI 快照构建与串行单调修订发布（复用 enginekit.PublishDocumentExplicit）。
+// Antigravity 配额侧栏表盘（rail_meter）严格仅在 Antigravity 可用时展示。
 package app
 
 import (
@@ -9,8 +10,10 @@ import (
 	"github.com/wJiaaa/plume-plugins/pkg/acpkit"
 	"github.com/wJiaaa/plume-plugins/pkg/enginekit"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/antigravity"
+	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/presets"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/quota"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/ui"
+	"github.com/wJiaaa/plume/pkg/pluginapi"
 	"github.com/wJiaaa/plume/pkg/pluginsdk"
 )
 
@@ -53,7 +56,8 @@ func (p *Plugin) publishRailMeter(host *pluginsdk.Host) error {
 		cp := *p.lastUsage
 		snapCopy = &cp
 	}
-	ready := p.cachedCLI != nil && p.cachedCLI.Found && p.cachedCLI.Supported
+	agyState := p.engineState(presets.EngineAntigravity)
+	ready := agyState.cachedCLI != nil && agyState.cachedCLI.Found && agyState.cachedCLI.Supported
 	in := ui.RailMeterInput{
 		Locale:              host.Locale(),
 		Snapshot:            snapCopy,
@@ -62,14 +66,14 @@ func (p *Plugin) publishRailMeter(host *pluginsdk.Host) error {
 		Error:               p.usageError,
 		Loading:             p.usageLoading,
 		ReadyForManualQuery: ready,
-		HadActiveMeter:      p.hadActiveMeter,
+		HadActiveMeter:      p.hadActiveMeter && ready,
 		Now:                 p.now(),
 	}
 	binding := p.railMeterUI
 	p.mu.Unlock()
 
 	built := ui.BuildRailMeterDocument(in)
-	if !built.Hidden {
+	if !built.Hidden && ready {
 		p.mu.Lock()
 		p.hadActiveMeter = true
 		p.mu.Unlock()
@@ -85,36 +89,76 @@ func (p *Plugin) buildSettingsState(ctx context.Context, host *pluginsdk.Host) u
 	settings := p.getSettings(ctx, host)
 
 	p.mu.Lock()
+	agyState := p.engineState(presets.EngineAntigravity)
 	var cli antigravity.VersionCheckResult
-	if p.cachedCLI != nil {
-		cli = *p.cachedCLI
+	if agyState.cachedCLI != nil {
+		cli = *agyState.cachedCLI
 	}
 	activeProfiles := 0
-	if p.pool != nil {
-		activeProfiles = p.pool.Size()
+	for _, pool := range p.pools {
+		if pool != nil {
+			activeProfiles += pool.Size()
+		}
 	}
 	activeTurns := len(p.activeTurns)
-	var models []antigravity.DiscoveredModel
-	var cmds []acpkit.SlashCommand
-	var fromCache bool
-	var cachedAt int64
-	if p.lastDiscovery != nil {
-		models = append([]antigravity.DiscoveredModel(nil), p.lastDiscovery.Catalog.Models...)
-		cmds = append([]acpkit.SlashCommand(nil), p.lastDiscovery.Catalog.Commands...)
-		fromCache = p.lastDiscovery.FromCache
-		cachedAt = p.lastDiscovery.Catalog.FetchedAtMs
+
+	allPresets := presets.All()
+	slots := make([]ui.EngineSlotStatus, 0, len(allPresets))
+	var (
+		allModels  []pluginapi.EngineModel
+		allCmds    []acpkit.SlashCommand
+		modelsErrs []string
+		anyLoading bool
+		fromCache  bool
+		cachedAt   int64
+	)
+	for _, preset := range allPresets {
+		es := p.engineState(preset.ID)
+		slot := ui.EngineSlotStatus{
+			ID:          preset.ID,
+			DisplayName: preset.DisplayName,
+			Binary:      preset.Binary,
+			AuthWarning: es.authWarning,
+		}
+		if es.cachedCLI != nil {
+			slot.Found = es.cachedCLI.Found
+			slot.Supported = es.cachedCLI.Supported
+			slot.Path = es.cachedCLI.Path
+			slot.Version = es.cachedCLI.Version
+			slot.Error = es.cachedCLI.Error
+		}
+		if es.lastDiscovery != nil {
+			slot.ModelCount = len(es.lastDiscovery.Catalog.Models)
+			allModels = append(allModels, toEngineModels(preset.ID, es.lastDiscovery.Catalog.Models)...)
+			allCmds = append(allCmds, es.lastDiscovery.Catalog.Commands...)
+			if es.lastDiscovery.FromCache {
+				fromCache = true
+			}
+			if es.lastDiscovery.Catalog.FetchedAtMs > cachedAt {
+				cachedAt = es.lastDiscovery.Catalog.FetchedAtMs
+			}
+		}
+		if es.modelsLoading {
+			anyLoading = true
+		}
+		if es.modelsError != "" && slot.Found {
+			modelsErrs = append(modelsErrs, preset.DisplayName+": "+es.modelsError)
+		}
+		slots = append(slots, slot)
 	}
+
 	var usageSnap *quota.UsageSnapshot
 	if p.lastUsage != nil {
 		cp := *p.lastUsage
 		usageSnap = &cp
 	}
 	form := ui.SettingsFormValues{
-		OverridePath:      settings.OverridePath,
-		SandboxMode:       settings.SandboxMode,
-		PermissionPolicy:  settings.PermissionPolicy,
-		AutoTitleMode:     settings.AutoTitleMode,
-		ExtraBlockedRoots: strings.Join(settings.ExtraBlockedRoots, "\n"),
+		OverridePath:         settings.OverridePath,
+		OverridePathGemini:   settings.OverridePathGemini,
+		OverridePathOpenCode: settings.OverridePathOpenCode,
+		OverridePathKiro:     settings.OverridePathKiro,
+		OverridePathQwen:     settings.OverridePathQwen,
+		AutoTitleMode:        settings.AutoTitleMode,
 	}
 	if p.formDraft != nil {
 		form = *p.formDraft
@@ -122,8 +166,9 @@ func (p *Plugin) buildSettingsState(ctx context.Context, host *pluginsdk.Host) u
 	st := ui.NativeSettingsState{
 		Locale:           host.Locale(),
 		CLI:              cli,
+		Slots:            slots,
 		SSHWarning:       ui.FormatSSHWarning(host.Locale(), cli.SSHEnvVar),
-		AuthWarning:      p.authWarning,
+		AuthWarning:      agyState.authWarning,
 		ActiveProfiles:   activeProfiles,
 		ActiveTurns:      activeTurns,
 		UsageSnapshot:    usageSnap,
@@ -131,12 +176,12 @@ func (p *Plugin) buildSettingsState(ctx context.Context, host *pluginsdk.Host) u
 		UsageCircuitMsg:  p.usageCircuitMsg,
 		UsageError:       p.usageError,
 		UsageLoading:     p.usageLoading,
-		Models:           models,
-		Commands:         cmds,
+		AllModels:        allModels,
+		Commands:         allCmds,
 		ModelsFromCache:  fromCache,
 		ModelsCachedAtMs: cachedAt,
-		ModelsError:      p.modelsError,
-		ModelsLoading:    p.modelsLoading,
+		ModelsError:      strings.Join(modelsErrs, "; "),
+		ModelsLoading:    anyLoading,
 		Form:             form,
 		FormError:        p.formError,
 		FormSuccess:      p.formSuccess,
@@ -147,24 +192,32 @@ func (p *Plugin) buildSettingsState(ctx context.Context, host *pluginsdk.Host) u
 }
 
 type saveSettingsInput struct {
-	OverridePath      string
-	SandboxMode       string
-	PermissionPolicy  string
-	AutoTitleMode     string
-	ExtraBlockedRoots any
+	OverridePath         string
+	OverridePathGemini   string
+	OverridePathOpenCode string
+	OverridePathKiro     string
+	OverridePathQwen     string
+	AutoTitleMode        string
 }
 
 func (p *Plugin) applySaveSettings(ctx context.Context, host *pluginsdk.Host, in saveSettingsInput) (NormalizedSettings, int, error) {
-	prev := p.getSettings(ctx, host)
-	overridePath, err := ValidateOverridePath(in.OverridePath)
+	vAgy, err := ValidateOverridePath(in.OverridePath)
 	if err != nil {
 		return NormalizedSettings{}, 0, err
 	}
-	sandboxMode, err := ValidateSandboxMode(in.SandboxMode)
+	vGemini, err := ValidateOverridePath(in.OverridePathGemini)
 	if err != nil {
 		return NormalizedSettings{}, 0, err
 	}
-	policy, err := ValidatePermissionPolicy(in.PermissionPolicy)
+	vOpenCode, err := ValidateOverridePath(in.OverridePathOpenCode)
+	if err != nil {
+		return NormalizedSettings{}, 0, err
+	}
+	vKiro, err := ValidateOverridePath(in.OverridePathKiro)
+	if err != nil {
+		return NormalizedSettings{}, 0, err
+	}
+	vQwen, err := ValidateOverridePath(in.OverridePathQwen)
 	if err != nil {
 		return NormalizedSettings{}, 0, err
 	}
@@ -172,29 +225,31 @@ func (p *Plugin) applySaveSettings(ctx context.Context, host *pluginsdk.Host, in
 	if err != nil {
 		return NormalizedSettings{}, 0, err
 	}
-	roots, err := ParseExtraBlockedRootsInput(in.ExtraBlockedRoots)
+
+	next := NormalizedSettings{
+		OverridePath:         vAgy,
+		OverridePathGemini:   vGemini,
+		OverridePathOpenCode: vOpenCode,
+		OverridePathKiro:     vKiro,
+		OverridePathQwen:     vQwen,
+		AutoTitleMode:        autoTitleMode,
+	}
+	changedIDs, err := p.saveSettings(ctx, host, next)
 	if err != nil {
 		return NormalizedSettings{}, 0, err
 	}
 
-	next := NormalizedSettings{
-		OverridePath:      overridePath,
-		SandboxMode:       sandboxMode,
-		PermissionPolicy:  policy,
-		AutoTitleMode:     autoTitleMode,
-		ExtraBlockedRoots: roots,
-	}
-	if err := PersistNormalizedSettings(ctx, host, next); err != nil {
-		return NormalizedSettings{}, 0, err
-	}
-	p.setCachedSettings(next)
-
 	retired := 0
-	if prev.OverridePath != next.OverridePath || prev.SandboxMode != next.SandboxMode {
-		retired = p.retireAllPools()
-		p.invalidateVersionCache()
-		_ = p.catalogCache.Invalidate(ctx)
-		_ = host.NotifyProviderChanged(ctx, "settings_changed")
+	if len(changedIDs) > 0 {
+		// 仅退休发生变更的单一引擎池并失效其缓存，绝不误杀其余 4 个引擎的活跃回合。
+		retired = p.retireEnginePools(changedIDs)
+		for _, id := range changedIDs {
+			p.invalidateVersionCacheFor(id)
+			_ = p.catalogCacheFor(id).Invalidate(ctx)
+		}
+		if host != nil {
+			_ = host.NotifyProviderChanged(ctx, "settings_changed")
+		}
 	}
 	return next, retired, nil
 }

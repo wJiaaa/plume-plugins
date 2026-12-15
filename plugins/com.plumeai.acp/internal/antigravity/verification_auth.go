@@ -2,7 +2,6 @@
 package antigravity
 
 import (
-	"fmt"
 	"regexp"
 	"strings"
 )
@@ -126,15 +125,7 @@ func RedactVerificationTokens(text string) string {
 	return out
 }
 
-// BuildAuthGuidance 生成脱敏中文登录修复指引；若处于 SSH 环境则强调在对应远程终端登录。
+// BuildAuthGuidance 生成带 unauthorized 关键词的脱敏登录修复指引；若处于 SSH 环境则强调在对应远程终端登录。
 func BuildAuthGuidance(sshEnvVar string) string {
-	trimmed := strings.TrimSpace(sshEnvVar)
-	if trimmed != "" {
-		envLabel := ""
-		if safeSSHEnvRe.MatchString(trimmed) {
-			envLabel = fmt.Sprintf("（%s）", trimmed)
-		}
-		return fmt.Sprintf("Antigravity 登录态已失效或尚未登录。检测到当前会话处于 SSH 远程环境%s，远程与本机桌面登录凭证相互隔离；请在该 SSH 主机的终端执行 `%s` 完成登录，完成后返回 Plume 重试。", envLabel, AgyLoginCommand)
-	}
-	return fmt.Sprintf("Antigravity 登录态已失效或尚未登录。请在当前终端执行 `%s` 完成登录，完成后返回 Plume 重试。", AgyLoginCommand)
+	return MsgAuthGuidance(sshEnvVar)
 }

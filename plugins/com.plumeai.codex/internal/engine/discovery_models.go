@@ -47,15 +47,14 @@ var (
 	}
 )
 
-// CLIInfo 描述本机 codex 可执行文件探测结果（含宿主下发的只读受保护目录列表）。
+// CLIInfo 描述本机 codex 可执行文件探测结果。
 type CLIInfo struct {
-	Found         bool     `json:"found"`
-	Path          string   `json:"path,omitempty"`
-	Version       *string  `json:"version,omitempty"`
-	Fingerprint   string   `json:"fingerprint,omitempty"`
-	Platform      string   `json:"platform,omitempty"`
-	ProtectedDirs []string `json:"protectedDirs,omitempty"`
-	Error         string   `json:"error,omitempty"`
+	Found       bool    `json:"found"`
+	Path        string  `json:"path,omitempty"`
+	Version     *string `json:"version,omitempty"`
+	Fingerprint string  `json:"fingerprint,omitempty"`
+	Platform    string  `json:"platform,omitempty"`
+	Error       string  `json:"error,omitempty"`
 }
 
 // CachedModelMeta 记录单个模型的默认思考强度、支持档位与 Fast mode 支持标记。

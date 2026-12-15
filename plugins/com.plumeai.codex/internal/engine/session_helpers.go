@@ -98,13 +98,6 @@ func (c *SessionCoordinator) dispatchTurnStart(
 				cur = stripParamKey(cur, "summary")
 				continue
 			}
-			if effectiveMode == "full" {
-				if _, isObj := cur["approvalPolicy"].(map[string]any); isObj {
-					cur = stripParamKey(cur, "approvalPolicy")
-					cur["approvalPolicy"] = "never"
-					continue
-				}
-			}
 			if cur["additionalContext"] != nil {
 				strippedAddCtx = true
 				cur = stripAdditionalContextAndPreserve(cur, effectiveMode, systemPromptAppend)

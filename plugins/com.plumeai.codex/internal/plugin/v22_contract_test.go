@@ -1,4 +1,4 @@
-// v22_contract_test.go 验证 manifest.json v2.2 清单契约、线级 Force 模型探测穿透/错误冒泡、oneshot、state.sync 与纯手动配额刷新。
+// v22_contract_test.go 验证 manifest.json v2.3 直跑清单契约、线级 Force 模型探测穿透/错误冒泡、oneshot、state.sync 与纯手动配额刷新。
 package plugin
 
 import (
@@ -35,20 +35,24 @@ func TestV22ManifestContractAndIdentityParity(t *testing.T) {
 		t.Fatalf("manifest.Validate() failed: %v", err)
 	}
 
-	if m.ID != PluginID || m.Version != "0.4.1" || PluginVersion != "0.4.1" {
+	if m.ID != PluginID || m.Version != "0.5.0" || PluginVersion != "0.5.0" {
 		t.Fatalf("unexpected manifest identity: id=%q version=%q const=%q", m.ID, m.Version, PluginVersion)
 	}
-	if m.API != pluginapi.V2_2Range {
-		t.Fatalf("expected manifest API=%+v, got %+v", pluginapi.V2_2Range, m.API)
+	if m.API != PluginAPIRange {
+		t.Fatalf("expected manifest API=%+v, got %+v", PluginAPIRange, m.API)
+	}
+	if m.Execution != pluginapi.ExecutionDirect || m.EffectiveExecution() != pluginapi.ExecutionDirect {
+		t.Fatalf("expected manifest execution=direct, got raw=%q effective=%q", m.Execution, m.EffectiveExecution())
 	}
 
-	p, err := New(Options{ProcessStdio: newFakeCodexRuntime(), DisableIdleTimeout: true})
+	rt := newFakeCodexRuntime()
+	p, err := New(Options{ResolveBinary: rt.Resolve, SpawnProcess: rt.Spawn, DisableIdleTimeout: true})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer p.Shutdown("test_done")
 	h := plugintest.New(t, p.Server(), plugintest.WithAllCapabilities())
-	if hello := h.Hello(); hello.PluginID != m.ID || hello.PluginVersion != m.Version || hello.Selected != (pluginapi.Version{Major: 2, Minor: 2}) {
+	if hello := h.Hello(); hello.PluginID != m.ID || hello.PluginVersion != m.Version || hello.Selected != (pluginapi.Version{Major: 2, Minor: 3}) {
 		t.Fatalf("Hello identity mismatch manifest: hello=%+v manifest=(%s,%s,%+v)", hello, m.ID, m.Version, m.API)
 	}
 
@@ -86,25 +90,18 @@ func TestV22ManifestContractAndIdentityParity(t *testing.T) {
 		t.Fatal("codex nativeTools must not include schedule")
 	}
 
-	// 验证 process.stdio searchHints 跨平台覆盖与边界约束。
-	var procCap *pluginapi.CapabilityGrant
-	for i := range m.Capabilities {
-		if m.Capabilities[i].Name == pluginapi.CapProcessStdio {
-			procCap = &m.Capabilities[i]
-			break
+	// 直跑插件不再声明 process.stdio 能力，跨平台搜索提示收归 protocol.CodexBinarySearchHints。
+	for _, capGrant := range m.Capabilities {
+		if capGrant.Name == pluginapi.CapProcessStdio {
+			t.Fatal("direct execution manifest must NOT declare process.stdio capability")
 		}
 	}
-	if procCap == nil {
-		t.Fatal("missing process.stdio capability")
-	}
-	if len(procCap.SearchHints) == 0 || len(procCap.SearchHints) > pluginapi.MaxSearchHintsPerCap {
-		t.Fatalf("unexpected searchHints count: %d", len(procCap.SearchHints))
+	hints := protocol.CodexBinarySearchHints()
+	if len(hints) == 0 {
+		t.Fatal("expected non-empty CodexBinarySearchHints")
 	}
 	var sawDarwin, sawLinux, sawWindows bool
-	for _, hint := range procCap.SearchHints {
-		if !pluginapi.ValidSearchHintRoot(hint.Root) {
-			t.Fatalf("invalid searchHint root: %q", hint.Root)
-		}
+	for _, hint := range hints {
 		if strings.Contains(hint.Subpath, "..") || strings.Contains(hint.Glob, "..") {
 			t.Fatalf("searchHint must not contain '..': %+v", hint)
 		}
@@ -118,7 +115,7 @@ func TestV22ManifestContractAndIdentityParity(t *testing.T) {
 		}
 	}
 	if !sawDarwin || !sawLinux || !sawWindows {
-		t.Fatalf("searchHints should cover darwin/linux/windows: darwin=%v linux=%v windows=%v", sawDarwin, sawLinux, sawWindows)
+		t.Fatalf("CodexBinarySearchHints should cover darwin/linux/windows: darwin=%v linux=%v windows=%v", sawDarwin, sawLinux, sawWindows)
 	}
 }
 
@@ -153,7 +150,7 @@ func TestV22WireEngineModelsForceBypassAndErrorBubbling(t *testing.T) {
 		return true
 	}
 
-	p, err := New(Options{ProcessStdio: rt, DisableIdleTimeout: true})
+	p, err := New(Options{ResolveBinary: rt.Resolve, SpawnProcess: rt.Spawn, DisableIdleTimeout: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -233,12 +230,12 @@ func TestV22WireEngineModelsForceBypassAndErrorBubbling(t *testing.T) {
 		}
 	}
 
-	// 1. Hello 握手（验证 v2.2 协商与版本对齐）。
+	// 1. Hello 握手（验证 v2.3 协商与版本对齐）。
 	helloEnv := callPlugin("h:1", pluginapi.OpHello, pluginapi.HelloRequest{
 		PluginID:       PluginID,
 		PluginVersion:  PluginVersion,
 		ManifestSHA256: strings.Repeat("a", 64),
-		API:            pluginapi.V2_2Range,
+		API:            pluginapi.V2_3Range,
 		Nonce:          "0123456789abcdef0123456789abcdef",
 	})
 	if helloEnv.Error != nil {
@@ -315,7 +312,7 @@ func TestV22RailMeterManualOnlyAndStateSyncAndOneshotE2E(t *testing.T) {
 		return false
 	}
 
-	p, err := New(Options{ProcessStdio: rt, DisableIdleTimeout: true})
+	p, err := New(Options{ResolveBinary: rt.Resolve, SpawnProcess: rt.Spawn, DisableIdleTimeout: true})
 	if err != nil {
 		t.Fatal(err)
 	}

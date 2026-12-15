@@ -1,15 +1,16 @@
 {
   "manifestVersion": 2,
   "id": "com.plumeai.acp",
-  "version": "0.2.1",
-  "displayName": "Antigravity (ACP)",
-  "description": "独立外部 ACP 协议执行引擎插件，安全接入本机 Antigravity (agy) CLI。",
+  "version": "0.3.0",
+  "displayName": "ACP CLI Engines",
+  "description": "Trusted direct-execution ACP v2 engine hub for Antigravity, Gemini CLI, OpenCode, Kiro CLI, and Qwen Code.",
   "api": {
     "major": 2,
-    "minMinor": 0,
-    "maxMinor": 2
+    "minMinor": 3,
+    "maxMinor": 3
   },
   "runtime": "native-bin",
+  "execution": "direct",
   "artifacts": {
     "darwin-arm64": {
       "path": "bin/darwin-arm64/plugin",
@@ -17,11 +18,14 @@
       "size": 4443186
     }
   },
+  "events": [
+    "session.deleted"
+  ],
   "engines": [
     {
       "id": "antigravity",
       "displayName": "Antigravity (ACP)",
-      "description": "通过 ACP 协议调用本机 agy 执行多步编码对话",
+      "description": "Antigravity CLI (agy) via ACP with native tools, Plan/Auto modes, subagents, and quota telemetry.",
       "icon": "gemini",
       "modelMode": "own_models",
       "capabilities": {
@@ -49,124 +53,179 @@
         "interaction",
         "schedule"
       ]
+    },
+    {
+      "id": "gemini",
+      "displayName": "Gemini CLI (ACP)",
+      "description": "Google Gemini CLI via ACP mode with @path file mentions and step approval.",
+      "icon": "gemini",
+      "modelMode": "own_models",
+      "capabilities": {
+        "compact": false,
+        "autoTitle": false,
+        "oneshotText": false,
+        "revert": false,
+        "fork": false,
+        "steer": false,
+        "cwdCommands": false,
+        "mcpBridge": true,
+        "nativeSubagents": false,
+        "contextEstimate": true,
+        "idleCompaction": false,
+        "sessionLock": false,
+        "approvalGranularity": "step"
+      },
+      "nativeTools": [
+        "fs",
+        "shell",
+        "search",
+        "web"
+      ]
+    },
+    {
+      "id": "opencode",
+      "displayName": "OpenCode (ACP)",
+      "description": "OpenCode CLI via ACP with Build/Plan modes, child session updates, and @path file mentions.",
+      "icon": "code",
+      "modelMode": "own_models",
+      "capabilities": {
+        "compact": true,
+        "autoTitle": true,
+        "oneshotText": true,
+        "revert": false,
+        "fork": true,
+        "steer": false,
+        "cwdCommands": false,
+        "mcpBridge": true,
+        "nativeSubagents": true,
+        "contextEstimate": true,
+        "idleCompaction": false,
+        "sessionLock": false,
+        "approvalGranularity": "step"
+      },
+      "nativeTools": [
+        "fs",
+        "shell",
+        "search",
+        "subagents",
+        "web"
+      ]
+    },
+    {
+      "id": "kiro",
+      "displayName": "Kiro CLI (ACP)",
+      "description": "Kiro CLI v3 agent engine via ACP with explicit autopilot safety and effortLevel control.",
+      "icon": "sparkles",
+      "modelMode": "own_models",
+      "capabilities": {
+        "compact": true,
+        "autoTitle": true,
+        "oneshotText": true,
+        "revert": false,
+        "fork": false,
+        "steer": false,
+        "cwdCommands": false,
+        "mcpBridge": true,
+        "nativeSubagents": true,
+        "contextEstimate": true,
+        "idleCompaction": false,
+        "sessionLock": false,
+        "approvalGranularity": "step"
+      },
+      "nativeTools": [
+        "fs",
+        "shell",
+        "search",
+        "subagents"
+      ]
+    },
+    {
+      "id": "qwen",
+      "displayName": "Qwen Code (ACP)",
+      "description": "Qwen Code CLI via ACP with interactive user_question cards and /compress support.",
+      "icon": "terminal",
+      "modelMode": "own_models",
+      "capabilities": {
+        "compact": true,
+        "autoTitle": false,
+        "oneshotText": false,
+        "revert": false,
+        "fork": false,
+        "steer": false,
+        "cwdCommands": false,
+        "mcpBridge": true,
+        "nativeSubagents": true,
+        "contextEstimate": true,
+        "idleCompaction": false,
+        "sessionLock": false,
+        "approvalGranularity": "step"
+      },
+      "nativeTools": [
+        "fs",
+        "shell",
+        "search",
+        "subagents",
+        "web",
+        "interaction"
+      ]
     }
   ],
   "capabilities": [
     {
-      "name": "process.stdio",
-      "binaries": [
-        "agy"
-      ],
-      "searchHints": [
-        {
-          "root": "PATH"
-        },
-        {
-          "root": "HOME",
-          "subpath": ".antigravity/antigravity/bin"
-        },
-        {
-          "root": "HOME",
-          "subpath": ".local/bin"
-        },
-        {
-          "root": "APPLICATIONS",
-          "subpath": "Antigravity.app/Contents/Resources/app/bin",
-          "os": "darwin"
-        },
-        {
-          "root": "HOME",
-          "subpath": "Applications/Antigravity.app/Contents/Resources/app/bin",
-          "os": "darwin"
-        },
-        {
-          "root": "USR_LOCAL",
-          "subpath": "bin",
-          "os": "darwin"
-        },
-        {
-          "root": "OPT",
-          "subpath": "homebrew/bin",
-          "os": "darwin"
-        },
-        {
-          "root": "USR_LOCAL",
-          "subpath": "bin",
-          "os": "linux"
-        },
-        {
-          "root": "OPT",
-          "subpath": "antigravity/bin",
-          "os": "linux"
-        },
-        {
-          "root": "LOCALAPPDATA",
-          "subpath": "Programs/Antigravity/resources/app/bin",
-          "os": "windows"
-        },
-        {
-          "root": "PROGRAMFILES",
-          "subpath": "Antigravity/resources/app/bin",
-          "os": "windows"
-        }
-      ],
-      "reason": "由宿主代管运行本机 agy ACP 子进程与版本/配额探测"
-    },
-    {
       "name": "approval.request",
-      "reason": "将敏感操作与工作区外读写交给 Plume 原生审批卡人工确认"
+      "reason": "Route ACP step permission requests to Plume native approval cards."
     },
     {
       "name": "human.request",
-      "reason": "将代理的交互式提问转为 Plume 原生提问卡"
+      "reason": "Bridge ACP elicitations, interactive questions, and verification links to Plume UI."
     },
     {
       "name": "media.rw",
-      "reason": "只读读取本轮随消息发送的图片附件并转为多模态内容块"
+      "reason": "Read host media attachments and persist raster tool output images."
     },
     {
       "name": "session_store.read",
-      "reason": "读取 Plume 会话与 ACP 原生会话的持久化绑定状态"
+      "reason": "Read persisted Plume-to-ACP session bindings per engine slot."
     },
     {
       "name": "session_store.write",
-      "reason": "保存 Plume 会话与 ACP 原生会话的持久化绑定状态"
+      "reason": "Persist Plume-to-ACP session bindings per engine slot."
     },
     {
       "name": "store.read",
-      "reason": "读取模型目录缓存与手动配额查询快照"
+      "reason": "Read per-engine model catalog caches and manual quota snapshots."
     },
     {
       "name": "store.write",
-      "reason": "持久化模型目录缓存与手动配额查询快照"
+      "reason": "Persist per-engine model catalog caches and manual quota snapshots."
     },
     {
       "name": "settings.read",
-      "reason": "读取 agy 路径覆盖、沙箱档位与权限策略设置"
+      "reason": "Read ACP engine path overrides and auto-title preferences."
     },
     {
       "name": "settings.write",
-      "reason": "保存 Antigravity (ACP) 插件设置项"
+      "reason": "Save ACP engine path overrides and preferences."
     },
     {
       "name": "ui.publish",
-      "reason": "发布 Antigravity (ACP) 原生设置页与左侧活动栏配额环形指示器"
+      "reason": "Publish grouped ACP native settings and Antigravity sidebar quota meter."
     },
     {
       "name": "ui.host_action",
-      "reason": "支持原生设置页触发宿主通知等受控交互动作"
+      "reason": "Trigger controlled host notifications from the ACP native settings page."
     }
   ],
   "uiSlots": [
     {
       "kind": "native_settings",
       "id": "acp-settings",
-      "title": "Antigravity (ACP)"
+      "title": "ACP CLI Engines"
     },
     {
       "kind": "rail_meter",
       "id": "acp-quota",
-      "title": "Antigravity 配额",
+      "title": "Antigravity Quota",
       "icon": "gemini",
       "order": 20
     },
@@ -267,7 +326,7 @@
     }
   ],
   "limits": {
-    "maxToolConcurrency": 4
+    "maxToolConcurrency": 8
   },
   "activation": {
     "mode": "onDemand"

@@ -1,85 +1,121 @@
-// client_test.go 验证容错 JSON-RPC 2.0 字节级切帧、超限窥探、双向反向请求与错误分类。
+// client_test.go 验证原生管道 JSON-RPC 2.0 字节级切帧、超限窥探、双向反向请求、错误分类与搜索提示校验。
 package protocol
 
 import (
+	"bufio"
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"io"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
-	"github.com/wJiaaa/plume/pkg/pluginapi"
-	"github.com/wJiaaa/plume/pkg/pluginsdk"
+	"github.com/wJiaaa/plume-plugins/pkg/enginekit"
 )
 
-type fakeStdio struct {
-	mu       sync.Mutex
-	writes   []string
-	handlers map[string][]func(pluginapi.ProcessStdioEvent)
-	onWrite  func(procID string, data []byte)
+type fakeExitError struct {
+	code   int
+	signal string
+	msg    string
 }
 
-func newFakeStdio() *fakeStdio {
-	return &fakeStdio{handlers: make(map[string][]func(pluginapi.ProcessStdioEvent))}
-}
-
-func (f *fakeStdio) Resolve(context.Context, pluginsdk.ProcessResolveRequest) (ResolveResult, error) {
-	return ResolveResult{Found: true, Path: "/usr/local/bin/codex", Fingerprint: "fp-1"}, nil
-}
-
-func (f *fakeStdio) Spawn(context.Context, pluginsdk.ProcessSpawnRequest) (pluginsdk.ProcessSpawnResult, error) {
-	return pluginsdk.ProcessSpawnResult{ProcID: "p-1", PID: 100}, nil
-}
-
-func (f *fakeStdio) Write(_ context.Context, procID string, data []byte) (pluginsdk.ProcessWriteResult, error) {
-	f.mu.Lock()
-	f.writes = append(f.writes, string(data))
-	cb := f.onWrite
-	f.mu.Unlock()
-	if cb != nil {
-		cb(procID, append([]byte(nil), data...))
+func (e fakeExitError) Error() string {
+	if e.msg != "" {
+		return e.msg
 	}
-	return pluginsdk.ProcessWriteResult{BytesWritten: len(data)}, nil
+	return "fake process exited"
+}
+func (e fakeExitError) ExitCode() int  { return e.code }
+func (e fakeExitError) Signal() string { return e.signal }
+
+type fakePipeProcess struct {
+	pid     int
+	stdinR  *io.PipeReader
+	stdinW  io.WriteCloser
+	stdoutR *io.PipeReader
+	stdoutW *io.PipeWriter
+	stderrR *io.PipeReader
+	stderrW *io.PipeWriter
+
+	exitOnce sync.Once
+	exitCh   chan struct{}
+	exitErr  error
 }
 
-func (f *fakeStdio) CloseStdin(context.Context, string) error { return nil }
-func (f *fakeStdio) Kill(context.Context, string, bool) (pluginsdk.ProcessKillResult, error) {
-	return pluginsdk.ProcessKillResult{}, nil
-}
-
-func (f *fakeStdio) OnEvent(procID string, fn func(pluginapi.ProcessStdioEvent)) func() {
-	f.mu.Lock()
-	f.handlers[procID] = append(f.handlers[procID], fn)
-	f.mu.Unlock()
-	return func() {}
-}
-
-func (f *fakeStdio) emit(ev pluginapi.ProcessStdioEvent) {
-	f.mu.Lock()
-	list := append([]func(pluginapi.ProcessStdioEvent){}, f.handlers[ev.ProcID]...)
-	f.mu.Unlock()
-	for _, fn := range list {
-		fn(ev)
+func newFakePipeProcess(onLine func(p *fakePipeProcess, line []byte)) *fakePipeProcess {
+	stdinR, stdinW := io.Pipe()
+	stdoutR, stdoutW := io.Pipe()
+	stderrR, stderrW := io.Pipe()
+	p := &fakePipeProcess{
+		pid:     100,
+		stdinR:  stdinR,
+		stdinW:  stdinW,
+		stdoutR: stdoutR,
+		stdoutW: stdoutW,
+		stderrR: stderrR,
+		stderrW: stderrW,
+		exitCh:  make(chan struct{}),
 	}
+	go func() {
+		defer func() { _ = stdinR.Close() }()
+		sc := bufio.NewScanner(stdinR)
+		sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+		for sc.Scan() {
+			if onLine != nil {
+				onLine(p, append([]byte(nil), sc.Bytes()...))
+			}
+		}
+	}()
+	return p
 }
 
-func (f *fakeStdio) emitStdoutBytes(procID string, raw []byte) {
-	f.emit(pluginapi.ProcessStdioEvent{
-		ProcID:     procID,
-		Kind:       "stdout",
-		DataBase64: base64.StdEncoding.EncodeToString(raw),
+func (p *fakePipeProcess) Stdin() io.WriteCloser { return p.stdinW }
+func (p *fakePipeProcess) Stdout() io.ReadCloser { return p.stdoutR }
+func (p *fakePipeProcess) Stderr() io.ReadCloser { return p.stderrR }
+func (p *fakePipeProcess) PID() int              { return p.pid }
+func (p *fakePipeProcess) ResolvedCWD() string   { return "/tmp/isolated" }
+func (p *fakePipeProcess) TempDir() string       { return "" }
+func (p *fakePipeProcess) Wait() error {
+	<-p.exitCh
+	return p.exitErr
+}
+func (p *fakePipeProcess) CloseStdin() error { return p.stdinW.Close() }
+func (p *fakePipeProcess) Terminate(time.Duration) error {
+	p.finish(nil)
+	return nil
+}
+func (p *fakePipeProcess) Kill() error {
+	p.finish(fakeExitError{code: -1, signal: "SIGKILL"})
+	return nil
+}
+
+func (p *fakePipeProcess) writeStdout(raw []byte) {
+	_, _ = p.stdoutW.Write(raw)
+}
+
+func (p *fakePipeProcess) writeStderr(raw []byte) {
+	_, _ = p.stderrW.Write(raw)
+}
+
+func (p *fakePipeProcess) finish(err error) {
+	p.exitOnce.Do(func() {
+		p.exitErr = err
+		_ = p.stdoutW.Close()
+		_ = p.stderrW.Close()
+		_ = p.stdinW.Close()
+		close(p.exitCh)
 	})
 }
 
 func TestClientUTF8ChunkReassemblyAndLineSeparators(t *testing.T) {
-	stdio := newFakeStdio()
+	proc := newFakePipeProcess(nil)
+	defer proc.finish(nil)
+
 	notifCh := make(chan map[string]any, 4)
 	client := NewClient(ClientOptions{
-		ProcessStdio: stdio,
-		ProcID:       "p1",
+		Process: proc,
 		OnNotification: func(method string, params map[string]any) {
 			if method == "item/agentMessage/delta" {
 				notifCh <- params
@@ -92,8 +128,8 @@ func TestClientUTF8ChunkReassemblyAndLineSeparators(t *testing.T) {
 	frame := []byte("{\"method\":\"item/agentMessage/delta\",\"params\":{\"delta\":\"你好\u2028世界\u2029\"}}\r\n")
 	// 故意在多字节 UTF-8 字符中间切分。
 	splitAt := strings.Index(string(frame), "你好") + 1
-	stdio.emitStdoutBytes("p1", frame[:splitAt])
-	stdio.emitStdoutBytes("p1", frame[splitAt:])
+	proc.writeStdout(frame[:splitAt])
+	proc.writeStdout(frame[splitAt:])
 
 	select {
 	case params := <-notifCh:
@@ -106,10 +142,8 @@ func TestClientUTF8ChunkReassemblyAndLineSeparators(t *testing.T) {
 }
 
 func TestClientRequestResponseAndOversizedPeek(t *testing.T) {
-	stdio := newFakeStdio()
 	oversizedCh := make(chan OversizedNotification, 2)
-	var client *Client
-	stdio.onWrite = func(procID string, data []byte) {
+	proc := newFakePipeProcess(func(p *fakePipeProcess, data []byte) {
 		var req map[string]any
 		if json.Unmarshal(data, &req) != nil {
 			return
@@ -119,18 +153,18 @@ func TestClientRequestResponseAndOversizedPeek(t *testing.T) {
 		switch method {
 		case "ping":
 			resp, _ := json.Marshal(map[string]any{"id": id, "result": map[string]any{"ok": true}})
-			go stdio.emitStdoutBytes(procID, append(resp, '\n'))
+			go p.writeStdout(append(resp, '\n'))
 		case "big":
 			// 响应体嵌套 "method":"POST" 且总长度超限，绝不可误判为 server request。
 			huge := strings.Repeat("x", 600)
 			line := `{"id":` + string(mustMarshal(id)) + `,"result":{"blob":"` + huge + `","http":{"method":"POST"}}}` + "\n"
-			go stdio.emitStdoutBytes(procID, []byte(line))
+			go p.writeStdout([]byte(line))
 		}
-	}
+	})
+	defer proc.finish(nil)
 
-	client = NewClient(ClientOptions{
-		ProcessStdio:            stdio,
-		ProcID:                  "p1",
+	client := NewClient(ClientOptions{
+		Process:                 proc,
 		MaxLineBytes:            256,
 		OnOversizedNotification: func(ev OversizedNotification) { oversizedCh <- ev },
 	})
@@ -149,7 +183,7 @@ func TestClientRequestResponseAndOversizedPeek(t *testing.T) {
 
 	// 超长 item/completed 通知仍能提取 itemId 与 status。
 	oversizedNotif := `{"method":"item/completed","params":{"threadId":"thr-1","turnId":"turn-1","item":{"id":"item-9","type":"commandExecution","status":"failed","aggregatedOutput":"` + strings.Repeat("a", 500) + `"}}}` + "\n"
-	stdio.emitStdoutBytes("p1", []byte(oversizedNotif))
+	proc.writeStdout([]byte(oversizedNotif))
 	select {
 	case ev := <-oversizedCh:
 		if ev.Method != "item/completed" || ev.ThreadID != "thr-1" || ev.ItemID != "item-9" || ev.ItemStatus != "failed" {
@@ -161,24 +195,21 @@ func TestClientRequestResponseAndOversizedPeek(t *testing.T) {
 }
 
 func TestClientServerRequestAndExitClassification(t *testing.T) {
-	stdio := newFakeStdio()
 	wroteCh := make(chan string, 4)
-	stdio.onWrite = func(_ string, data []byte) {
-		wroteCh <- string(data)
-	}
-	exitCh := make(chan *ProcessExitError, 1)
+	proc := newFakePipeProcess(func(_ *fakePipeProcess, line []byte) {
+		wroteCh <- string(line)
+	})
+	defer proc.finish(nil)
 
 	client := NewClient(ClientOptions{
-		ProcessStdio: stdio,
-		ProcID:       "p1",
+		Process: proc,
 		OnServerRequest: func(_ context.Context, method string, params map[string]any, reqID RPCID) (any, error) {
 			return map[string]any{"decision": "accept", "echo": method, "id": reqID.String()}, nil
 		},
-		OnExit: func(err *ProcessExitError) { exitCh <- err },
 	})
 	defer client.Close(nil)
 
-	stdio.emitStdoutBytes("p1", []byte(`{"id":"srv-1","method":"item/commandExecution/requestApproval","params":{"threadId":"t1"}}`+"\n"))
+	proc.writeStdout([]byte(`{"id":"srv-1","method":"item/commandExecution/requestApproval","params":{"threadId":"t1"}}` + "\n"))
 	select {
 	case out := <-wroteCh:
 		if !strings.Contains(out, `"id":"srv-1"`) || !strings.Contains(out, `"decision":"accept"`) {
@@ -188,26 +219,25 @@ func TestClientServerRequestAndExitClassification(t *testing.T) {
 		t.Fatal("timed out waiting for server response")
 	}
 
-	// 另起一个未曾产生 stdout 的连接，验证 sqlite 初始化失败的精准分类。
+	// 另起一个未曾产生 stdout 的原生管道进程，验证 sqlite 初始化失败的精准分类。
+	proc2 := newFakePipeProcess(nil)
 	exitCh2 := make(chan *ProcessExitError, 1)
 	c2 := NewClient(ClientOptions{
-		ProcessStdio: stdio,
-		ProcID:       "p2",
-		OnExit:       func(err *ProcessExitError) { exitCh2 <- err },
+		Process: proc2,
+		OnExit:  func(err *ProcessExitError) { exitCh2 <- err },
 	})
 	defer c2.Close(nil)
-	stdio.emit(pluginapi.ProcessStdioEvent{ProcID: "p2", Kind: "stderr", Text: "Error: failed to initialize sqlite state runtime: busy"})
-	stdio.emit(pluginapi.ProcessStdioEvent{ProcID: "p2", Kind: "exit", ExitCode: 1})
+	proc2.writeStderr([]byte("Error: failed to initialize sqlite state runtime: busy"))
+	proc2.finish(fakeExitError{code: 1})
 
 	select {
 	case exitErr := <-exitCh2:
 		if exitErr.Reason != ExitReasonSqliteStateInit {
-			t.Fatalf("expected sqlite_state_initialization, got %q", exitErr.Reason)
+			t.Fatalf("expected sqlite_state_initialization, got %q (stderr=%q)", exitErr.Reason, exitErr.Stderr)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for exit event")
 	}
-	_ = exitCh
 }
 
 func TestNormalizeAccountRateLimitSnapshot(t *testing.T) {
@@ -224,6 +254,21 @@ func TestNormalizeAccountRateLimitSnapshot(t *testing.T) {
 	}
 	if snap.Credits == nil || snap.Credits.Balance == nil || *snap.Credits.Balance != "12.5" {
 		t.Fatalf("unexpected credits: %+v", snap.Credits)
+	}
+}
+
+func TestCodexBinarySearchHintsValidInEnginekit(t *testing.T) {
+	hints := CodexBinarySearchHints()
+	if len(hints) == 0 {
+		t.Fatal("expected non-empty CodexBinarySearchHints")
+	}
+	_, err := enginekit.ResolveBinary(context.Background(), enginekit.ResolveBinarySpec{
+		Binary:      "nonexistent-codex-binary-check",
+		SearchHints: hints,
+		Env:         map[string]string{"PATH": ""},
+	})
+	if err != nil {
+		t.Fatalf("CodexBinarySearchHints failed enginekit.ResolveBinary validation: %v", err)
 	}
 }
 

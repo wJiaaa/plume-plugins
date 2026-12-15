@@ -8,13 +8,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/wJiaaa/plume-plugins/pkg/enginekit"
-	"github.com/wJiaaa/plume/pkg/pluginapi"
 )
 
 const (
@@ -24,17 +24,18 @@ const (
 	DefaultStderrTailBytes = 16 * 1024
 	// DefaultRequestTimeout 为单次 RPC 请求默认超时时间。
 	DefaultRequestTimeout = 30 * time.Second
+
+	stdioReadChunkBytes = 32 * 1024
 )
 
-// ClientOptions 配置 Pi RPC 双向客户端的底层管道、帧上限与回调。
+// ClientOptions 配置 Pi RPC 双向客户端的原生直跑子进程、帧上限与回调。
 type ClientOptions struct {
-	Bridge        ProcessStdio
-	ProcID        string
+	Proc          enginekit.Process
 	MaxLineBytes  int
 	Logger        Logger
 	OnEvent       func(RawEvent)
 	OnExtensionUI func(ExtensionUIRequest)
-	OnExit        func(exitCode int, signal string, err error)
+	OnExit        func(err error)
 }
 
 type pendingRequest struct {
@@ -47,10 +48,9 @@ type rpcCallResult struct {
 	err  error
 }
 
-// Client 封装单个运行中 pi --mode rpc 子进程的 JSONL 双向通信状态。
+// Client 封装单个运行中 pi --mode rpc 子进程的原生管道 JSONL 双向通信状态。
 type Client struct {
-	bridge       ProcessStdio
-	procID       string
+	proc         enginekit.Process
 	maxLineBytes int
 	logger       Logger
 
@@ -65,24 +65,22 @@ type Client struct {
 	lineBuf       []byte
 	droppingLine  bool
 	stderrTail    []byte
-	unsubStdio    func()
 	onEvent       func(RawEvent)
 	onExtensionUI func(ExtensionUIRequest)
-	onExit        func(exitCode int, signal string, err error)
+	onExit        func(err error)
 }
 
-// NewClient 基于已启动的受控子进程创建 Pi RPC 客户端并立即订阅其保序 stdio 事件流。
+// NewClient 基于已启动的 enginekit.Process 创建 Pi RPC 客户端并立即启动原生 stdout/stderr 读循环。
 func NewClient(opts ClientOptions) (*Client, error) {
-	if opts.Bridge == nil || strings.TrimSpace(opts.ProcID) == "" {
-		return nil, errors.New("protocol.NewClient requires Bridge and ProcID")
+	if opts.Proc == nil || opts.Proc.Stdin() == nil || opts.Proc.Stdout() == nil {
+		return nil, errors.New("protocol.NewClient requires Proc with non-nil Stdin and Stdout")
 	}
 	maxLine := opts.MaxLineBytes
 	if maxLine <= 0 {
 		maxLine = DefaultMaxLineBytes
 	}
 	c := &Client{
-		bridge:        opts.Bridge,
-		procID:        strings.TrimSpace(opts.ProcID),
+		proc:          opts.Proc,
 		maxLineBytes:  maxLine,
 		logger:        opts.Logger,
 		closedCh:      make(chan struct{}),
@@ -91,12 +89,29 @@ func NewClient(opts ClientOptions) (*Client, error) {
 		onExtensionUI: opts.OnExtensionUI,
 		onExit:        opts.OnExit,
 	}
-	c.unsubStdio = opts.Bridge.OnEvent(c.procID, c.handleStdioEvent)
+	stdoutDone := make(chan struct{})
+	stderrDone := make(chan struct{})
+	go c.readStdoutLoop(stdoutDone)
+	go c.readStderrLoop(stderrDone)
+	go c.waitExitLoop(stdoutDone, stderrDone)
 	return c, nil
 }
 
-// ProcID 返回当前客户端绑定的受控子进程 ID。
-func (c *Client) ProcID() string { return c.procID }
+// PID 返回当前客户端绑定的底层进程号。
+func (c *Client) PID() int {
+	if c == nil || c.proc == nil {
+		return 0
+	}
+	return c.proc.PID()
+}
+
+// Proc 返回底层直跑子进程句柄。
+func (c *Client) Proc() enginekit.Process {
+	if c == nil {
+		return nil
+	}
+	return c.proc
+}
 
 // Closed 返回客户端关闭或底层进程退出时关闭的只读信号通道。
 func (c *Client) Closed() <-chan struct{} { return c.closedCh }
@@ -260,18 +275,35 @@ func (c *Client) writeLine(ctx context.Context, line []byte) error {
 		}
 		return errors.New("pi rpc client is closed")
 	}
-	partial, err := enginekit.WriteChunked(ctx, c.bridge, c.procID, line, c.closedCh, enginekit.WriteRetryOptions{})
-	if err != nil {
-		if partial {
-			// 半帧已写出时连接帧边界已损坏，立即关闭防协议错位。
-			c.Close(fmt.Errorf("partial stdin write broke framing: %w", err))
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
 		}
-		return err
+	}
+	stdin := c.proc.Stdin()
+	written := 0
+	for written < len(line) {
+		n, err := stdin.Write(line[written:])
+		written += n
+		if err != nil {
+			if written > 0 {
+				// 半帧已写出时连接帧边界已损坏，立即关闭防协议错位。
+				c.Close(fmt.Errorf("partial stdin write broke framing: %w", err))
+			}
+			return err
+		}
+		if n == 0 {
+			err := io.ErrShortWrite
+			if written > 0 {
+				c.Close(fmt.Errorf("partial stdin write broke framing: %w", err))
+			}
+			return err
+		}
 	}
 	return nil
 }
 
-// Close 幂等关闭客户端、退订 stdio 事件并唤醒所有在途请求。
+// Close 幂等关闭客户端并唤醒所有在途请求。
 func (c *Client) Close(reason error) {
 	if c == nil {
 		return
@@ -286,66 +318,76 @@ func (c *Client) Close(reason error) {
 		reason = errors.New("pi rpc client closed")
 	}
 	c.closeErr = reason
-	unsub := c.unsubStdio
-	c.unsubStdio = nil
 	pending := c.pending
 	c.pending = nil
 	close(c.closedCh)
 	c.mu.Unlock()
 
-	if unsub != nil {
-		unsub()
-	}
 	for _, p := range pending {
 		p.ch <- rpcCallResult{err: reason}
 	}
 }
 
-func (c *Client) handleStdioEvent(ev pluginapi.ProcessStdioEvent) {
-	switch ev.Kind {
-	case "stdout":
-		raw := enginekit.DecodeStdioChunk(ev, true)
-		if len(raw) > 0 {
-			c.feedStdoutBytes(raw)
+func (c *Client) readStdoutLoop(done chan struct{}) {
+	defer close(done)
+	stdout := c.proc.Stdout()
+	if stdout == nil {
+		return
+	}
+	buf := make([]byte, stdioReadChunkBytes)
+	for {
+		n, err := stdout.Read(buf)
+		if n > 0 {
+			c.feedStdoutBytes(buf[:n])
 		}
-	case "stderr":
-		raw := enginekit.DecodeStdioChunk(ev, false)
-		if len(raw) > 0 {
+		if err != nil {
+			return
+		}
+	}
+}
+
+func (c *Client) readStderrLoop(done chan struct{}) {
+	defer close(done)
+	stderr := c.proc.Stderr()
+	if stderr == nil {
+		return
+	}
+	buf := make([]byte, stdioReadChunkBytes)
+	for {
+		n, err := stderr.Read(buf)
+		if n > 0 {
 			c.mu.Lock()
-			c.stderrTail = enginekit.AppendValidUTF8Tail(c.stderrTail, raw, DefaultStderrTailBytes)
+			c.stderrTail = enginekit.AppendValidUTF8Tail(c.stderrTail, buf[:n], DefaultStderrTailBytes)
 			c.mu.Unlock()
 		}
-	case "exit":
-		tail := c.StderrTail()
-		msg := fmt.Sprintf("pi process exited (code=%d", ev.ExitCode)
-		if ev.Signal != "" {
-			msg += ", signal=" + ev.Signal
+		if err != nil {
+			return
 		}
-		msg += ")"
-		if tail != "" {
-			msg += ": " + tail
-		}
-		exitErr := errors.New(msg)
-		c.mu.Lock()
-		onExit := c.onExit
-		c.mu.Unlock()
-		c.Close(exitErr)
-		if onExit != nil {
-			onExit(ev.ExitCode, ev.Signal, exitErr)
-		}
-	case "error":
-		msg := strings.TrimSpace(ev.Message)
-		if msg == "" {
-			msg = "pi stdio transport error"
-		}
-		err := errors.New(msg)
-		c.mu.Lock()
-		onExit := c.onExit
-		c.mu.Unlock()
-		c.Close(err)
-		if onExit != nil {
-			onExit(-1, "", err)
-		}
+	}
+}
+
+func (c *Client) waitExitLoop(stdoutDone, stderrDone <-chan struct{}) {
+	waitErr := c.proc.Wait()
+	<-stdoutDone
+	<-stderrDone
+
+	tail := c.StderrTail()
+	var msg string
+	if waitErr != nil {
+		msg = fmt.Sprintf("pi process exited (%v)", waitErr)
+	} else {
+		msg = "pi process exited (code=0)"
+	}
+	if tail != "" {
+		msg += ": " + tail
+	}
+	exitErr := errors.New(msg)
+	c.mu.Lock()
+	onExit := c.onExit
+	c.mu.Unlock()
+	c.Close(exitErr)
+	if onExit != nil {
+		onExit(exitErr)
 	}
 }
 
@@ -367,7 +409,7 @@ func (c *Client) feedStdoutBytes(chunk []byte) {
 			c.lineBuf = c.lineBuf[:0]
 			c.mu.Unlock()
 			if c.logger != nil {
-				c.logger.Warn("Dropped oversized Pi RPC line exceeding limit", "procId", c.procID, "limit", c.maxLineBytes)
+				c.logger.Warn("Dropped oversized Pi RPC line exceeding limit", "pid", c.PID(), "limit", c.maxLineBytes)
 			}
 			continue
 		}
@@ -379,7 +421,7 @@ func (c *Client) feedStdoutBytes(chunk []byte) {
 				c.lineBuf = c.lineBuf[:0]
 				c.mu.Unlock()
 				if c.logger != nil {
-					c.logger.Warn("Dropped oversized Pi RPC line exceeding limit", "procId", c.procID, "limit", c.maxLineBytes)
+					c.logger.Warn("Dropped oversized Pi RPC line exceeding limit", "pid", c.PID(), "limit", c.maxLineBytes)
 				}
 				continue
 			}
@@ -419,7 +461,7 @@ func (c *Client) dispatchRecord(raw []byte) {
 	}
 	if err := json.Unmarshal(raw, &header); err != nil {
 		if c.logger != nil {
-			c.logger.Warn("Ignoring non-JSON line from Pi stdout", "procId", c.procID, "error", err.Error())
+			c.logger.Warn("Ignoring non-JSON line from Pi stdout", "pid", c.PID(), "error", err.Error())
 		}
 		return
 	}
@@ -429,7 +471,7 @@ func (c *Client) dispatchRecord(raw []byte) {
 		var resp RPCResponse
 		if err := json.Unmarshal(raw, &resp); err != nil {
 			if c.logger != nil {
-				c.logger.Warn("Failed to decode Pi RPC response", "procId", c.procID, "error", err.Error())
+				c.logger.Warn("Failed to decode Pi RPC response", "pid", c.PID(), "error", err.Error())
 			}
 			return
 		}
@@ -453,7 +495,7 @@ func (c *Client) dispatchRecord(raw []byte) {
 		var req ExtensionUIRequest
 		if err := json.Unmarshal(raw, &req); err != nil {
 			if c.logger != nil {
-				c.logger.Warn("Failed to decode Pi extension_ui_request", "procId", c.procID, "error", err.Error())
+				c.logger.Warn("Failed to decode Pi extension_ui_request", "pid", c.PID(), "error", err.Error())
 			}
 			return
 		}
@@ -467,7 +509,7 @@ func (c *Client) dispatchRecord(raw []byte) {
 					defer func() {
 						if rec := recover(); rec != nil {
 							if c.logger != nil {
-								c.logger.Error("Recovered panic in Pi extension UI handler", "procId", c.procID, "method", r.Method, "panic", rec)
+								c.logger.Error("Recovered panic in Pi extension UI handler", "pid", c.PID(), "method", r.Method, "panic", rec)
 							}
 							_ = c.RespondExtensionUI(context.Background(), NewCancelUIResponse(r.ID))
 						}

@@ -15,12 +15,13 @@ import (
 
 func (r *ServerRequestRouter) handleMcpToolCallApproval(
 	ctx context.Context,
+	reqID protocol.RPCID,
 	serverName, message string,
 	meta map[string]any,
 	rc ServerRequestContext,
 ) map[string]any {
 	cancelResp := map[string]any{"action": "cancel", "content": nil, "_meta": nil}
-	if ctx.Err() != nil {
+	if ctx.Err() != nil || rc.Actor == nil {
 		return cancelResp
 	}
 	toolName := firstNonEmpty(
@@ -38,22 +39,7 @@ func (r *ServerRequestRouter) handleMcpToolCallApproval(
 		}
 	}
 
-	sens := IsSensitiveTargetWithProtected(message, collectStringLeaves(meta, 6), rc.CWD, rc.ProtectedDirs)
-	allowPersist := supportsMcpPersist(meta)
-	if !rc.ReadOnly && !sens.Sensitive && (isTrustedMCPServer(serverName, rc.TrustedMCPServers) || isFullAccessAutoApprove(rc, false)) {
-		return map[string]any{
-			"action":  "accept",
-			"content": map[string]any{},
-			"_meta":   resolveMcpPersistMeta(meta, allowPersist),
-		}
-	}
-	if rc.Actor == nil {
-		return cancelResp
-	}
 	var lines []string
-	if sens.Sensitive {
-		lines = append(lines, fmt.Sprintf("⚠️ 高风险警示：该 MCP 工具调用涉及敏感目标（%s），请确认不会泄露或破坏凭据后再批准。", strings.Join(sens.Reasons, "、")))
-	}
 	if serverName != "" {
 		lines = append(lines, "MCP 服务："+serverName)
 	}
@@ -73,101 +59,50 @@ func (r *ServerRequestRouter) handleMcpToolCallApproval(
 		lines = append(lines, "参数：\n"+safeJSONSummary(toolArgs, 2000))
 	}
 
-	title := "MCP 工具调用审批"
-	risk := "medium"
-	if sens.Sensitive {
-		title = "高风险 MCP 工具调用审批（涉及敏感目标）"
-		risk = "high"
-	}
 	desc := strings.Join(lines, "\n")
 	if desc == "" {
 		desc = "MCP 服务请求确认执行工具调用。"
 	}
 	details, _ := json.Marshal(map[string]any{
-		"method":           protocol.MethodMcpServerElicitationRequest,
-		"serverName":       serverName,
-		"message":          message,
-		"toolName":         toolName,
-		"toolArgs":         toolArgs,
-		"meta":             meta,
-		"sensitive":        sens.Sensitive,
-		"sensitiveReasons": sens.Reasons,
+		"method":     protocol.MethodMcpServerElicitationRequest,
+		"serverName": serverName,
+		"message":    message,
+		"toolName":   toolName,
+		"toolArgs":   toolArgs,
+		"meta":       meta,
 	})
 	res, err := rc.Actor.Approve(ctx, pluginsdk.ApproveRequest{
-		Title:       title,
+		Op:          pluginsdk.ApproveOpConfirm,
+		Enforcement: pluginsdk.EnforcementSandboxed,
+		RequestID:   reqID.String(),
+		Paths:       collectStringLeaves(meta, 6),
+		CWD:         rc.CWD,
+		Title:       "MCP 工具调用审批",
 		Description: desc,
-		Reason:      buildApprovalReason(sens, message, "MCP 服务请求确认执行工具调用"),
+		Reason:      buildApprovalReason(message, "MCP 服务请求确认执行工具调用"),
 		Action:      "mcp_tool_call",
-		Risk:        risk,
-		AllowAlways: allowPersist,
+		ToolName:    firstNonEmpty(toolName, "mcp_tool_call"),
+		AllowAlways: true,
 		Subject:     buildApprovalSubject("mcp_tool_call", serverName, firstNonEmpty(toolName, toolTitle)),
 		Details:     details,
 	})
 	if err != nil || ctx.Err() != nil {
 		return cancelResp
 	}
-	if res.Approved {
+	// Plume 独占永久授权，向 Codex 仅返回单次 accept（_meta=nil），绝不在 Codex 侧写入持久化 MCP 放行。
+	if res.IsApproved() {
 		return map[string]any{
 			"action":  "accept",
 			"content": map[string]any{},
-			"_meta":   resolveMcpPersistMeta(meta, res.Always),
+			"_meta":   nil,
 		}
 	}
 	return map[string]any{"action": "decline", "content": nil, "_meta": nil}
 }
 
-func isTrustedMCPServer(serverName string, trusted []string) bool {
-	target := strings.ToLower(strings.TrimSpace(serverName))
-	if target == "" || len(trusted) == 0 {
-		return false
-	}
-	for _, srv := range trusted {
-		if strings.ToLower(strings.TrimSpace(srv)) == target {
-			return true
-		}
-	}
-	return false
-}
-
-func resolveMcpPersistMeta(meta map[string]any, always bool) any {
-	if !always || len(meta) == 0 {
-		return nil
-	}
-	hasSession, hasAlways := false, false
-	check := func(v string) {
-		lower := strings.ToLower(strings.TrimSpace(v))
-		if strings.Contains(lower, "session") {
-			hasSession = true
-		} else if strings.Contains(lower, "always") || strings.Contains(lower, "permanent") ||
-			strings.Contains(lower, "forever") || strings.Contains(lower, "persistent") {
-			hasAlways = true
-		}
-	}
-	switch p := meta["persist"].(type) {
-	case string:
-		check(p)
-	case []any:
-		for _, item := range p {
-			if s, ok := item.(string); ok {
-				check(s)
-			}
-		}
-	}
-	if b, ok := meta["allowPersistentApproval"].(bool); ok && b {
-		hasAlways = true
-	}
-	if hasSession {
-		return map[string]any{"persist": "session"}
-	}
-	if hasAlways {
-		return map[string]any{"persist": "always"}
-	}
-	return nil
-}
-
 func parseURLElicitationDecision(res pluginsdk.AskHumanResult) string {
-	// URL 模式下关闭/取消卡片必须返回 cancel，避免 Codex 浏览器插件将 decline 存为全线程站点拉黑。
-	if res.Declined || !res.Answered {
+	// URL 模式下超时、关闭或取消卡片必须返回 cancel，避免 Codex 浏览器插件将 decline 存为全线程站点拉黑。
+	if res.Expired || res.Declined || !res.Answered {
 		return "cancel"
 	}
 	ans := strings.ToLower(strings.TrimSpace(res.Answer))
@@ -248,20 +183,24 @@ func coerceScalarFieldAnswer(raw, propType string, isRequired bool, defVal any, 
 	}
 }
 
-func allowsAcceptForSession(raw any) bool {
+func extractAvailableDecisions(raw any) []string {
 	list, ok := raw.([]any)
 	if !ok || len(list) == 0 {
-		return true
+		return nil
 	}
+	out := make([]string, 0, len(list))
 	for _, item := range list {
-		if s, ok := item.(string); ok && s == "acceptForSession" {
-			return true
+		if s := nonEmptyStr(item); s != "" {
+			out = append(out, s)
+			continue
 		}
-		if rec, ok := item.(map[string]any); ok && nonEmptyStr(rec["type"]) == "acceptForSession" {
-			return true
+		if rec, ok := item.(map[string]any); ok {
+			if t := nonEmptyStr(rec["type"]); t != "" {
+				out = append(out, t)
+			}
 		}
 	}
-	return false
+	return out
 }
 
 func normalizeCommandApprovalKind(raw any) string {
@@ -285,7 +224,7 @@ func toGrantedPermissionProfile(raw map[string]any) map[string]any {
 
 func extractCommandText(raw any) string {
 	if s, ok := raw.(string); ok {
-		return strings.TrimSpace(s)
+		return s
 	}
 	if list, ok := raw.([]any); ok {
 		parts := make([]string, 0, len(list))
@@ -294,7 +233,7 @@ func extractCommandText(raw any) string {
 				parts = append(parts, s)
 			}
 		}
-		return strings.TrimSpace(strings.Join(parts, " "))
+		return strings.Join(parts, " ")
 	}
 	return ""
 }

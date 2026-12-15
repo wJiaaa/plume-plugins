@@ -1,172 +1,93 @@
 // usage_sync_test.go 验证纯手动配额查询契约：
-// 挂载 rail_meter/native_settings 与回合结束时绝对零自动刷配额请求，仅用户手动点击刷新或调用 ui.rpc queryUsage 时才触发查询。
+// 挂载 rail_meter/native_settings 与回合结束时绝对零自动刷配额请求，仅用户手动点击刷新或触发配额查询动作时才执行查询。
 package app
 
 import (
-	"bytes"
 	"context"
-	"encoding/base64"
-	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/wJiaaa/plume-plugins/pkg/enginekit"
+	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/presets"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/ui"
 	"github.com/wJiaaa/plume/pkg/pluginapi"
-	"github.com/wJiaaa/plume/pkg/pluginsdk"
 	"github.com/wJiaaa/plume/pkg/pluginsdk/plugintest"
 	"github.com/wJiaaa/plume/pkg/uischema"
 )
 
-func waitCondition(t *testing.T, timeout time.Duration, cond func() bool, desc string) {
-	t.Helper()
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		if cond() {
-			return
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	t.Fatalf("timeout waiting for %s", desc)
-}
-
 func TestQuotaManualOnlyZeroAutoSpawnOnMountAndTurnEnd(t *testing.T) {
 	workDir := t.TempDir()
 	var (
-		mu           sync.Mutex
-		bufs         = make(map[string]*bytes.Buffer)
-		seq          atomic.Int32
 		versionCalls atomic.Int32
 		usageCalls   atomic.Int32
-		h            *plugintest.Harness
 	)
 	usagePayload := `{"status":"SUCCESS","num_turns":0,"command":{"data":{"groups":[{"name":"Gemini","buckets":[{"id":"b5h","window":"5h","remaining_fraction":0.88}]}]}}}`
 
 	srv, plug, err := NewServer(Options{
 		IdleTimeout:  time.Minute,
 		UsageTimeout: 5 * time.Second,
+		Resolve:      resolveOnlyAntigravity("fp-manual"),
+		Spawn: func(_ context.Context, spec enginekit.ProcessSpec) (enginekit.Process, error) {
+			if len(spec.Args) == 1 && spec.Args[0] == "--version" {
+				versionCalls.Add(1)
+				return newFakeOutputProcess("agy 1.5.25\n", "", nil), nil
+			}
+			if len(spec.Args) >= 1 && spec.Args[0] == "usage" {
+				usageCalls.Add(1)
+				return newFakeOutputProcess(usagePayload, "", nil), nil
+			}
+			return newFakeACPProcess(workDir, func(msg map[string]any, emit func(any)) {
+				rid := msg["id"]
+				params, _ := msg["params"].(map[string]any)
+				switch msg["method"] {
+				case "initialize":
+					go emit(map[string]any{
+						"jsonrpc": "2.0", "id": rid,
+						"result": map[string]any{
+							"protocolVersion":   1,
+							"agentCapabilities": map[string]any{"sessionCapabilities": map[string]any{"resume": map[string]any{}}},
+						},
+					})
+				case "session/new":
+					go emit(map[string]any{"jsonrpc": "2.0", "id": rid, "result": map[string]any{"sessionId": "nat-quota-1"}})
+				case "session/resume":
+					go emit(map[string]any{"jsonrpc": "2.0", "id": rid, "result": map[string]any{"sessionId": params["sessionId"]}})
+				case "session/prompt":
+					if rawBlocks, ok := params["prompt"].([]any); ok {
+						for _, b := range rawBlocks {
+							if bm, ok := b.(map[string]any); ok && strings.TrimSpace(fmt.Sprint(bm["text"])) == "/usage" {
+								usageCalls.Add(1)
+							}
+						}
+					}
+					go func(rpcID any) {
+						emit(map[string]any{
+							"jsonrpc": "2.0", "method": "session/update",
+							"params": map[string]any{
+								"sessionId": "nat-quota-1",
+								"update":    map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]any{"text": "turn ok"}},
+							},
+						})
+						emit(map[string]any{"jsonrpc": "2.0", "id": rpcID, "result": map[string]any{"stopReason": "end_turn"}})
+					}(rid)
+				}
+			}), nil
+		},
 	})
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)
 	}
 	defer plug.DisposeAll()
 
-	emit := func(procID string, v any) {
-		raw, _ := json.Marshal(v)
-		raw = append(raw, '\n')
-		_ = h.EmitProcessStdioEvent(pluginapi.ProcessStdioEvent{
-			ProcID:     procID,
-			Kind:       "stdout",
-			DataBase64: base64.StdEncoding.EncodeToString(raw),
-		})
-	}
-
-	h = plugintest.New(t, srv,
+	h := plugintest.New(t, srv,
 		plugintest.WithAllCapabilities(),
 		plugintest.WithCWD(workDir),
 		plugintest.WithSessionID("sess-quota-manual"),
 		plugintest.WithTimeout(8*time.Second),
-		plugintest.WithProcessStdioHandler(func(_ context.Context, op string, raw json.RawMessage) (json.RawMessage, error) {
-			marshal := func(v any) (json.RawMessage, error) {
-				b, err := json.Marshal(v)
-				return b, err
-			}
-			switch op {
-			case "resolve":
-				return marshal(map[string]any{"found": true, "path": "/bin/agy", "fingerprint": "fp-manual", "platform": "darwin"})
-			case "spawn":
-				var req pluginsdk.ProcessSpawnRequest
-				_ = json.Unmarshal(raw, &req)
-				id := fmt.Sprintf("pm-%d", seq.Add(1))
-				mu.Lock()
-				bufs[id] = &bytes.Buffer{}
-				mu.Unlock()
-				if len(req.Args) == 1 && req.Args[0] == "--version" {
-					versionCalls.Add(1)
-					go func() {
-						_ = h.EmitProcessStdioEvent(pluginapi.ProcessStdioEvent{ProcID: id, Kind: "stdout", DataBase64: base64.StdEncoding.EncodeToString([]byte("agy 1.5.25\n"))})
-						_ = h.EmitProcessStdioEvent(pluginapi.ProcessStdioEvent{ProcID: id, Kind: "exit", ExitCode: 0})
-					}()
-				} else if len(req.Args) >= 1 && req.Args[0] == "usage" {
-					usageCalls.Add(1)
-					go func() {
-						_ = h.EmitProcessStdioEvent(pluginapi.ProcessStdioEvent{ProcID: id, Kind: "stdout", DataBase64: base64.StdEncoding.EncodeToString([]byte(usagePayload))})
-						_ = h.EmitProcessStdioEvent(pluginapi.ProcessStdioEvent{ProcID: id, Kind: "exit", ExitCode: 0})
-					}()
-				}
-				return marshal(pluginsdk.ProcessSpawnResult{ProcID: id, PID: int(seq.Load()), ResolvedCWD: workDir})
-			case "write":
-				var req struct {
-					ProcID     string `json:"procId"`
-					DataBase64 string `json:"dataBase64"`
-				}
-				_ = json.Unmarshal(raw, &req)
-				data, _ := base64.StdEncoding.DecodeString(req.DataBase64)
-				mu.Lock()
-				buf := bufs[req.ProcID]
-				buf.Write(data)
-				var lines [][]byte
-				for {
-					idx := bytes.IndexByte(buf.Bytes(), '\n')
-					if idx < 0 {
-						break
-					}
-					lines = append(lines, append([]byte(nil), buf.Bytes()[:idx]...))
-					buf.Next(idx + 1)
-				}
-				mu.Unlock()
-				for _, line := range lines {
-					var msg map[string]any
-					if json.Unmarshal(line, &msg) != nil {
-						continue
-					}
-					rid := msg["id"]
-					params, _ := msg["params"].(map[string]any)
-					switch msg["method"] {
-					case "initialize":
-						go emit(req.ProcID, map[string]any{
-							"jsonrpc": "2.0", "id": rid,
-							"result": map[string]any{
-								"protocolVersion":   1,
-								"agentCapabilities": map[string]any{"sessionCapabilities": map[string]any{"resume": map[string]any{}}},
-							},
-						})
-					case "session/new":
-						go emit(req.ProcID, map[string]any{"jsonrpc": "2.0", "id": rid, "result": map[string]any{"sessionId": "nat-quota-1"}})
-					case "session/resume":
-						go emit(req.ProcID, map[string]any{"jsonrpc": "2.0", "id": rid, "result": map[string]any{"sessionId": params["sessionId"]}})
-					case "session/prompt":
-						// 若误走旧版 /usage fallback 也要计数并暴露回归。
-						if rawBlocks, ok := params["prompt"].([]any); ok {
-							for _, b := range rawBlocks {
-								if bm, ok := b.(map[string]any); ok && strings.TrimSpace(fmt.Sprint(bm["text"])) == "/usage" {
-									usageCalls.Add(1)
-								}
-							}
-						}
-						go func(rpcID any) {
-							emit(req.ProcID, map[string]any{
-								"jsonrpc": "2.0",
-								"method":  "session/update",
-								"params": map[string]any{
-									"sessionId": "nat-quota-1",
-									"update":    map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]any{"text": "turn ok"}},
-								},
-							})
-							emit(req.ProcID, map[string]any{"jsonrpc": "2.0", "id": rpcID, "result": map[string]any{"stopReason": "end_turn"}})
-						}(rid)
-					}
-				}
-				return marshal(pluginsdk.ProcessWriteResult{BytesWritten: len(data)})
-			case "kill":
-				return marshal(pluginsdk.ProcessKillResult{OK: true, Exited: true})
-			default:
-				return marshal(map[string]any{"ok": true})
-			}
-		}),
 	)
 
 	// 1. 挂载 rail_meter 与 native_settings 后，允许探测 CLI 版本，但绝不自动发起任何配额查询。
@@ -178,7 +99,7 @@ func TestQuotaManualOnlyZeroAutoSpawnOnMountAndTurnEnd(t *testing.T) {
 	}
 	waitCondition(t, 2*time.Second, func() bool {
 		plug.mu.Lock()
-		done := plug.cachedCLI != nil
+		done := plug.engineState(presets.EngineAntigravity).cachedCLI != nil
 		plug.mu.Unlock()
 		return done && versionCalls.Load() >= 1
 	}, "initial CLI probe finished")
@@ -284,59 +205,36 @@ func TestQuotaManualOnlyZeroAutoSpawnOnMountAndTurnEnd(t *testing.T) {
 
 func TestQuotaManualRefreshErrorSurfacesAndRecoversOnlyOnManualClick(t *testing.T) {
 	var (
-		seq        atomic.Int32
 		usageCalls atomic.Int32
 		mode       atomic.Int32 // 0=429 error, 1=success
-		h          *plugintest.Harness
 	)
 	okPayload := `{"status":"SUCCESS","num_turns":0,"command":{"data":{"groups":[{"name":"Gemini","buckets":[{"id":"b5h","window":"5h","remaining_fraction":0.91}]}]}}}`
 
-	srv, plug, err := NewServer(Options{UsageTimeout: 5 * time.Second})
+	srv, plug, err := NewServer(Options{
+		UsageTimeout: 5 * time.Second,
+		Resolve:      resolveOnlyAntigravity("fp-err"),
+		Spawn: func(_ context.Context, spec enginekit.ProcessSpec) (enginekit.Process, error) {
+			if len(spec.Args) == 1 && spec.Args[0] == "--version" {
+				return newFakeOutputProcess("agy 1.5.25\n", "", nil), nil
+			}
+			if len(spec.Args) >= 1 && spec.Args[0] == "usage" {
+				usageCalls.Add(1)
+				if mode.Load() == 0 {
+					return newFakeOutputProcess("", `AGY_ERROR: {"status":"RESOURCE_EXHAUSTED","error_code":429}`, errors.New("exit status 1")), nil
+				}
+				return newFakeOutputProcess(okPayload, "", nil), nil
+			}
+			return newFakeOutputProcess("", "", nil), nil
+		},
+	})
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)
 	}
 	defer plug.DisposeAll()
 
-	h = plugintest.New(t, srv,
+	h := plugintest.New(t, srv,
 		plugintest.WithAllCapabilities(),
 		plugintest.WithTimeout(5*time.Second),
-		plugintest.WithProcessStdioHandler(func(_ context.Context, op string, raw json.RawMessage) (json.RawMessage, error) {
-			marshal := func(v any) (json.RawMessage, error) {
-				b, err := json.Marshal(v)
-				return b, err
-			}
-			switch op {
-			case "resolve":
-				return marshal(map[string]any{"found": true, "path": "/bin/agy", "fingerprint": "fp-err", "platform": "darwin"})
-			case "spawn":
-				var req pluginsdk.ProcessSpawnRequest
-				_ = json.Unmarshal(raw, &req)
-				id := fmt.Sprintf("pe-%d", seq.Add(1))
-				if len(req.Args) == 1 && req.Args[0] == "--version" {
-					go func() {
-						_ = h.EmitProcessStdioEvent(pluginapi.ProcessStdioEvent{ProcID: id, Kind: "stdout", DataBase64: base64.StdEncoding.EncodeToString([]byte("agy 1.5.25\n"))})
-						_ = h.EmitProcessStdioEvent(pluginapi.ProcessStdioEvent{ProcID: id, Kind: "exit", ExitCode: 0})
-					}()
-				} else if len(req.Args) >= 1 && req.Args[0] == "usage" {
-					usageCalls.Add(1)
-					cur := mode.Load()
-					go func() {
-						if cur == 0 {
-							_ = h.EmitProcessStdioEvent(pluginapi.ProcessStdioEvent{ProcID: id, Kind: "stderr", DataBase64: base64.StdEncoding.EncodeToString([]byte("AGY_ERROR: {\"status\":\"RESOURCE_EXHAUSTED\",\"error_code\":429}"))})
-							_ = h.EmitProcessStdioEvent(pluginapi.ProcessStdioEvent{ProcID: id, Kind: "exit", ExitCode: 1})
-							return
-						}
-						_ = h.EmitProcessStdioEvent(pluginapi.ProcessStdioEvent{ProcID: id, Kind: "stdout", DataBase64: base64.StdEncoding.EncodeToString([]byte(okPayload))})
-						_ = h.EmitProcessStdioEvent(pluginapi.ProcessStdioEvent{ProcID: id, Kind: "exit", ExitCode: 0})
-					}()
-				}
-				return marshal(pluginsdk.ProcessSpawnResult{ProcID: id, PID: 1, ResolvedCWD: "/tmp"})
-			case "kill":
-				return marshal(pluginsdk.ProcessKillResult{OK: true, Exited: true})
-			default:
-				return marshal(map[string]any{"ok": true})
-			}
-		}),
 	)
 
 	if err := h.MountUI(pluginapi.UIMountRequest{SurfaceID: ui.RailMeterSlotID, SlotID: ui.RailMeterSlotID, Kind: pluginapi.UISlotRailMeter}); err != nil {

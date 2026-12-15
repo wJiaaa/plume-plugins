@@ -1,11 +1,9 @@
 // engine_branch_test.go 验证标准 ACP session/fork 能力：
-// 末轮无损分叉并绑定目标会话、中间轮次截断保护拒绝泄漏、未宣告 fork 能力拒绝及 action=fork 路由闭环。
+// 末轮无损分叉并绑定目标会话、中间轮次截断保护拒绝泄漏及 action=fork 路由闭环。
 package app
 
 import (
-	"bytes"
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,8 +14,8 @@ import (
 	"time"
 
 	"github.com/wJiaaa/plume-plugins/pkg/acpkit"
+	"github.com/wJiaaa/plume-plugins/pkg/enginekit"
 	"github.com/wJiaaa/plume/pkg/pluginapi"
-	"github.com/wJiaaa/plume/pkg/pluginsdk"
 	"github.com/wJiaaa/plume/pkg/pluginsdk/plugintest"
 )
 
@@ -26,143 +24,80 @@ func TestSessionForkTailSuccessMidTurnGuardAndResume(t *testing.T) {
 
 	var (
 		mu            sync.Mutex
-		bufs          = make(map[string]*bytes.Buffer)
-		seq           atomic.Int32
 		forkCalls     []map[string]any
 		resumeCalls   []string
 		advertiseFork atomic.Bool
-		h             *plugintest.Harness
 	)
 	advertiseFork.Store(true)
 
 	srv, plug, err := NewServer(Options{
 		IdleTimeout: time.Minute,
+		Resolve:     resolveOnlyAntigravity("fp-fork"),
+		Spawn: func(_ context.Context, spec enginekit.ProcessSpec) (enginekit.Process, error) {
+			if len(spec.Args) == 1 && spec.Args[0] == "--version" {
+				return newFakeOutputProcess("agy 1.5.25\n", "", nil), nil
+			}
+			return newFakeACPProcess(workDir, func(msg map[string]any, emit func(any)) {
+				rid := msg["id"]
+				params, _ := msg["params"].(map[string]any)
+				switch msg["method"] {
+				case "initialize":
+					sc := map[string]any{"resume": map[string]any{}, "close": map[string]any{}}
+					if advertiseFork.Load() {
+						sc["fork"] = map[string]any{}
+					}
+					go emit(map[string]any{
+						"jsonrpc": "2.0", "id": rid,
+						"result": map[string]any{
+							"protocolVersion":   1,
+							"agentCapabilities": map[string]any{"sessionCapabilities": sc},
+						},
+					})
+				case "session/new":
+					go emit(map[string]any{"jsonrpc": "2.0", "id": rid, "result": map[string]any{"sessionId": "native-src-1"}})
+				case "session/resume":
+					sid, _ := params["sessionId"].(string)
+					mu.Lock()
+					resumeCalls = append(resumeCalls, sid)
+					mu.Unlock()
+					go emit(map[string]any{"jsonrpc": "2.0", "id": rid, "result": map[string]any{"sessionId": sid}})
+				case "session/fork":
+					mu.Lock()
+					forkCalls = append(forkCalls, params)
+					mu.Unlock()
+					go emit(map[string]any{
+						"jsonrpc": "2.0", "id": rid,
+						"result": map[string]any{
+							"sessionId": "native-forked-2",
+							"models":    map[string]any{"currentModelId": "gemini-4-neon-high"},
+						},
+					})
+				case "session/prompt":
+					sid, _ := params["sessionId"].(string)
+					go func(rpcID any, targetSID string) {
+						emit(map[string]any{
+							"jsonrpc": "2.0", "method": "session/update",
+							"params": map[string]any{
+								"sessionId": targetSID,
+								"update":    map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]any{"text": "ok:" + targetSID}},
+							},
+						})
+						emit(map[string]any{"jsonrpc": "2.0", "id": rpcID, "result": map[string]any{"stopReason": "end_turn"}})
+					}(rid, sid)
+				}
+			}), nil
+		},
 	})
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)
 	}
 	defer plug.DisposeAll()
 
-	emit := func(procID string, v any) {
-		raw, _ := json.Marshal(v)
-		raw = append(raw, '\n')
-		_ = h.EmitProcessStdioEvent(pluginapi.ProcessStdioEvent{
-			ProcID:     procID,
-			Kind:       "stdout",
-			DataBase64: base64.StdEncoding.EncodeToString(raw),
-		})
-	}
-
-	h = plugintest.New(t, srv,
+	h := plugintest.New(t, srv,
 		plugintest.WithAllCapabilities(),
 		plugintest.WithCWD(workDir),
 		plugintest.WithSessionID("sess-src"),
 		plugintest.WithTimeout(10*time.Second),
-		plugintest.WithProcessStdioHandler(func(_ context.Context, op string, raw json.RawMessage) (json.RawMessage, error) {
-			marshal := func(v any) (json.RawMessage, error) {
-				b, err := json.Marshal(v)
-				return b, err
-			}
-			switch op {
-			case "resolve":
-				return marshal(map[string]any{"found": true, "path": "/bin/agy", "fingerprint": "fp-fork", "platform": "darwin"})
-			case "spawn":
-				var req pluginsdk.ProcessSpawnRequest
-				_ = json.Unmarshal(raw, &req)
-				id := fmt.Sprintf("pf-%d", seq.Add(1))
-				mu.Lock()
-				bufs[id] = &bytes.Buffer{}
-				mu.Unlock()
-				if len(req.Args) == 1 && req.Args[0] == "--version" {
-					go func() {
-						_ = h.EmitProcessStdioEvent(pluginapi.ProcessStdioEvent{ProcID: id, Kind: "stdout", DataBase64: base64.StdEncoding.EncodeToString([]byte("agy 1.5.25\n"))})
-						_ = h.EmitProcessStdioEvent(pluginapi.ProcessStdioEvent{ProcID: id, Kind: "exit", ExitCode: 0})
-					}()
-				}
-				return marshal(pluginsdk.ProcessSpawnResult{ProcID: id, PID: 10, ResolvedCWD: workDir})
-			case "write":
-				var req struct {
-					ProcID     string `json:"procId"`
-					DataBase64 string `json:"dataBase64"`
-				}
-				_ = json.Unmarshal(raw, &req)
-				data, _ := base64.StdEncoding.DecodeString(req.DataBase64)
-				mu.Lock()
-				buf := bufs[req.ProcID]
-				buf.Write(data)
-				var lines [][]byte
-				for {
-					idx := bytes.IndexByte(buf.Bytes(), '\n')
-					if idx < 0 {
-						break
-					}
-					lines = append(lines, append([]byte(nil), buf.Bytes()[:idx]...))
-					buf.Next(idx + 1)
-				}
-				mu.Unlock()
-				for _, line := range lines {
-					var msg map[string]any
-					if json.Unmarshal(line, &msg) != nil {
-						continue
-					}
-					rid := msg["id"]
-					params, _ := msg["params"].(map[string]any)
-					switch msg["method"] {
-					case "initialize":
-						sc := map[string]any{"resume": map[string]any{}, "close": map[string]any{}}
-						if advertiseFork.Load() {
-							sc["fork"] = map[string]any{}
-						}
-						go emit(req.ProcID, map[string]any{
-							"jsonrpc": "2.0",
-							"id":      rid,
-							"result": map[string]any{
-								"protocolVersion":   1,
-								"agentCapabilities": map[string]any{"sessionCapabilities": sc},
-							},
-						})
-					case "session/new":
-						go emit(req.ProcID, map[string]any{"jsonrpc": "2.0", "id": rid, "result": map[string]any{"sessionId": "native-src-1"}})
-					case "session/resume":
-						sid, _ := params["sessionId"].(string)
-						mu.Lock()
-						resumeCalls = append(resumeCalls, sid)
-						mu.Unlock()
-						go emit(req.ProcID, map[string]any{"jsonrpc": "2.0", "id": rid, "result": map[string]any{"sessionId": sid}})
-					case "session/fork":
-						mu.Lock()
-						forkCalls = append(forkCalls, params)
-						mu.Unlock()
-						go emit(req.ProcID, map[string]any{
-							"jsonrpc": "2.0",
-							"id":      rid,
-							"result": map[string]any{
-								"sessionId": "native-forked-2",
-								"models":    map[string]any{"currentModelId": "gemini-4-neon-high"},
-							},
-						})
-					case "session/prompt":
-						sid, _ := params["sessionId"].(string)
-						go func(rpcID any, targetSID string) {
-							emit(req.ProcID, map[string]any{
-								"jsonrpc": "2.0",
-								"method":  "session/update",
-								"params": map[string]any{
-									"sessionId": targetSID,
-									"update":    map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]any{"text": "ok:" + targetSID}},
-								},
-							})
-							emit(req.ProcID, map[string]any{"jsonrpc": "2.0", "id": rpcID, "result": map[string]any{"stopReason": "end_turn"}})
-						}(rid, sid)
-					}
-				}
-				return marshal(pluginsdk.ProcessWriteResult{BytesWritten: len(data)})
-			case "kill":
-				return marshal(pluginsdk.ProcessKillResult{OK: true, Exited: true})
-			default:
-				return marshal(map[string]any{"ok": true})
-			}
-		}),
 	)
 
 	// 1. 源会话连续完成 2 轮对话，PersistedSessionState.CompletedTurns 应为 2。

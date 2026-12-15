@@ -1,5 +1,6 @@
-// engine_steer.go 实现回合内并发引导（turnFlight 状态机）与优雅取消：
-// 旧 prompt 提前让出时无缝晋升在途 steer 直至收尾，取消超时在多会话共享池中优先 session/close 避免误杀兄弟会话。
+// engine_steer.go 实现回合内并发引导（turnFlight 状态机、不支持槽位入口秒拒）与级联取消：
+// 旧 prompt 提前让出时无缝晋升在途 steer；取消时调用 pool.CancelSessionWithCascade 级联关闭子会话，
+// 宽限超时后在多会话共享池中优先 session/close 避免误杀兄弟会话。
 package app
 
 import (
@@ -12,6 +13,7 @@ import (
 
 	"github.com/wJiaaa/plume-plugins/pkg/acpkit"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/antigravity"
+	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/presets"
 	"github.com/wJiaaa/plume/pkg/pluginapi"
 	"github.com/wJiaaa/plume/pkg/pluginsdk"
 )
@@ -31,15 +33,28 @@ type steerInFlight struct {
 
 // turnFlight 管理单回合内 active prompt 与至多一条重叠 steering prompt 的串行晋升状态机。
 type turnFlight struct {
-	mu       sync.Mutex
-	closed   bool
-	activeCh chan promptFlightOutcome
-	steering *steerInFlight
-	steerWG  sync.WaitGroup
+	mu             sync.Mutex
+	closed         bool
+	activeCh       chan promptFlightOutcome
+	steering       *steerInFlight
+	steerWG        sync.WaitGroup
+	forceAbortCh   chan struct{}
+	forceAbortOnce sync.Once
 }
 
 func newTurnFlight() *turnFlight {
-	return &turnFlight{}
+	return &turnFlight{forceAbortCh: make(chan struct{})}
+}
+
+func (f *turnFlight) forceAbort() {
+	if f == nil {
+		return
+	}
+	f.forceAbortOnce.Do(func() {
+		if f.forceAbortCh != nil {
+			close(f.forceAbortCh)
+		}
+	})
 }
 
 func (f *turnFlight) startPrimary(ctx context.Context, conn *acpkit.Connection, sessionID string, blocks []acpkit.ContentBlock) {
@@ -48,7 +63,7 @@ func (f *turnFlight) startPrimary(ctx context.Context, conn *acpkit.Connection, 
 	f.activeCh = ch
 	f.mu.Unlock()
 	go func() {
-		res, err := conn.SessionPrompt(ctx, sessionID, blocks, 0)
+		res, err := conn.RunPromptTurn(ctx, sessionID, blocks, nil, 0)
 		ch <- promptFlightOutcome{res: res, err: err}
 	}()
 }
@@ -63,11 +78,11 @@ func (f *turnFlight) launchSteer(
 	f.mu.Lock()
 	if f.closed {
 		f.mu.Unlock()
-		return nil, "当前回合已结束或取消"
+		return nil, msgSteerTurnClosed
 	}
 	if f.steering != nil {
 		f.mu.Unlock()
-		return nil, "已有运行中引导指令尚未承接，请稍后再试"
+		return nil, msgSteerAlreadyInFlight
 	}
 	if parentCtx == nil {
 		parentCtx = context.Background()
@@ -84,7 +99,7 @@ func (f *turnFlight) launchSteer(
 
 	go func() {
 		defer f.steerWG.Done()
-		res, err := conn.SessionPrompt(steerCtx, sessionID, blocks, 0)
+		res, err := conn.RunPromptTurn(steerCtx, sessionID, blocks, nil, 0)
 		if err != nil && steerCtx.Err() == nil {
 			_, _ = fmt.Fprintf(os.Stderr, "[%s] steer session/prompt failed: %v\n", PluginID, err)
 		}
@@ -141,7 +156,20 @@ func (f *turnFlight) waitAll(isCancelled func() bool, onPromote func()) (acpkit.
 		if ch == nil {
 			return acpkit.PromptResult{}, nil
 		}
-		out := <-ch
+		var out promptFlightOutcome
+		select {
+		case out = <-ch:
+		case <-f.forceAbortCh:
+			f.mu.Lock()
+			pending := f.steering
+			f.steering = nil
+			f.closed = true
+			f.mu.Unlock()
+			if pending != nil {
+				pending.cancel()
+			}
+			return acpkit.PromptResult{}, context.Canceled
+		}
 
 		f.mu.Lock()
 		if isCancelled != nil && isCancelled() {
@@ -170,32 +198,49 @@ func (f *turnFlight) waitAll(isCancelled func() bool, onPromote func()) (acpkit.
 	}
 }
 
-func (p *Plugin) steerTurn(ctx context.Context, req pluginapi.EngineTurnSteerRequest, host *pluginsdk.Host) (pluginapi.EngineTurnSteerResponse, error) {
+func (p *Plugin) steerTurn(ctx context.Context, req pluginapi.EngineTurnSteerRequest, _ *pluginsdk.Host) (pluginapi.EngineTurnSteerResponse, error) {
+	// 若请求携带 EngineID 且预设不支持并发 steer（gemini/opencode/kiro/qwen），入口立即秒拒。
+	if req.EngineID != "" {
+		if preset, ok := presets.ByID(req.EngineID); ok && !preset.SupportsSteer {
+			return pluginapi.EngineTurnSteerResponse{Accepted: false, Message: msgSteerUnsupported}, nil
+		}
+	}
+
 	p.mu.Lock()
 	rec := p.activeTurns[req.TurnID]
 	p.mu.Unlock()
 	if rec == nil {
-		return pluginapi.EngineTurnSteerResponse{Accepted: false, Message: "未找到进行中的回合"}, nil
+		return pluginapi.EngineTurnSteerResponse{Accepted: false, Message: msgSteerTurnNotFound}, nil
 	}
+	preset, ok := presets.ByID(rec.engineID)
+	if !ok {
+		preset = presets.Default()
+	}
+	if !preset.SupportsSteer {
+		return pluginapi.EngineTurnSteerResponse{Accepted: false, Message: msgSteerUnsupported}, nil
+	}
+
 	if req.PermissionMode != "" {
-		settings := p.getSettings(ctx, host)
-		wantMode := EffectivePermissionMode(settings.PermissionPolicy, req.PermissionMode)
-		if rec.permissionMode != "" && wantMode != rec.permissionMode {
-			return pluginapi.EngineTurnSteerResponse{Accepted: false, Message: "权限模式已变更，请等待本轮结束或取消后重试"}, nil
+		wantMode := strings.TrimSpace(req.PermissionMode)
+		if rec.permissionMode != "" && !strings.EqualFold(wantMode, rec.permissionMode) {
+			return pluginapi.EngineTurnSteerResponse{Accepted: false, Message: msgSteerPermChanged}, nil
 		}
 	}
 	if req.ReadOnly != nil && *req.ReadOnly != rec.readOnly {
-		return pluginapi.EngineTurnSteerResponse{Accepted: false, Message: "只读模式已变更，请等待本轮结束或取消后重试"}, nil
+		return pluginapi.EngineTurnSteerResponse{Accepted: false, Message: msgSteerReadOnlyChanged}, nil
 	}
-	steerText, _ := antigravity.PreprocessPrompt(strings.TrimSpace(req.Text), true, antigravity.PromptBudgetBytes)
+	steerText := strings.TrimSpace(req.Text)
+	if preset.ApplyAntigravityPromptRules {
+		steerText, _ = antigravity.PreprocessPrompt(steerText, true, antigravity.PromptBudgetBytes)
+	}
 	if steerText == "" {
-		return pluginapi.EngineTurnSteerResponse{Accepted: false, Message: "引导指令为空"}, nil
+		return pluginapi.EngineTurnSteerResponse{Accepted: false, Message: msgSteerEmpty}, nil
 	}
 
 	rec.mu.Lock()
 	if rec.cancelRequested || rec.closed {
 		rec.mu.Unlock()
-		return pluginapi.EngineTurnSteerResponse{Accepted: false, Message: "当前回合已结束或取消"}, nil
+		return pluginapi.EngineTurnSteerResponse{Accepted: false, Message: msgSteerTurnClosed}, nil
 	}
 	nativeID := rec.nativeSessionID
 	conn := rec.conn
@@ -204,7 +249,11 @@ func (p *Plugin) steerTurn(ctx context.Context, req pluginapi.EngineTurnSteerReq
 	rec.mu.Unlock()
 
 	if nativeID == "" || conn == nil || flight == nil {
-		return pluginapi.EngineTurnSteerResponse{Accepted: false, Message: "回合尚未就绪"}, nil
+		return pluginapi.EngineTurnSteerResponse{Accepted: false, Message: msgSteerTurnNotReady}, nil
+	}
+	// ACP v2 由单会话唯一 TurnTracker 跟踪 state_update(idle)，不可覆盖主回合 activeTurns[sid]，入口快拒转下轮排队。
+	if conn.NegotiatedV2() {
+		return pluginapi.EngineTurnSteerResponse{Accepted: false, Message: msgSteerUnsupported}, nil
 	}
 	st, rejectReason := flight.launchSteer(parentCtx, conn, nativeID, []acpkit.ContentBlock{{Type: "text", Text: steerText}})
 	if rejectReason != "" {
@@ -231,7 +280,10 @@ func (p *Plugin) steerTurn(ctx context.Context, req pluginapi.EngineTurnSteerReq
 func (p *Plugin) cancelTurn(_ context.Context, body pluginapi.EngineTurnCancelBody, _ *pluginsdk.Host) error {
 	p.mu.Lock()
 	rec := p.activeTurns[body.TurnID]
-	pool := p.pool
+	var pool *acpkit.SharedServerPool
+	if rec != nil {
+		pool = p.pools[rec.engineID]
+	}
 	p.mu.Unlock()
 	if rec == nil {
 		return nil
@@ -253,40 +305,47 @@ func (p *Plugin) triggerTurnCancel(rec *activeTurnRecord, pool *acpkit.SharedSer
 		flight := rec.flight
 		rec.mu.Unlock()
 
-		// 立即取消挂起的审批/表单征询/#3501 验证卡与未晋升 steer，避免 15s 宽限空等或误退休共享进程。
+		// 立即取消挂起的审批/表单征询/#3501 验证卡与未晋升 steer，并触发 RunPromptTurn 走写后 cancel 与解挂审批屏障。
 		if interactCancel != nil {
 			interactCancel()
 		}
 		if flight != nil {
 			flight.cancelPendingSteer()
 		}
-
+		if cancelFn != nil {
+			cancelFn()
+		}
 		if conn == nil || nativeID == "" {
-			if cancelFn != nil {
-				cancelFn()
-			}
 			return
 		}
 		go func() {
-			if conn.CancelWithGrace(context.Background(), nativeID, promptDone, turnCancelGrace) {
+			var graceful bool
+			if pool != nil {
+				graceful = pool.CancelSessionWithCascade(context.Background(), profileKey, nativeID, promptDone, turnCancelGrace)
+			} else {
+				graceful = conn.CancelWithGrace(context.Background(), nativeID, promptDone, turnCancelGrace)
+			}
+			if graceful {
 				return
 			}
-			if cancelFn != nil {
-				cancelFn()
-			}
-			if pool == nil {
-				return
-			}
-			// 多会话共享同一 agy 进程时，先尝试 session/close 单独清理卡死会话，避免连坐杀死兄弟会话。
-			if pool.ActiveSessionCount(profileKey) > 1 && conn.SupportsSessionClose() {
-				closeCtx, closeCancel := context.WithTimeout(context.Background(), 5*time.Second)
-				err := conn.SessionClose(closeCtx, nativeID, 5*time.Second)
-				closeCancel()
-				if err == nil {
-					return
+			if pool != nil {
+				// 多会话共享同一 ACP 进程时，先尝试 session/close 单独清理卡死会话，避免连坐杀死兄弟会话。
+				if pool.ActiveSessionCount(profileKey) > 1 && conn.SupportsSessionClose() {
+					closeCtx, closeCancel := context.WithTimeout(context.Background(), 5*time.Second)
+					err := conn.SessionClose(closeCtx, nativeID, 5*time.Second)
+					closeCancel()
+					if err == nil {
+						if flight != nil {
+							flight.forceAbort()
+						}
+						return
+					}
 				}
+				pool.Retire(profileKey, "cancel_grace_timeout")
 			}
-			pool.Retire(profileKey, "cancel_grace_timeout")
+			if flight != nil {
+				flight.forceAbort()
+			}
 		}()
 	})
 }

@@ -1,4 +1,5 @@
-// native_settings.go 将 Antigravity 插件状态映射为 enginekit.NativeSettingsSpec 并构建原生设置页文档。
+// native_settings.go 将 com.plumeai.acp 5 个固定 ACP 槽位状态映射为 enginekit.NativeSettingsSpec 并构建分组原生设置页。
+// 已彻底移除旧沙箱/权限策略/黑名单控件，Antigravity 配额区仅在 Antigravity 可用时展示。
 package ui
 
 import (
@@ -9,6 +10,7 @@ import (
 	"github.com/wJiaaa/plume-plugins/pkg/acpkit"
 	"github.com/wJiaaa/plume-plugins/pkg/enginekit"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/antigravity"
+	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/presets"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/quota"
 	"github.com/wJiaaa/plume/pkg/pluginapi"
 	"github.com/wJiaaa/plume/pkg/uischema"
@@ -22,29 +24,46 @@ const (
 	ActionRefreshModels = "refresh_models"
 	ActionSaveSettings  = "save_settings"
 
-	FieldOverridePath      = "override_path"
-	FieldSandboxMode       = "sandbox_mode"
-	FieldPermissionPolicy  = "permission_policy"
-	FieldAutoTitleMode     = "auto_title_mode"
-	FieldExtraBlockedRoots = "extra_blocked_roots"
+	FieldOverridePath         = "override_path"
+	FieldOverridePathGemini   = "override_path_gemini"
+	FieldOverridePathOpenCode = "override_path_opencode"
+	FieldOverridePathKiro     = "override_path_kiro"
+	FieldOverridePathQwen     = "override_path_qwen"
+	FieldAutoTitleMode        = "auto_title_mode"
 
-	maxDisplayModels       = 16
+	maxDisplayModels       = 24
 	maxDisplayUsageWindows = 8
 )
 
-// SettingsFormValues 表示原生设置页表单的当前展示值。
+// SettingsFormValues 表示原生设置页表单的当前展示值（5 固定槽位路径覆盖 + 自动标题模式，无 custom 命令项）。
 type SettingsFormValues struct {
-	OverridePath      string
-	SandboxMode       string
-	PermissionPolicy  string
-	AutoTitleMode     string
-	ExtraBlockedRoots string
+	OverridePath         string
+	OverridePathGemini   string
+	OverridePathOpenCode string
+	OverridePathKiro     string
+	OverridePathQwen     string
+	AutoTitleMode        string
+}
+
+// EngineSlotStatus 描述单个固定 ACP 引擎槽位在设置页中的检测与模型状态。
+type EngineSlotStatus struct {
+	ID          string
+	DisplayName string
+	Binary      string
+	Found       bool
+	Supported   bool
+	Path        string
+	Version     string
+	ModelCount  int
+	Error       string
+	AuthWarning string
 }
 
 // NativeSettingsState 聚合生成 native_settings 原生 UI 文档所需的全部状态。
 type NativeSettingsState struct {
 	Locale           string
 	CLI              antigravity.VersionCheckResult
+	Slots            []EngineSlotStatus
 	SSHWarning       string
 	AuthWarning      string
 	ActiveProfiles   int
@@ -55,6 +74,7 @@ type NativeSettingsState struct {
 	UsageError       string
 	UsageLoading     bool
 	Models           []antigravity.DiscoveredModel
+	AllModels        []pluginapi.EngineModel
 	Commands         []acpkit.SlashCommand
 	ModelsFromCache  bool
 	ModelsCachedAtMs int64
@@ -66,7 +86,7 @@ type NativeSettingsState struct {
 	Now              time.Time
 }
 
-// BuildNativeSettingsDocument 委托 enginekit.BuildNativeSettingsDocument 构建符合 uischema v2 契约的原生设置页文档。
+// BuildNativeSettingsDocument 委托 enginekit.BuildNativeSettingsDocument 构建符合 uischema v2 契约的 5 槽位原生设置页文档。
 func BuildNativeSettingsDocument(st NativeSettingsState) uischema.Document {
 	m := messagesFor(st.Locale)
 	now := st.Now
@@ -74,58 +94,84 @@ func BuildNativeSettingsDocument(st NativeSettingsState) uischema.Document {
 		now = time.Now()
 	}
 
-	var fetchedAt time.Time
-	var quotaWins []enginekit.QuotaWindow
-	if st.UsageSnapshot != nil {
-		if st.UsageSnapshot.FetchedAtMs > 0 {
-			fetchedAt = time.UnixMilli(st.UsageSnapshot.FetchedAtMs)
-		}
-		quotaWins = make([]enginekit.QuotaWindow, 0, len(st.UsageSnapshot.Windows))
-		for _, w := range st.UsageSnapshot.Windows {
-			lbl := localizeWindowLabel(m, w, m.quotaWindowFallback)
-			group := localizeGroupName(m, w.Group)
-			quotaWins = append(quotaWins, enginekit.QuotaWindow{
-				Group:            group,
-				Label:            lbl,
-				RemainingPercent: w.RemainingPercent,
-				WindowHours:      w.WindowHours,
-				ResetAt:          parseResetTime(w.ResetAt),
-				Tooltip:          formatResetTooltip(st.Locale, w, now),
+	models := st.AllModels
+	if len(models) == 0 && len(st.Models) > 0 {
+		models = make([]pluginapi.EngineModel, 0, len(st.Models))
+		for _, mod := range st.Models {
+			opts := make([]pluginapi.EngineThinkingOption, 0, len(mod.ThinkingOptions))
+			for _, t := range mod.ThinkingOptions {
+				opts = append(opts, pluginapi.EngineThinkingOption{
+					ID:        t,
+					Label:     t,
+					IsDefault: t == mod.DefaultThinking,
+				})
+			}
+			models = append(models, pluginapi.EngineModel{
+				EngineID:         antigravity.EngineID,
+				ModelID:          mod.ID,
+				Name:             mod.Name,
+				ContextWindow:    mod.ContextWindow,
+				SupportsThinking: len(opts) > 0,
+				ThinkingOptions:  opts,
+				SupportsImages:   mod.SupportsVision,
 			})
 		}
 	}
 
-	models := make([]pluginapi.EngineModel, 0, len(st.Models))
-	for _, mod := range st.Models {
-		opts := make([]pluginapi.EngineThinkingOption, 0, len(mod.ThinkingOptions))
-		for _, t := range mod.ThinkingOptions {
-			opts = append(opts, pluginapi.EngineThinkingOption{
-				ID:        t,
-				Label:     t,
-				IsDefault: t == mod.DefaultThinking,
-			})
+	var quotaSpec *enginekit.QuotaSectionSpec
+	// 仅当 Antigravity CLI 可用时渲染 Antigravity 专属配额区。
+	if st.CLI.Found && st.CLI.Supported {
+		var fetchedAt time.Time
+		var quotaWins []enginekit.QuotaWindow
+		if st.UsageSnapshot != nil {
+			if st.UsageSnapshot.FetchedAtMs > 0 {
+				fetchedAt = time.UnixMilli(st.UsageSnapshot.FetchedAtMs)
+			}
+			quotaWins = make([]enginekit.QuotaWindow, 0, len(st.UsageSnapshot.Windows))
+			for _, w := range st.UsageSnapshot.Windows {
+				lbl := localizeWindowLabel(m, w, m.quotaWindowFallback)
+				group := localizeGroupName(m, w.Group)
+				quotaWins = append(quotaWins, enginekit.QuotaWindow{
+					Group:            group,
+					Label:            lbl,
+					RemainingPercent: w.RemainingPercent,
+					WindowHours:      w.WindowHours,
+					ResetAt:          parseResetTime(w.ResetAt),
+					Tooltip:          formatResetTooltip(st.Locale, w, now),
+				})
+			}
 		}
-		models = append(models, pluginapi.EngineModel{
-			EngineID:         antigravity.EngineID,
-			ModelID:          mod.ID,
-			Name:             mod.Name,
-			ContextWindow:    mod.ContextWindow,
-			SupportsThinking: len(opts) > 0,
-			ThinkingOptions:  opts,
-			SupportsImages:   mod.SupportsVision,
-		})
+		quotaSpec = &enginekit.QuotaSectionSpec{
+			ActionID:      ActionQueryUsage,
+			Loading:       st.UsageLoading,
+			Disabled:      false,
+			CircuitOpen:   st.UsageCircuitOpen,
+			CircuitReason: st.UsageCircuitMsg,
+			Error:         st.UsageError,
+			FetchedAt:     fetchedAt,
+			Windows:       quotaWins,
+			MaxWindows:    maxDisplayUsageWindows,
+		}
+	}
+
+	anyReady := st.CLI.Found && st.CLI.Supported
+	for _, sl := range st.Slots {
+		if sl.Found && sl.Supported {
+			anyReady = true
+			break
+		}
 	}
 
 	return enginekit.BuildNativeSettingsDocument(enginekit.NativeSettingsSpec{
 		SlotID:           SettingsSlotID,
-		Title:            "Antigravity (ACP)",
+		Title:            m.settingsTitle,
 		Subtitle:         m.settingsSubtitle,
 		Icon:             "gemini",
 		Priority:         20,
 		Locale:           st.Locale,
 		Now:              now,
-		KPIs:             buildSettingsKPIs(m, st),
-		Alerts:           buildSettingsAlerts(m, st),
+		KPIs:             buildSettingsKPIs(m, st, len(models)),
+		Alerts:           buildSettingsAlerts(m, st, anyReady),
 		TopActionID:      ActionRecheck,
 		TopActionLabel:   m.btnRecheck,
 		TopActionTooltip: m.btnRecheckTip,
@@ -133,78 +179,75 @@ func BuildNativeSettingsDocument(st NativeSettingsState) uischema.Document {
 		SaveActionID:     ActionSaveSettings,
 		FormError:        st.FormError,
 		FormSuccess:      st.FormSuccess,
-		Quota: &enginekit.QuotaSectionSpec{
-			ActionID:      ActionQueryUsage,
-			Loading:       st.UsageLoading,
-			Disabled:      !st.CLI.Supported,
-			CircuitOpen:   st.UsageCircuitOpen,
-			CircuitReason: st.UsageCircuitMsg,
-			Error:         st.UsageError,
-			FetchedAt:     fetchedAt,
-			Windows:       quotaWins,
-			MaxWindows:    maxDisplayUsageWindows,
-		},
-		Models:          models,
-		ModelsFromCache: st.ModelsFromCache,
-		ModelsLoading:   st.ModelsLoading,
-		ModelsDisabled:  !st.CLI.Supported,
-		ModelsError:     st.ModelsError,
-		RefreshActionID: ActionRefreshModels,
-		MaxModelsShown:  maxDisplayModels,
-		Diagnostics:     buildDiagnosticItems(m, st),
+		Quota:            quotaSpec,
+		Models:           models,
+		ModelsFromCache:  st.ModelsFromCache,
+		ModelsLoading:    st.ModelsLoading,
+		ModelsDisabled:   !anyReady,
+		ModelsError:      st.ModelsError,
+		RefreshActionID:  ActionRefreshModels,
+		MaxModelsShown:   maxDisplayModels,
+		DiagnosticsTitle: m.diagTitle,
+		Diagnostics:      buildDiagnosticItems(m, st),
 		DiagnosticsHelp: &enginekit.CalloutSpec{
 			Title: m.diagLoginTitle,
-			Text:  fmt.Sprintf(m.diagLoginTextFmt, antigravity.AgyLoginCommand),
+			Text:  m.diagLoginText,
 			Tone:  uischema.ToneInfo,
 		},
 	})
 }
 
-func buildSettingsKPIs(m uiMessages, st NativeSettingsState) []enginekit.KPISpec {
-	cliVal := m.kpiCLINotFound
-	cliTone := uischema.ToneDanger
-	if st.CLI.Found {
-		ver := strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(st.CLI.Version), "v"), "V")
-		switch {
-		case ver != "":
-			cliVal = "v" + ver
-		case st.CLI.Supported:
-			cliVal = m.kpiCLIReady
-		default:
-			cliVal = m.kpiCLIOld
-		}
-		if !st.CLI.Supported || strings.TrimSpace(st.AuthWarning) != "" {
-			cliTone = uischema.ToneWarning
-		} else {
-			cliTone = uischema.ToneSuccess
+func buildSettingsKPIs(m uiMessages, st NativeSettingsState, totalModels int) []enginekit.KPISpec {
+	totalSlots := len(st.Slots)
+	readySlots := 0
+	for _, sl := range st.Slots {
+		if sl.Found && sl.Supported {
+			readySlots++
 		}
 	}
 
-	quotaVal := m.kpiQuotaUnqueried
-	quotaTone := uischema.ToneNeutral
-	quotaTip := m.kpiQuotaManualOnly
-	switch {
-	case st.UsageCircuitOpen:
-		quotaVal = m.kpiQuotaBroken
-		quotaTone = uischema.ToneWarning
-	case st.UsageSnapshot != nil && len(st.UsageSnapshot.Windows) > 0:
-		w := pickMostConstrainedWindow(st.UsageSnapshot.Windows)
-		rem := enginekit.ClampPercent(w.RemainingPercent)
-		group := localizeGroupName(m, w.Group)
-		if group != "" {
-			quotaVal = fmt.Sprintf(m.kpiRemainingGroupFmt, group, rem)
-		} else {
-			quotaVal = fmt.Sprintf(m.kpiRemainingFmt, rem)
+	var firstKPI enginekit.KPISpec
+	if totalSlots > 0 {
+		tone := uischema.ToneDanger
+		if readySlots > 0 {
+			tone = uischema.ToneSuccess
 		}
-		quotaTone = enginekit.ToneForRemainingPercent(rem)
-		if st.UsageSnapshot.FetchedAtMs > 0 {
-			quotaTip = time.UnixMilli(st.UsageSnapshot.FetchedAtMs).Local().Format("15:04")
+		firstKPI = enginekit.KPISpec{
+			Key:     m.kpiSlotsLabel,
+			Value:   fmt.Sprintf(m.kpiSlotsFmt, readySlots, totalSlots),
+			Tooltip: fmt.Sprintf(m.kpiCLITipFmt, st.ActiveProfiles, st.ActiveTurns),
+			Tone:    tone,
+		}
+	} else {
+		cliVal := m.kpiCLINotFound
+		cliTone := uischema.ToneDanger
+		if st.CLI.Found {
+			ver := strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(st.CLI.Version), "v"), "V")
+			switch {
+			case ver != "":
+				cliVal = "v" + ver
+			case st.CLI.Supported:
+				cliVal = m.kpiCLIReady
+			default:
+				cliVal = m.kpiCLIOld
+			}
+			if !st.CLI.Supported || strings.TrimSpace(st.AuthWarning) != "" {
+				cliTone = uischema.ToneWarning
+			} else {
+				cliTone = uischema.ToneSuccess
+			}
+		}
+		firstKPI = enginekit.KPISpec{
+			Key:     m.kpiCLILabel,
+			Value:   cliVal,
+			Tooltip: fmt.Sprintf(m.kpiCLITipFmt, st.ActiveProfiles, st.ActiveTurns),
+			Tone:    cliTone,
 		}
 	}
 
 	modelsTip := m.kpiModelsUnprobed
 	modelsTone := uischema.ToneNeutral
-	if len(st.Models) > 0 {
+	if totalModels > 0 {
 		modelsTone = uischema.ToneInfo
 		if st.ModelsFromCache {
 			modelsTip = m.kpiModelsCache
@@ -213,21 +256,50 @@ func buildSettingsKPIs(m uiMessages, st NativeSettingsState) []enginekit.KPISpec
 		}
 	}
 
-	return []enginekit.KPISpec{
-		{Key: m.kpiCLILabel, Value: cliVal, Tooltip: fmt.Sprintf(m.kpiCLITipFmt, st.ActiveProfiles, st.ActiveTurns), Tone: cliTone},
-		{Key: m.kpiQuotaLabel, Value: quotaVal, Tooltip: quotaTip, Tone: quotaTone},
-		{Key: m.kpiModelsLabel, Value: fmt.Sprintf("%d", len(st.Models)), Tooltip: modelsTip, Tone: modelsTone},
+	kpis := []enginekit.KPISpec{firstKPI}
+	if st.CLI.Found && st.CLI.Supported {
+		quotaVal := m.kpiQuotaUnqueried
+		quotaTone := uischema.ToneNeutral
+		quotaTip := m.kpiQuotaManualOnly
+		switch {
+		case st.UsageCircuitOpen:
+			quotaVal = m.kpiQuotaBroken
+			quotaTone = uischema.ToneWarning
+		case st.UsageSnapshot != nil && len(st.UsageSnapshot.Windows) > 0:
+			w := pickMostConstrainedWindow(st.UsageSnapshot.Windows)
+			rem := enginekit.ClampPercent(w.RemainingPercent)
+			group := localizeGroupName(m, w.Group)
+			if group != "" {
+				quotaVal = fmt.Sprintf(m.kpiRemainingGroupFmt, group, rem)
+			} else {
+				quotaVal = fmt.Sprintf(m.kpiRemainingFmt, rem)
+			}
+			quotaTone = enginekit.ToneForRemainingPercent(rem)
+			if st.UsageSnapshot.FetchedAtMs > 0 {
+				quotaTip = time.UnixMilli(st.UsageSnapshot.FetchedAtMs).Local().Format("15:04")
+			}
+		}
+		kpis = append(kpis, enginekit.KPISpec{Key: m.kpiQuotaLabel, Value: quotaVal, Tooltip: quotaTip, Tone: quotaTone})
 	}
+	kpis = append(kpis, enginekit.KPISpec{
+		Key:     m.kpiModelsLabel,
+		Value:   fmt.Sprintf("%d", totalModels),
+		Tooltip: modelsTip,
+		Tone:    modelsTone,
+	})
+	return kpis
 }
 
-func buildSettingsAlerts(m uiMessages, st NativeSettingsState) []enginekit.CalloutSpec {
+func buildSettingsAlerts(m uiMessages, st NativeSettingsState, anyReady bool) []enginekit.CalloutSpec {
 	var alerts []enginekit.CalloutSpec
-	cliErr := strings.TrimSpace(st.CLI.Error)
-	if cliErr == "" && !st.CLI.Found {
-		cliErr = m.cliMissingErr
-	}
-	if cliErr != "" {
+	if !anyReady {
+		cliErr := strings.TrimSpace(st.CLI.Error)
+		if cliErr == "" {
+			cliErr = m.cliMissingErr
+		}
 		alerts = append(alerts, enginekit.CalloutSpec{Title: m.cliStatusErrTitle, Text: cliErr, Tone: uischema.ToneDanger})
+	} else if st.CLI.Found && !st.CLI.Supported && strings.TrimSpace(st.CLI.Error) != "" {
+		alerts = append(alerts, enginekit.CalloutSpec{Title: m.cliStatusErrTitle, Text: strings.TrimSpace(st.CLI.Error), Tone: uischema.ToneWarning})
 	}
 	if warn := strings.TrimSpace(st.SSHWarning); warn != "" {
 		if !strings.Contains(warn, "`") {
@@ -236,12 +308,14 @@ func buildSettingsAlerts(m uiMessages, st NativeSettingsState) []enginekit.Callo
 		alerts = append(alerts, enginekit.CalloutSpec{Title: m.sshWarnTitle, Text: warn, Tone: uischema.ToneWarning})
 	}
 	if authWarn := strings.TrimSpace(st.AuthWarning); authWarn != "" {
-		if !strings.Contains(authWarn, "`") {
-			authWarn = fmt.Sprintf(m.authWarnLoginFmt, authWarn, antigravity.AgyLoginCommand)
-		}
 		alerts = append(alerts, enginekit.CalloutSpec{Title: m.authWarnTitle, Text: authWarn, Tone: uischema.ToneWarning})
 	}
-	if st.UsageCircuitOpen {
+	for _, sl := range st.Slots {
+		if aw := strings.TrimSpace(sl.AuthWarning); aw != "" && aw != strings.TrimSpace(st.AuthWarning) {
+			alerts = append(alerts, enginekit.CalloutSpec{Title: sl.DisplayName + " — " + m.authWarnTitle, Text: aw, Tone: uischema.ToneWarning})
+		}
+	}
+	if st.CLI.Found && st.CLI.Supported && st.UsageCircuitOpen {
 		msg := strings.TrimSpace(st.UsageCircuitMsg)
 		if msg == "" {
 			msg = m.circuitSettingsDefault
@@ -252,35 +326,20 @@ func buildSettingsAlerts(m uiMessages, st NativeSettingsState) []enginekit.Callo
 }
 
 func buildPreferenceNodes(m uiMessages, st NativeSettingsState) []uischema.Node {
-	sandboxVal := normalizeSelectValue(st.Form.SandboxMode, []string{"workspace-write", "read-only", "none"}, "workspace-write")
-	policyVal := normalizeSelectValue(st.Form.PermissionPolicy, []string{"follow", "ask", "auto"}, "follow")
 	autoTitleVal := normalizeSelectValue(st.Form.AutoTitleMode, []string{"native_only", "dedicated"}, "native_only")
 
+	slotField := func(id, displayName, binary, val string) uischema.Node {
+		return uischema.Node{
+			Kind:        uischema.NodeInput,
+			ID:          id,
+			Label:       fmt.Sprintf(m.fieldOverrideFmt, displayName, binary),
+			Placeholder: fmt.Sprintf(m.phOverrideFmt, binary),
+			Tooltip:     m.tipOverridePath,
+			Value:       enginekit.SanitizeUIText(val, ""),
+		}
+	}
+
 	return []uischema.Node{
-		{
-			Kind:    uischema.NodeSelect,
-			ID:      FieldSandboxMode,
-			Label:   m.fieldSandbox,
-			Value:   sandboxVal,
-			Tooltip: sandboxModeTooltip(m, sandboxVal),
-			Options: []uischema.Option{
-				{ID: "workspace-write", Label: m.optSandboxWrite},
-				{ID: "read-only", Label: m.optSandboxReadOnly},
-				{ID: "none", Label: m.optSandboxNone},
-			},
-		},
-		{
-			Kind:    uischema.NodeSelect,
-			ID:      FieldPermissionPolicy,
-			Label:   m.fieldPolicy,
-			Value:   policyVal,
-			Tooltip: permissionPolicyTooltip(m, policyVal),
-			Options: []uischema.Option{
-				{ID: "follow", Label: m.optPolicyFollow},
-				{ID: "ask", Label: m.optPolicyAsk},
-				{ID: "auto", Label: m.optPolicyAuto},
-			},
-		},
 		{
 			Kind:    uischema.NodeSelect,
 			ID:      FieldAutoTitleMode,
@@ -293,36 +352,51 @@ func buildPreferenceNodes(m uiMessages, st NativeSettingsState) []uischema.Node 
 			},
 		},
 		{Kind: uischema.NodeDivider},
-		{
-			Kind:        uischema.NodeInput,
-			ID:          FieldOverridePath,
-			Label:       m.fieldOverridePath,
-			Placeholder: m.phOverridePath,
-			Tooltip:     m.tipOverridePath,
-			Value:       enginekit.SanitizeUIText(st.Form.OverridePath, ""),
-		},
-		{
-			Kind:        uischema.NodeInput,
-			ID:          FieldExtraBlockedRoots,
-			Label:       m.fieldBlockedRoots,
-			Placeholder: "/Users/me/private-keys",
-			Tooltip:     m.tipBlockedRoots,
-			Value:       enginekit.SanitizeUIText(st.Form.ExtraBlockedRoots, ""),
-			Multiline:   true,
-		},
+		slotField(FieldOverridePath, "Antigravity", "agy", st.Form.OverridePath),
+		slotField(FieldOverridePathGemini, "Gemini CLI", "gemini", st.Form.OverridePathGemini),
+		slotField(FieldOverridePathOpenCode, "OpenCode", "opencode", st.Form.OverridePathOpenCode),
+		slotField(FieldOverridePathKiro, "Kiro CLI", "kiro-cli", st.Form.OverridePathKiro),
+		slotField(FieldOverridePathQwen, "Qwen Code", "qwen", st.Form.OverridePathQwen),
 	}
 }
 
 func buildDiagnosticItems(m uiMessages, st NativeSettingsState) []enginekit.KVItem {
-	pathVal := st.CLI.Path
-	if pathVal == "" {
-		pathVal = m.kpiCLINotFound
+	var items []enginekit.KVItem
+	if len(st.Slots) > 0 {
+		for _, sl := range st.Slots {
+			key := fmt.Sprintf(m.diagSlotStatusFmt, sl.DisplayName, sl.Binary)
+			val := m.diagSlotMissing
+			if sl.Found {
+				detail := sl.Path
+				if sl.Version != "" {
+					detail = "v" + strings.TrimPrefix(strings.TrimPrefix(sl.Version, "v"), "V") + " · " + detail
+				}
+				if sl.ModelCount > 0 {
+					detail += " (" + fmt.Sprintf(m.diagSlotModelsFmt, sl.ModelCount) + ")"
+				}
+				if !sl.Supported && sl.Error != "" {
+					val = sl.Error
+				} else {
+					val = fmt.Sprintf(m.diagSlotReadyFmt, detail)
+				}
+			}
+			items = append(items, enginekit.KVItem{Key: key, Value: val, Mono: true})
+		}
+	} else {
+		pathVal := st.CLI.Path
+		if pathVal == "" {
+			pathVal = m.kpiCLINotFound
+		}
+		verVal := st.CLI.Version
+		if verVal == "" {
+			verVal = m.diagUnknown
+		}
+		verVal = fmt.Sprintf(m.diagVersionFmt, verVal, antigravity.MinVersion)
+		items = append(items,
+			enginekit.KVItem{Key: m.diagCLIPath, Value: pathVal, Mono: true},
+			enginekit.KVItem{Key: m.diagCLIVersion, Value: verVal, Mono: true},
+		)
 	}
-	verVal := st.CLI.Version
-	if verVal == "" {
-		verVal = m.diagUnknown
-	}
-	verVal = fmt.Sprintf(m.diagVersionFmt, verVal, antigravity.MinVersion)
 
 	platVal := st.CLI.Platform
 	if platVal == "" {
@@ -345,12 +419,27 @@ func buildDiagnosticItems(m uiMessages, st NativeSettingsState) []enginekit.KVIt
 		cmdSummary = strings.Join(names, ", ") + m.diagCommandsSuffix
 	}
 
-	return []enginekit.KVItem{
-		{Key: m.diagCLIPath, Value: pathVal, Mono: true},
-		{Key: m.diagCLIVersion, Value: verVal, Mono: true},
-		{Key: m.diagPlatform, Value: platVal, Mono: true},
-		{Key: m.diagPool, Value: fmt.Sprintf(m.diagPoolFmt, st.ActiveProfiles, st.ActiveTurns), Mono: true},
-		{Key: m.diagCommands, Value: cmdSummary, Mono: true},
+	items = append(items,
+		enginekit.KVItem{Key: m.diagPlatform, Value: platVal, Mono: true},
+		enginekit.KVItem{Key: m.diagPool, Value: fmt.Sprintf(m.diagPoolFmt, st.ActiveProfiles, st.ActiveTurns), Mono: true},
+		enginekit.KVItem{Key: m.diagCommands, Value: cmdSummary, Mono: true},
+	)
+	return items
+}
+
+// FieldIDForEngine 返回指定固定槽位在原生设置表单中的字段 ID。
+func FieldIDForEngine(engineID string) string {
+	switch strings.ToLower(strings.TrimSpace(engineID)) {
+	case presets.EngineGemini:
+		return FieldOverridePathGemini
+	case presets.EngineOpenCode:
+		return FieldOverridePathOpenCode
+	case presets.EngineKiro:
+		return FieldOverridePathKiro
+	case presets.EngineQwen:
+		return FieldOverridePathQwen
+	default:
+		return FieldOverridePath
 	}
 }
 
@@ -362,28 +451,6 @@ func pickMostConstrainedWindow(windows []quota.UsageWindow) quota.UsageWindow {
 		}
 	}
 	return best
-}
-
-func sandboxModeTooltip(m uiMessages, mode string) string {
-	switch mode {
-	case "read-only":
-		return m.tipSandboxReadOnly
-	case "none":
-		return m.tipSandboxNone
-	default:
-		return m.tipSandboxWrite
-	}
-}
-
-func permissionPolicyTooltip(m uiMessages, policy string) string {
-	switch policy {
-	case "ask":
-		return m.tipPolicyAsk
-	case "auto":
-		return m.tipPolicyAuto
-	default:
-		return m.tipPolicyFollow
-	}
 }
 
 func autoTitleModeTooltip(m uiMessages, mode string) string {

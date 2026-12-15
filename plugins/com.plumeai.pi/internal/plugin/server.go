@@ -1,4 +1,4 @@
-// Package plugin 装配 com.plumeai.pi v2.2 原生外部引擎服务端、宿主能力桥接、原生设置页与生命周期同步。
+// Package plugin 装配 com.plumeai.pi v2.3 可信直跑外部引擎服务端、原生设置页与生命周期同步。
 //
 // server.go 负责 Plugin 构造、pluginsdk.Server 回调注册与 engine.* 请求分派。
 package plugin
@@ -24,14 +24,15 @@ const (
 	// PluginID 是本插件的唯一反向域名标识（与 manifest.json 与目录名严格一致）。
 	PluginID = "com.plumeai.pi"
 	// PluginVersion 是本插件的编译期 SemVer 版本（与 manifest.json 保持一致）。
-	PluginVersion = "0.1.0"
+	PluginVersion = "0.2.0"
 	// EngineID 是 manifest.json 中声明的外部引擎 ID。
 	EngineID = engine.EngineID
 )
 
-// Options 配置 Plugin 实例（测试可注入假 ProcessStdio、自定义桥接目录与超时）。
+// Options 配置 Plugin 实例（测试可注入假直跑启动器、二进制解析器、自定义桥接目录与超时）。
 type Options struct {
-	ProcessStdio       protocol.ProcessStdio
+	Spawn              func(context.Context, enginekit.ProcessSpec) (enginekit.Process, error)
+	ResolveBinary      func(context.Context, enginekit.ResolveBinarySpec) (enginekit.ResolveResult, error)
 	BridgeDir          string
 	Logger             protocol.Logger
 	IdleTimeout        time.Duration
@@ -40,100 +41,43 @@ type Options struct {
 	ExtUIDebounce *time.Duration
 }
 
-type hostBridge struct {
-	overrideStdio protocol.ProcessStdio
-	sdkBridge     *enginekit.HostStdioBridge
+type hostStore struct {
+	mu   sync.RWMutex
+	host *pluginsdk.Host
 }
 
-func newHostBridge(override protocol.ProcessStdio) *hostBridge {
-	return &hostBridge{
-		overrideStdio: override,
-		sdkBridge:     enginekit.NewHostStdioBridge(nil),
+func (s *hostStore) bind(h *pluginsdk.Host) {
+	if h == nil {
+		return
 	}
+	s.mu.Lock()
+	s.host = h
+	s.mu.Unlock()
 }
 
-func (b *hostBridge) bind(h *pluginsdk.Host) {
-	if h != nil {
-		b.sdkBridge.BindHost(h)
-	}
+func (s *hostStore) currentHost() *pluginsdk.Host {
+	s.mu.RLock()
+	h := s.host
+	s.mu.RUnlock()
+	return h
 }
 
-func (b *hostBridge) currentHost() *pluginsdk.Host { return b.sdkBridge.Host() }
-
-func (b *hostBridge) stdio() (protocol.ProcessStdio, error) {
-	if b.overrideStdio != nil {
-		return b.overrideStdio, nil
-	}
-	if b.sdkBridge.Host() == nil {
-		return nil, errors.New("pi plugin host transport is not bound yet")
-	}
-	return b.sdkBridge, nil
-}
-
-func (b *hostBridge) Resolve(ctx context.Context, req pluginsdk.ProcessResolveRequest) (enginekit.ResolveResult, error) {
-	s, err := b.stdio()
-	if err != nil {
-		return enginekit.ResolveResult{}, err
-	}
-	return s.Resolve(ctx, req)
-}
-
-func (b *hostBridge) Spawn(ctx context.Context, req pluginsdk.ProcessSpawnRequest) (pluginsdk.ProcessSpawnResult, error) {
-	s, err := b.stdio()
-	if err != nil {
-		return pluginsdk.ProcessSpawnResult{}, err
-	}
-	return s.Spawn(ctx, req)
-}
-
-func (b *hostBridge) Write(ctx context.Context, procID string, data []byte) (pluginsdk.ProcessWriteResult, error) {
-	s, err := b.stdio()
-	if err != nil {
-		return pluginsdk.ProcessWriteResult{}, err
-	}
-	return s.Write(ctx, procID, data)
-}
-
-func (b *hostBridge) CloseStdin(ctx context.Context, procID string) error {
-	s, err := b.stdio()
-	if err != nil {
-		return err
-	}
-	return s.CloseStdin(ctx, procID)
-}
-
-func (b *hostBridge) Kill(ctx context.Context, procID string, force bool) (pluginsdk.ProcessKillResult, error) {
-	s, err := b.stdio()
-	if err != nil {
-		return pluginsdk.ProcessKillResult{}, err
-	}
-	return s.Kill(ctx, procID, force)
-}
-
-func (b *hostBridge) OnEvent(procID string, fn func(pluginapi.ProcessStdioEvent)) func() {
-	s, err := b.stdio()
-	if err != nil {
-		return func() {}
-	}
-	return s.OnEvent(procID, fn)
-}
-
-func (b *hostBridge) Get(ctx context.Context, key string) (json.RawMessage, bool, error) {
-	if h := b.currentHost(); h != nil {
+func (s *hostStore) Get(ctx context.Context, key string) (json.RawMessage, bool, error) {
+	if h := s.currentHost(); h != nil {
 		return h.Store().Get(ctx, key)
 	}
 	return nil, false, nil
 }
 
-func (b *hostBridge) Set(ctx context.Context, key string, value any) error {
-	if h := b.currentHost(); h != nil {
+func (s *hostStore) Set(ctx context.Context, key string, value any) error {
+	if h := s.currentHost(); h != nil {
 		return h.Store().Set(ctx, key, value)
 	}
 	return nil
 }
 
-func (b *hostBridge) Delete(ctx context.Context, key string) error {
-	if h := b.currentHost(); h != nil {
+func (s *hostStore) Delete(ctx context.Context, key string) error {
+	if h := s.currentHost(); h != nil {
 		return h.Store().Delete(ctx, key)
 	}
 	return nil
@@ -142,7 +86,7 @@ func (b *hostBridge) Delete(ctx context.Context, key string) error {
 // Plugin 封装 Pi Coding Agent 原生插件的全部运行态组件。
 type Plugin struct {
 	server     *pluginsdk.Server
-	bridge     *hostBridge
+	host       *hostStore
 	pool       *host.PiPool
 	discovery  *engine.DiscoveryService
 	packages   *engine.PackageService
@@ -175,23 +119,23 @@ type Plugin struct {
 	pendingPkgOp    *PendingPackageOp
 }
 
-// New 构造并装配 com.plumeai.pi v2.2 原生插件服务端。
+// New 构造并装配 com.plumeai.pi v2.3 可信直跑外部引擎插件服务端。
 func New(opts Options) (*Plugin, error) {
 	logger := opts.Logger
 	if logger == nil {
 		logger = protocol.NewStderrLogger(PluginID)
 	}
-	hb := newHostBridge(opts.ProcessStdio)
-	p := &Plugin{bridge: hb, logger: logger}
+	hs := &hostStore{}
+	p := &Plugin{host: hs, logger: logger}
 
 	extDebounce := defaultExtUIDebounce
 	if opts.ExtUIDebounce != nil {
 		extDebounce = *opts.ExtUIDebounce
 	}
-	p.extUI = newExtUIStateManager(hb.currentHost, logger, extDebounce)
+	p.extUI = newExtUIStateManager(hs.currentHost, logger, extDebounce)
 
 	p.pool = host.New(host.Options{
-		ProcessStdio:       hb,
+		Spawn:              opts.Spawn,
 		GetSettings:        p.readSettings,
 		BridgeDir:          opts.BridgeDir,
 		IdleTimeout:        opts.IdleTimeout,
@@ -199,16 +143,17 @@ func New(opts Options) (*Plugin, error) {
 		Logger:             logger,
 	})
 	p.discovery = engine.NewDiscoveryService(engine.DiscoveryOptions{
-		ProcessStdio: hb,
-		Pool:         p.pool,
-		Store:        hb,
-		GetSettings:  p.readSettings,
-		Logger:       logger,
+		ResolveBinary: opts.ResolveBinary,
+		Spawn:         opts.Spawn,
+		Pool:          p.pool,
+		Store:         hs,
+		GetSettings:   p.readSettings,
+		Logger:        logger,
 	})
 	p.packages = engine.NewPackageService(engine.PackageServiceOptions{
-		ProcessStdio: hb,
-		GetSettings:  p.readSettings,
-		Logger:       logger,
+		Spawn:       opts.Spawn,
+		GetSettings: p.readSettings,
+		Logger:      logger,
 	})
 	p.sessions = engine.NewSessionCoordinator(engine.SessionOptions{
 		Pool:              p.pool,
@@ -237,7 +182,7 @@ func New(opts Options) (*Plugin, error) {
 	srv := pluginsdk.New(pluginapi.Identity{
 		ID:      PluginID,
 		Version: PluginVersion,
-		API:     pluginapi.V2_2Range,
+		API:     pluginapi.VersionRange{Major: 2, MinMinor: 3, MaxMinor: 3},
 	})
 	if err := srv.Engine(EngineID, pluginsdk.EngineHandler{
 		ListModels: p.handleListModels,
@@ -293,7 +238,7 @@ func (p *Plugin) handleSessionCleanupHook(_ context.Context, ev pluginapi.HookEv
 }
 
 func (p *Plugin) handleListModels(ctx context.Context, req pluginapi.EngineModelsRequest, h *pluginsdk.Host) (pluginapi.EngineModelsResponse, error) {
-	p.bridge.bind(h)
+	p.host.bind(h)
 	res, err := p.discovery.ListModels(ctx, req.Force)
 	p.recordModelsDiscovery(ctx, h, res, err)
 	if err != nil {
@@ -325,17 +270,17 @@ func (p *Plugin) recordModelsDiscovery(ctx context.Context, h *pluginsdk.Host, r
 }
 
 func (p *Plugin) handleRunTurn(ctx context.Context, run pluginsdk.EngineTurnRun) (pluginapi.EngineTurnResult, error) {
-	p.bridge.bind(run.Host)
+	p.host.bind(run.Host)
 	return p.turnRouter.Dispatch(ctx, run)
 }
 
 func (p *Plugin) handleSteerTurn(ctx context.Context, req pluginapi.EngineTurnSteerRequest, h *pluginsdk.Host) (pluginapi.EngineTurnSteerResponse, error) {
-	p.bridge.bind(h)
+	p.host.bind(h)
 	return p.sessions.SteerTurn(ctx, req), nil
 }
 
 func (p *Plugin) handleCancelTurn(_ context.Context, body pluginapi.EngineTurnCancelBody, h *pluginsdk.Host) error {
-	p.bridge.bind(h)
+	p.host.bind(h)
 	p.sessions.CancelTurn(body)
 	return nil
 }

@@ -1,6 +1,6 @@
-// Package host 管理 Pi Coding Agent (--mode rpc) 受控子进程的参数安全过滤、按会话进程池复用与隔离短任务启动。
+// Package host 管理 Pi Coding Agent (--mode rpc) 直跑子进程的参数安全过滤、按会话进程池复用与隔离短任务启动。
 //
-// args.go 实现 Pi CLI 安全附加参数过滤、启动参数装配、SemVer 版本提取与沙箱写白名单常量。
+// args.go 实现 Pi CLI 安全附加参数过滤、启动参数装配、SemVer 版本提取与跨平台二进制搜索提示。
 package host
 
 import (
@@ -12,13 +12,31 @@ import (
 )
 
 const (
-	// BinaryName 是 manifest.json 授权白名单中的 Pi 可执行文件名。
+	// BinaryName 是本插件默认查找的 Pi 可执行文件名。
 	BinaryName = "pi"
-	// PiAgentAllowWriteDir 允许受控子进程向用户 ~/.pi/agent 写入会话 JSONL、刷新凭据与 mcp.log。
-	PiAgentAllowWriteDir = "~/.pi/agent"
 )
 
 var (
+	// PiBinarySearchHints 定义跨平台探测本机 pi CLI 的受控搜索提示（覆盖 Homebrew、nvm、fnm、volta、bun、mise、pnpm 等）。
+	PiBinarySearchHints = []enginekit.BinarySearchHint{
+		{Root: enginekit.SearchHintRootPath},
+		{Root: enginekit.SearchHintRootOpt, Subpath: "homebrew/bin", OS: "darwin"},
+		{Root: enginekit.SearchHintRootUsrLocal, Subpath: "bin", OS: "darwin"},
+		{Root: enginekit.SearchHintRootUsrLocal, Subpath: "bin", OS: "linux"},
+		{Root: enginekit.SearchHintRootHome, Subpath: ".pi/agent/bin"},
+		{Root: enginekit.SearchHintRootHome, Subpath: ".local/bin"},
+		{Root: enginekit.SearchHintRootHome, Subpath: ".npm-global/bin"},
+		{Root: enginekit.SearchHintRootHome, Subpath: ".volta/bin"},
+		{Root: enginekit.SearchHintRootHome, Subpath: ".bun/bin"},
+		{Root: enginekit.SearchHintRootHome, Subpath: ".local/share/mise/shims"},
+		{Root: enginekit.SearchHintRootHome, Subpath: ".local/share/pnpm"},
+		{Root: enginekit.SearchHintRootHome, Subpath: ".nvm/versions/node", Glob: "*/bin"},
+		{Root: enginekit.SearchHintRootHome, Subpath: ".local/share/fnm/node-versions", Glob: "*/installation/bin"},
+		{Root: enginekit.SearchHintRootHome, Subpath: "AppData/Roaming/npm", OS: "windows"},
+		{Root: enginekit.SearchHintRootLocalAppData, Subpath: "Volta/bin", OS: "windows"},
+		{Root: enginekit.SearchHintRootLocalAppData, Subpath: "pnpm", OS: "windows"},
+	}
+
 	// StripEnvPatterns 清理可能干扰 Node/Pi 子进程运行的宿主桌面环境变量，保留各供应商 API Key 环境变量。
 	StripEnvPatterns = []string{
 		"ELECTRON_RUN_AS_NODE",
@@ -159,18 +177,6 @@ func BuildOneshotLaunchArgs(extraArgs []string) []string {
 		args = append(args, extra...)
 	}
 	return args
-}
-
-// NormalizeSandboxMode 规范化插件设置中的子进程沙箱模式（支持 "workspace-write" 与 "none"，其余回落默认）。
-func NormalizeSandboxMode(mode string) string {
-	switch strings.ToLower(strings.TrimSpace(mode)) {
-	case "none":
-		return "none"
-	case "read-only":
-		return "read-only"
-	default:
-		return "workspace-write"
-	}
 }
 
 // ParseSemverTuple 从 `pi --version` 输出文本提取 [major, minor, patch] 三元组。

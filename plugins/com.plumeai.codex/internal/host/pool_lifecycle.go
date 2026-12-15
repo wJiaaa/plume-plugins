@@ -12,8 +12,6 @@ import (
 
 	"github.com/wJiaaa/plume-plugins/pkg/enginekit"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.codex/internal/protocol"
-	"github.com/wJiaaa/plume/pkg/pluginapi"
-	"github.com/wJiaaa/plume/pkg/pluginsdk"
 )
 
 func (h *AppServerHost) startWithRetry(sctx context.Context, gen uint64, codexVersion string) (protocol.InitializeResponse, error) {
@@ -71,24 +69,12 @@ func (h *AppServerHost) startOnce(sctx context.Context, gen uint64, codexVersion
 	}
 	args = append(args, safeExtra...)
 
-	var earlyMu sync.Mutex
-	var earlyEvents []pluginapi.ProcessStdioEvent
-	unsubEarly := func() {}
-	if anyStdio, ok := h.stdio.(protocol.AnyEventProcessStdio); ok {
-		unsubEarly = anyStdio.OnAnyEvent(func(ev pluginapi.ProcessStdioEvent) {
-			earlyMu.Lock()
-			earlyEvents = append(earlyEvents, ev)
-			earlyMu.Unlock()
-		})
-	}
-	defer func() { unsubEarly() }()
-
-	spawnReq := pluginsdk.ProcessSpawnRequest{
+	spec := enginekit.ProcessSpec{
 		Binary:       "codex",
 		OverridePath: strings.TrimSpace(settings.OverridePath),
+		SearchHints:  protocol.CodexBinarySearchHints(),
 		Args:         args,
-		CWDMode:      "isolated-empty",
-		SandboxMode:  "none",
+		CWD:          "",
 		Env: map[string]string{
 			"PYTHONUTF8":                         "1",
 			"PYTHONIOENCODING":                   "utf-8",
@@ -98,24 +84,13 @@ func (h *AppServerHost) startOnce(sctx context.Context, gen uint64, codexVersion
 
 	initFn := func(initCtx context.Context, handle *enginekit.ProcessHandle) (any, error) {
 		sess := &activeSession{
-			procID:   handle.ProcID,
+			proc:     handle.Proc,
+			procID:   fmt.Sprintf("codex-%d", h.nextProcSeq.Add(1)),
 			pid:      handle.PID,
 			exitedCh: make(chan struct{}),
 		}
-		earlyMu.Lock()
-		var initForProc []pluginapi.ProcessStdioEvent
-		for _, ev := range earlyEvents {
-			if ev.ProcID == handle.ProcID {
-				initForProc = append(initForProc, ev)
-			}
-		}
-		earlyMu.Unlock()
-
-		// protocol.NewClient 必须是 handle.ProcID 的首个 OnEvent 订阅者，确保完整承接 SDK 缓冲的早到 stderr/exit 事件。
 		client := protocol.NewClient(protocol.ClientOptions{
-			ProcessStdio:            h.stdio,
-			ProcID:                  handle.ProcID,
-			InitialEvents:           initForProc,
+			Process:                 handle.Proc,
 			MaxLineBytes:            h.maxLineBytes,
 			DefaultRequestTimeout:   h.requestTimeout,
 			Logger:                  h.logger,
@@ -139,15 +114,7 @@ func (h *AppServerHost) startOnce(sctx context.Context, gen uint64, codexVersion
 				}
 			},
 		})
-		unsubEarly()
 		sess.client = client
-		if !sess.isExited() {
-			sess.unsubscribeExit = h.stdio.OnEvent(handle.ProcID, func(ev pluginapi.ProcessStdioEvent) {
-				if ev.Kind == "exit" || ev.Kind == "error" {
-					sess.markExited()
-				}
-			})
-		}
 
 		h.mu.Lock()
 		h.startingSession = sess
@@ -183,9 +150,6 @@ func (h *AppServerHost) startOnce(sctx context.Context, gen uint64, codexVersion
 			}
 			h.mu.Unlock()
 			client.Close(err)
-			if sess.unsubscribeExit != nil {
-				sess.unsubscribeExit()
-			}
 			return nil, err
 		}
 
@@ -201,7 +165,7 @@ func (h *AppServerHost) startOnce(sctx context.Context, gen uint64, codexVersion
 		return sess, nil
 	}
 
-	handle, err := h.pool.Acquire(sctx, sharedServerPoolKey, spawnReq, initFn)
+	handle, err := h.pool.Acquire(sctx, sharedServerPoolKey, spec, initFn)
 	if err != nil {
 		return protocol.InitializeResponse{}, err
 	}
@@ -263,11 +227,8 @@ func (h *AppServerHost) handleUnexpectedExit(sess *activeSession, exitErr *proto
 	h.clearSessionScopedStateLocked()
 	h.mu.Unlock()
 
-	if sess.unsubscribeExit != nil {
-		sess.unsubscribeExit()
-	}
 	if h.pool != nil {
-		go h.pool.NotifyExited(sharedServerPoolKey, sess.procID, "unexpected_exit", exitErr)
+		go h.pool.NotifyExited(sharedServerPoolKey, sess.proc, "unexpected_exit", exitErr)
 	}
 	for _, sub := range subs {
 		if sub.handlers.OnTransportError != nil {
@@ -325,9 +286,6 @@ func (h *AppServerHost) onPoolRetire(handle *enginekit.ProcessHandle, reason str
 		wg.Wait()
 	}
 	sess.client.Close(errors.New(reason))
-	if sess.unsubscribeExit != nil {
-		sess.unsubscribeExit()
-	}
 }
 
 func (h *AppServerHost) isGeneration(gen uint64) bool {

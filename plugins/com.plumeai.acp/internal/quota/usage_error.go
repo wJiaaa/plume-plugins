@@ -1,4 +1,4 @@
-// usage_error.go 对齐 Orca 的 Antigravity 配额失败分类：
+// usage_error.go 对齐 Antigravity 配额失败分类：
 // 解析 AGY_ERROR 结构化错误与交互式登录/限流特征（零原始 stderr 透传），输出 SignInHold 与退避提示。
 package quota
 
@@ -76,24 +76,24 @@ func classifyUsageFailure(rawStdout, stderrLower string) *classifiedUsageFailure
 			return &classifiedUsageFailure{
 				kind:       FailureKindMissingCredentials,
 				signInHold: true,
-				message:    "配额查询未认证，请先在终端执行 agy acp --login 登录后重试。",
+				message:    msgUsageUnauth,
 			}
 		case status == "PERMISSION_DENIED" || se.ErrorCode == 403:
 			return &classifiedUsageFailure{
 				kind:       FailureKindNoSubscription,
 				signInHold: true,
-				message:    "当前账号已登录，但未开通 Antigravity 配额权限。",
+				message:    msgUsageNoSubscription,
 			}
 		case status == "RESOURCE_EXHAUSTED" || se.ErrorCode == 429:
 			return &classifiedUsageFailure{
 				kind:          FailureKindRateLimited,
 				retryAfterSec: extractRetryAfterSec(combined),
-				message:       "Antigravity 配额接口当前限流，请稍后手动重试。",
+				message:       msgUsageRateLimited,
 			}
 		case se.ErrorCode >= 500 && se.ErrorCode < 600:
 			return &classifiedUsageFailure{
 				kind:    FailureKindServer,
-				message: "Antigravity 配额服务暂时返回服务端异常，请稍后手动重试。",
+				message: msgUsageServerError,
 			}
 		}
 	}
@@ -104,7 +104,7 @@ func classifyUsageFailure(rawStdout, stderrLower string) *classifiedUsageFailure
 			return &classifiedUsageFailure{
 				kind:       FailureKindMissingCredentials,
 				signInHold: true,
-				message:    "配额查询未认证，请先在终端执行 agy acp --login 登录后重试。",
+				message:    msgUsageUnauth,
 			}
 		}
 	}
@@ -112,7 +112,7 @@ func classifyUsageFailure(rawStdout, stderrLower string) *classifiedUsageFailure
 		return &classifiedUsageFailure{
 			kind:          FailureKindRateLimited,
 			retryAfterSec: extractRetryAfterSec(combined),
-			message:       "Antigravity 配额接口当前限流，请稍后手动重试。",
+			message:       msgUsageRateLimited,
 		}
 	}
 	return nil

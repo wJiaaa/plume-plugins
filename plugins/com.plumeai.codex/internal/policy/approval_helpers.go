@@ -3,13 +3,12 @@ package policy
 
 import (
 	"context"
-	"fmt"
 	"math"
-	"net/url"
 	"sort"
 	"strconv"
 	"strings"
 
+	"github.com/wJiaaa/plume/pkg/pluginapi"
 	"github.com/wJiaaa/plume/pkg/pluginsdk"
 )
 
@@ -29,10 +28,9 @@ func requestApprovalDecision(ctx context.Context, actor TurnActor, req pluginsdk
 	if err != nil || ctx.Err() != nil {
 		return "cancel"
 	}
-	if res.Approved && res.Always {
-		return "acceptForSession"
-	}
-	if res.Approved {
+	// Plume 独占 AlwaysAllow 语义：无论宿主返回 auto_allowed、allow_once 还是 always_allow，
+	// 均向 Codex 回传单次 accept，避免在 Codex 进程侧残留不可撤销的会话级授权。
+	if res.IsApproved() {
 		return "accept"
 	}
 	return "decline"
@@ -59,16 +57,8 @@ func buildApprovalSubject(prefix string, parts ...string) string {
 	return subject
 }
 
-func buildApprovalReason(sens SensitivityResult, explicitReason, fallback string) string {
-	explicit := strings.TrimSpace(explicitReason)
-	if sens.Sensitive {
-		warn := fmt.Sprintf("涉及敏感目标（%s）", strings.Join(sens.Reasons, "、"))
-		if explicit != "" {
-			return warn + "：" + explicit
-		}
-		return warn
-	}
-	if explicit != "" {
+func buildApprovalReason(explicitReason, fallback string) string {
+	if explicit := strings.TrimSpace(explicitReason); explicit != "" {
 		return explicit
 	}
 	return strings.TrimSpace(fallback)
@@ -111,20 +101,12 @@ func allowsScopeSession(params map[string]any) bool {
 	return false
 }
 
-func supportsMcpPersist(meta map[string]any) bool {
-	return resolveMcpPersistMeta(meta, true) != nil
-}
-
 func isSafeHTTPSURL(raw string) bool {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return false
 	}
-	u, err := url.Parse(trimmed)
-	if err != nil {
-		return false
-	}
-	return strings.EqualFold(u.Scheme, "https") && u.Host != ""
+	return pluginapi.ValidateAskHumanAction(trimmed, "") == nil
 }
 
 func extractFormOptions(ps map[string]any, propType string) ([]string, []formOption) {

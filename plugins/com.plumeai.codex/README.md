@@ -5,8 +5,8 @@
 通过本机已安装的 `codex app-server` 共享子进程（单进程多会话池）将 OpenAI Codex CLI 接入 Plume，提供：
 
 - **容错 JSON-RPC 2.0 传输层（`internal/protocol`）**：字节级 `0x0A` 切帧、超长行流式 O(1) 首尾 4 KiB 窥探防 OOM、双向服务端请求与取消。
-- **单进程共享宿主池（`internal/host`）**：`cwdMode: "isolated-empty"` + `sandboxMode: "none"`、单飞启动、sqlite 状态初始化异常最多 3 次退避重试、空闲超时优雅回收、子线程血缘隔离与 ServerRequest 回流主线程。
-- **权限与安全审批路由（`internal/policy`）**：Plume 四档权限逐回合精确映射 Codex 原生沙箱与审批策略；命令执行、文件修改、扩展权限、多题问答与 MCP 外链/表单/工具调用审批全部 fail-closed 转发至 Plume `approval.request` / `human.request`。
+- **单进程共享宿主池（`internal/host`）**：基于 `enginekit.DirectProcess` 原生管道与 `enginekit.ProcessPool`（空隔离临时工作目录、单飞启动、sqlite 状态初始化异常最多 3 次退避重试、空闲超时优雅回收、子线程血缘隔离与 ServerRequest 回流主线程）。
+- **权限与统一审批路由（`internal/policy`）**：Plume 四档权限逐回合精确映射 Codex 原生沙箱策略（`readOnly` / `workspaceWrite` / `dangerFullAccess`），统一保持 `on-request` 审批回调；命令执行、文件修改、扩展权限、多题问答与 MCP 外链/表单/工具调用审批全部按 v2.3 结构化契约转发至 Plume `approval.request` / `human.request`，Plume 独占永久授权（`AlwaysAllow`）。
 - **流式翻译器与会话编排（`internal/translator`、`internal/engine`）**：会话级线程持久绑定与自动恢复（热复用/解档/关闭等待/多写入者保护/`ResetSession` 强制重建）、`SystemPromptAppend`（`developerInstructions`）/ 首轮 `Briefing` / HTTP `MCPServers`（`config.mcp_servers` + 旧版降级）与 `media.rw` 沙箱读图透传、原生 `thread/compact/start` 压缩、`ephemeral` 隔离标题生成、`skills/list` 斜杠命令发现、401 `token_expired` 单次刷新令牌重试、思考/正文/工具卡/计划/压缩/协作代理/图片工具流式翻译、`defaultEffort` 与 `fastMode` 切换。
 - **纯 Go 原生 UI（`internal/plugin`）**：
   - `native_settings`（`codex-settings`）：运行环境与 CLI/`app-server` 状态、按需手动配额查询（零后台轮询）、可用模型目录摘要、偏好配置表单与内联校验反馈。
@@ -19,11 +19,11 @@
 plugins/com.plumeai.codex/
 ├── go.mod                      # 独立 Go 模块（纯标准库 + github.com/wJiaaa/plume/pkg）
 ├── main.go                     # 薄入口（信号监听 + pluginsdk.Server 启动）
-├── manifest.json               # v2.1 native-bin 清单（native_settings / rail_meter / tool_line）
+├── manifest.json               # v2.3 direct native-bin 清单（native_settings / rail_meter / tool_line）
 └── internal/
-    ├── protocol/               # 容错 JSON-RPC 2.0、超限窥探、错误分类与 stdio 抽象
+    ├── protocol/               # 容错 JSON-RPC 2.0、超限窥探、错误分类与原生管道传输
     ├── host/                   # 单进程共享 codex app-server 宿主池与线程事件路由
-    ├── policy/                 # 权限模式映射、敏感目标检测与反向审批/问答路由器
+    ├── policy/                 # 权限模式映射与反向统一审批/问答路由器
     ├── translator/             # Codex 通知流翻译器、token 去重与 256 KiB 载荷预算
     ├── engine/                 # 配置校验、CLI/模型/配额发现与多回合会话协调器
     └── plugin/                 # pluginsdk.Server 装配、native_settings/rail_meter 构建与 ui.action/ui.rpc

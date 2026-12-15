@@ -23,20 +23,23 @@ const (
 	maxTitleRawBytes      = 4096
 )
 
+// i18n-exempt: 标题清洗解析正则，仅匹配模型偶发输出的常见中英文前缀与标点，非 UI 展示文案。
 var (
 	thinkBlockRe       = regexp.MustCompile(`(?is)<think>.*?</think>`)
 	titlePrefixRe      = regexp.MustCompile(`(?i)^(?:对话标题|会话标题|标题|title|session\s+title|chat\s+title)\s*[:：\-—]\s*`)
 	markdownLeadRe     = regexp.MustCompile(`^[#>*\-\s]+`)
 	whitespaceCollapse = regexp.MustCompile(`\s+`)
-
-	// ErrOneshotToolForbidden 表示隔离只读单轮推理中模型违规尝试调用工具而被中止。
-	ErrOneshotToolForbidden = errors.New("isolated oneshot turn aborted: tool calls are forbidden")
 )
 
-// OneshotOptions 配置隔离只读单轮文本生成（action="oneshot" / action="title" 共用底层执行器）。
+// ErrOneshotToolForbidden 表示隔离只读单轮推理中模型违规尝试调用工具而被中止。
+var ErrOneshotToolForbidden = errors.New("isolated oneshot turn aborted: tool calls are forbidden")
+
+// OneshotOptions 配置隔离只读单轮文本生成（action="oneshot" / action="title" 共用底层直跑执行器）。
 type OneshotOptions struct {
-	Bridge             enginekit.StdioBridge
 	OverridePath       string
+	ProcessSpec        *enginekit.ProcessSpec
+	Dialect            acpkit.Dialect
+	ClientCapabilities *acpkit.ClientCapabilities
 	ModelID            string
 	Prompt             string
 	SystemPromptAppend string
@@ -45,6 +48,7 @@ type OneshotOptions struct {
 	Timeout            time.Duration
 	MaxRawBytes        int
 	OnTextDelta        func(string)
+	Spawn              func(context.Context, enginekit.ProcessSpec) (enginekit.Process, error)
 }
 
 // OneshotResult 描述隔离只读单轮推理的输出文本与真实用量（绝不伪造 InputTokens）。
@@ -57,14 +61,17 @@ type OneshotResult struct {
 
 // TitleGenOptions 配置隔离自动标题生成调用。
 type TitleGenOptions struct {
-	Bridge           enginekit.StdioBridge
-	OverridePath     string
-	ModelID          string
-	UserMessage      string
-	AssistantMessage string
-	ClientName       string
-	ClientVersion    string
-	Timeout          time.Duration
+	OverridePath       string
+	ProcessSpec        *enginekit.ProcessSpec
+	Dialect            acpkit.Dialect
+	ClientCapabilities *acpkit.ClientCapabilities
+	ModelID            string
+	UserMessage        string
+	AssistantMessage   string
+	ClientName         string
+	ClientVersion      string
+	Timeout            time.Duration
+	Spawn              func(context.Context, enginekit.ProcessSpec) (enginekit.Process, error)
 }
 
 // BuildTitlePrompt 委托 enginekit.BuildTitlePrompt 构造用于隔离标题生成的精简提示词。
@@ -101,6 +108,7 @@ func CleanSessionTitle(raw string) string {
 	s = strings.ReplaceAll(s, "__", "")
 	s = strings.Trim(s, "`")
 	s = whitespaceCollapse.ReplaceAllString(strings.TrimSpace(s), " ")
+	// i18n-exempt: 标题末尾标点裁剪集合。
 	s = strings.TrimRight(s, "。.!！?？;；:：,，")
 	s = strings.TrimSpace(stripWrappingPairs(s))
 	s = enginekit.CleanSessionTitle(s, maxTitleOutputRunes)
@@ -111,6 +119,7 @@ func CleanSessionTitle(raw string) string {
 }
 
 func stripWrappingPairs(s string) string {
+	// i18n-exempt: 标题外层成对引号/书名号剥离表。
 	pairs := [][2]string{
 		{`"`, `"`}, {`'`, `'`}, {"「", "」"}, {"『", "』"}, {"《", "》"}, {"【", "】"}, {"“", "”"}, {"‘", "’"},
 	}
@@ -126,12 +135,9 @@ func stripWrappingPairs(s string) string {
 	return s
 }
 
-// RunOneshot 拉起隔离临时 agy 子进程执行单轮纯文本推理：
+// RunOneshot 拉起隔离临时直跑 ACP 子进程执行单轮纯文本推理：
 // 零会话持久化、零工具/权限/提问放行、一旦检测到工具调用立即中止并强杀子进程。
 func RunOneshot(ctx context.Context, opts OneshotOptions) (OneshotResult, error) {
-	if opts.Bridge == nil {
-		return OneshotResult{}, errors.New("RunOneshot requires Bridge")
-	}
 	if strings.TrimSpace(opts.Prompt) == "" {
 		return OneshotResult{}, errors.New("RunOneshot requires non-empty Prompt")
 	}
@@ -142,8 +148,21 @@ func RunOneshot(ctx context.Context, opts OneshotOptions) (OneshotResult, error)
 	tctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	spec := BuildIsolatedProbeLaunchSpec(opts.OverridePath)
-	spawned, err := opts.Bridge.Spawn(tctx, spec.ToSpawnRequest())
+	spawnFn := opts.Spawn
+	if spawnFn == nil {
+		spawnFn = enginekit.SpawnDirectProcess
+	}
+	dialect := opts.Dialect
+	if dialect == nil {
+		dialect = DefaultDialect
+	}
+	var spec enginekit.ProcessSpec
+	if opts.ProcessSpec != nil {
+		spec = *opts.ProcessSpec
+	} else {
+		spec = BuildIsolatedProbeProcessSpec(opts.OverridePath)
+	}
+	proc, err := spawnFn(tctx, spec)
 	if err != nil {
 		return OneshotResult{}, err
 	}
@@ -153,15 +172,11 @@ func RunOneshot(ctx context.Context, opts OneshotOptions) (OneshotResult, error)
 		if rpc != nil {
 			rpc.Dispose("oneshot_done", nil)
 		}
-		kctx, kcancel := context.WithTimeout(context.Background(), 3*time.Second)
-		// 阅后即焚子进程，已退出则安全忽略 kill 错误。
-		_, _ = opts.Bridge.Kill(kctx, spawned.ProcID, true)
-		kcancel()
+		_ = proc.Terminate(3 * time.Second)
 	}()
 
 	rpc, err = acpkit.NewRPCClient(acpkit.RPCClientOptions{
-		Bridge:         opts.Bridge,
-		ProcID:         spawned.ProcID,
+		Process:        proc,
 		DefaultTimeout: timeout,
 	})
 	if err != nil {
@@ -174,9 +189,10 @@ func RunOneshot(ctx context.Context, opts OneshotOptions) (OneshotResult, error)
 		abortedByTool bool
 	)
 	conn, err := acpkit.NewConnection(acpkit.ConnectionOptions{
-		RPC:        rpc,
-		Dialect:    DefaultDialect,
-		ClientInfo: acpkit.ClientInfo{Name: opts.ClientName, Version: opts.ClientVersion},
+		RPC:                rpc,
+		Dialect:            dialect,
+		ClientInfo:         acpkit.ClientInfo{Name: opts.ClientName, Version: opts.ClientVersion},
+		ClientCapabilities: opts.ClientCapabilities,
 		Handlers: acpkit.ConnectionHandlers{
 			OnSessionUpdate: func(_ string, upd acpkit.RawSessionUpdate) {
 				switch firstString(upd, "sessionUpdate", "type") {
@@ -230,11 +246,11 @@ func RunOneshot(ctx context.Context, opts OneshotOptions) (OneshotResult, error)
 	if err != nil {
 		return OneshotResult{}, err
 	}
-	sysDelivery := acpkit.ResolveSystemPromptDelivery(DefaultDialect, &initRes, conn.ProtocolVersion(), opts.SystemPromptAppend)
+	sysDelivery := acpkit.ResolveSystemPromptDelivery(dialect, &initRes, opts.SystemPromptAppend)
 
 	sess, err := conn.SessionNew(tctx, acpkit.SessionNewParams{
-		CWD:          spawned.ResolvedCWD,
-		MCPServers:   []acpkit.HTTPMCPServer{},
+		CWD:          proc.ResolvedCWD(),
+		MCPServers:   []acpkit.MCPServer{},
 		SystemPrompt: sysDelivery.V2Param,
 		Meta:         sysDelivery.SessionMeta,
 	}, timeout)
@@ -245,8 +261,10 @@ func RunOneshot(ctx context.Context, opts OneshotOptions) (OneshotResult, error)
 		return OneshotResult{}, err
 	}
 	if modelID := strings.TrimSpace(opts.ModelID); modelID != "" {
-		if _, err := conn.SessionSetConfigOption(tctx, sess.SessionID, "model", modelID, 5*time.Second); err != nil {
-			return OneshotResult{}, fmt.Errorf("failed to select model %q for oneshot: %w", modelID, err)
+		if _, err := conn.SessionSetConfigOption(tctx, sess.SessionID, acpkit.NewSelectConfigValue("model", modelID), 5*time.Second); err != nil {
+			if !dialect.SupportsLegacySetModel(&initRes) || conn.SessionSetModel(tctx, sess.SessionID, modelID, 5*time.Second) != nil {
+				return OneshotResult{}, fmt.Errorf("model %q not found or rejected for oneshot: %w", modelID, err)
+			}
 		}
 	}
 
@@ -255,7 +273,7 @@ func RunOneshot(ctx context.Context, opts OneshotOptions) (OneshotResult, error)
 		rawPrompt = "<plume_system_instructions>\n" + DefuseSlashMentions(sysDelivery.FallbackText, nil) + "\n</plume_system_instructions>\n\n" + rawPrompt
 	}
 	promptText, _ := PreprocessPrompt(rawPrompt, false, PromptBudgetBytes)
-	promptRes, err := conn.SessionPrompt(tctx, sess.SessionID, []acpkit.ContentBlock{{Type: "text", Text: promptText}}, timeout)
+	promptRes, err := conn.RunPromptTurn(tctx, sess.SessionID, []acpkit.ContentBlock{{Type: "text", Text: promptText}}, nil, timeout)
 
 	mu.Lock()
 	aborted := abortedByTool
@@ -274,9 +292,9 @@ func RunOneshot(ctx context.Context, opts OneshotOptions) (OneshotResult, error)
 	}, nil
 }
 
-// GenerateSessionTitle 拉起隔离只读临时子进程生成会话标题，任何失败静默返回 "" 且立即强杀子进程。
+// GenerateSessionTitle 拉起隔离只读临时子进程生成会话标题，任何失败静默返回 "" 且立即终止子进程。
 func GenerateSessionTitle(ctx context.Context, opts TitleGenOptions) string {
-	if opts.Bridge == nil || strings.TrimSpace(opts.UserMessage) == "" {
+	if strings.TrimSpace(opts.UserMessage) == "" {
 		return ""
 	}
 	timeout := opts.Timeout
@@ -284,14 +302,17 @@ func GenerateSessionTitle(ctx context.Context, opts TitleGenOptions) string {
 		timeout = DefaultTitleTimeout
 	}
 	res, err := RunOneshot(ctx, OneshotOptions{
-		Bridge:        opts.Bridge,
-		OverridePath:  opts.OverridePath,
-		ModelID:       opts.ModelID,
-		Prompt:        BuildTitlePrompt(opts.UserMessage, opts.AssistantMessage),
-		ClientName:    opts.ClientName,
-		ClientVersion: opts.ClientVersion,
-		Timeout:       timeout,
-		MaxRawBytes:   maxTitleRawBytes,
+		OverridePath:       opts.OverridePath,
+		ProcessSpec:        opts.ProcessSpec,
+		Dialect:            opts.Dialect,
+		ClientCapabilities: opts.ClientCapabilities,
+		ModelID:            opts.ModelID,
+		Prompt:             BuildTitlePrompt(opts.UserMessage, opts.AssistantMessage),
+		ClientName:         opts.ClientName,
+		ClientVersion:      opts.ClientVersion,
+		Timeout:            timeout,
+		MaxRawBytes:        maxTitleRawBytes,
+		Spawn:              opts.Spawn,
 	})
 	if err != nil || res.AbortedByTool {
 		return ""

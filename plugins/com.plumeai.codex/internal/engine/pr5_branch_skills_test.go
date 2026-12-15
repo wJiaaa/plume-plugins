@@ -36,10 +36,7 @@ func TestPR5ListCommandsForCWDBucketsFallbackAndInvalidate(t *testing.T) {
 		return json.RawMessage(`{"data":[{"skills":[{"name":"global-cmd","description":"G","enabled":true}]}]}`), nil
 	}
 
-	disc := NewDiscoveryService(DiscoveryOptions{
-		ProcessStdio: &stubDiscoveryStdio{found: true, path: "/usr/bin/codex", fp: "fp-c", ver: "0.174.0"},
-		Host:         sh,
-	})
+	disc := newTestDiscovery(&stubDiscoveryRuntime{found: true, path: "/usr/bin/codex", fp: "fp-c", ver: "0.174.0"}, sh, nil)
 	cmdsA1 := disc.ListCommandsForCWD(context.Background(), "/ws/proj-a")
 	cmdsA2 := disc.ListCommandsForCWD(context.Background(), "/ws/proj-a")
 	cmdsB := disc.ListCommandsForCWD(context.Background(), "/ws/proj-b")
@@ -115,10 +112,7 @@ func TestPR5TurnIDsPersistenceRevertSessionAndForkSession(t *testing.T) {
 		return json.RawMessage(`{}`), nil
 	}
 
-	disc := NewDiscoveryService(DiscoveryOptions{
-		ProcessStdio: &stubDiscoveryStdio{found: true, path: "/usr/bin/codex", fp: "fp-br", ver: "0.174.0"},
-		Host:         sh,
-	})
+	disc := newTestDiscovery(&stubDiscoveryRuntime{found: true, path: "/usr/bin/codex", fp: "fp-br", ver: "0.174.0"}, sh, nil)
 	coord := NewSessionCoordinator(SessionOptions{Host: sh, Discovery: disc})
 	srcStore := newMemKV()
 	for i := 1; i <= 2; i++ {
@@ -234,10 +228,7 @@ func TestPR5RunTurnRevertForkExtraRootsAndWarningEvents(t *testing.T) {
 		return json.RawMessage(`{}`), nil
 	}
 
-	disc := NewDiscoveryService(DiscoveryOptions{
-		ProcessStdio: &stubDiscoveryStdio{found: true, path: "/usr/bin/codex", fp: "fp-rt", ver: "0.174.0"},
-		Host:         sh,
-	})
+	disc := newTestDiscovery(&stubDiscoveryRuntime{found: true, path: "/usr/bin/codex", fp: "fp-rt", ver: "0.174.0"}, sh, nil)
 	coord := NewSessionCoordinator(SessionOptions{Host: sh, Discovery: disc})
 	srcStore, dstStore := newMemKV(), newMemKV()
 	stores := map[string]KVStore{"s-src": srcStore, "s-dst": dstStore}

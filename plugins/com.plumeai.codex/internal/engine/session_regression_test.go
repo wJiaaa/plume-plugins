@@ -62,10 +62,7 @@ func TestCancelTurnAndContextDoneAbortApprovalImmediately(t *testing.T) {
 		return json.RawMessage(`{}`), nil
 	}
 
-	disc := NewDiscoveryService(DiscoveryOptions{
-		ProcessStdio: &stubDiscoveryStdio{found: true, path: "/usr/bin/codex", fp: "fp-1", ver: "0.174.0"},
-		Host:         sh,
-	})
+	disc := newTestDiscovery(&stubDiscoveryRuntime{found: true, path: "/usr/bin/codex", fp: "fp-1", ver: "0.174.0"}, sh, nil)
 	coord := NewSessionCoordinator(SessionOptions{Host: sh, Discovery: disc})
 
 	run := &blockingApproveTurnRun{
@@ -130,10 +127,7 @@ func TestAsyncObservedWindowAndUnboundedSerialWorkQueue(t *testing.T) {
 		return json.RawMessage(`{}`), nil
 	}
 
-	disc := NewDiscoveryService(DiscoveryOptions{
-		ProcessStdio: &stubDiscoveryStdio{found: true, path: "/usr/bin/codex", fp: "fp-1", ver: "0.174.0"},
-		Host:         sh,
-	})
+	disc := newTestDiscovery(&stubDiscoveryRuntime{found: true, path: "/usr/bin/codex", fp: "fp-1", ver: "0.174.0"}, sh, nil)
 	coord := NewSessionCoordinator(SessionOptions{
 		Host:      sh,
 		Discovery: disc,
@@ -186,10 +180,7 @@ func TestSlashCommandFirstTurnDefersBriefingToSecondTurn(t *testing.T) {
 		return json.RawMessage(`{}`), nil
 	}
 
-	disc := NewDiscoveryService(DiscoveryOptions{
-		ProcessStdio: &stubDiscoveryStdio{found: true, path: "/usr/bin/codex", fp: "fp-1", ver: "0.174.0"},
-		Host:         sh,
-	})
+	disc := newTestDiscovery(&stubDiscoveryRuntime{found: true, path: "/usr/bin/codex", fp: "fp-1", ver: "0.174.0"}, sh, nil)
 	coord := NewSessionCoordinator(SessionOptions{Host: sh, Discovery: disc})
 	store := newMemKV()
 
@@ -295,10 +286,7 @@ func TestCompactColdResumeNoPoisonMCPConfigAndThreadSourceFallback(t *testing.T)
 		return json.RawMessage(`{}`), nil
 	}
 
-	disc := NewDiscoveryService(DiscoveryOptions{
-		ProcessStdio: &stubDiscoveryStdio{found: true, path: "/usr/bin/codex", fp: "fp-1", ver: "0.174.0"},
-		Host:         sh,
-	})
+	disc := newTestDiscovery(&stubDiscoveryRuntime{found: true, path: "/usr/bin/codex", fp: "fp-1", ver: "0.174.0"}, sh, nil)
 	coord := NewSessionCoordinator(SessionOptions{Host: sh, Discovery: disc})
 	store := newMemKV()
 	_ = store.Set(context.Background(), SessionThreadStateKey, StoredThreadState{
@@ -396,10 +384,7 @@ func TestSteerTurnGuardsAndCodexVersionPropagation(t *testing.T) {
 		}
 	}}
 
-	disc := NewDiscoveryService(DiscoveryOptions{
-		ProcessStdio: &stubDiscoveryStdio{found: true, path: "/usr/bin/codex", fp: "fp-1", ver: "0.174.0"},
-		Host:         wrappedHost,
-	})
+	disc := newTestDiscovery(&stubDiscoveryRuntime{found: true, path: "/usr/bin/codex", fp: "fp-1", ver: "0.174.0"}, wrappedHost, nil)
 	coord := NewSessionCoordinator(SessionOptions{Host: wrappedHost, Discovery: disc})
 
 	done := make(chan pluginapi.EngineTurnResult, 1)
@@ -453,54 +438,6 @@ func (v *versionCaptureHost) Request(ctx context.Context, method string, params 
 	return v.stubSessionHost.Request(ctx, method, params, timeout, codexVersion)
 }
 
-type anyEventVersionStdio struct {
-	mu       sync.Mutex
-	handlers map[string][]func(pluginapi.ProcessStdioEvent)
-	anyList  []func(pluginapi.ProcessStdioEvent)
-}
-
-func (a *anyEventVersionStdio) Resolve(context.Context, pluginsdk.ProcessResolveRequest) (protocol.ResolveResult, error) {
-	return protocol.ResolveResult{Found: true, Path: "/usr/bin/codex", Fingerprint: "fp-race"}, nil
-}
-func (a *anyEventVersionStdio) Spawn(context.Context, pluginsdk.ProcessSpawnRequest) (pluginsdk.ProcessSpawnResult, error) {
-	go func() {
-		a.emit(pluginapi.ProcessStdioEvent{ProcID: "vp-1", Kind: "stdout", Text: "codex-cli 0.175.0\n"})
-		a.emit(pluginapi.ProcessStdioEvent{ProcID: "vp-1", Kind: "exit", ExitCode: 0})
-	}()
-	return pluginsdk.ProcessSpawnResult{ProcID: "vp-1", PID: 99}, nil
-}
-func (a *anyEventVersionStdio) Write(context.Context, string, []byte) (pluginsdk.ProcessWriteResult, error) {
-	return pluginsdk.ProcessWriteResult{}, nil
-}
-func (a *anyEventVersionStdio) CloseStdin(context.Context, string) error { return nil }
-func (a *anyEventVersionStdio) Kill(context.Context, string, bool) (pluginsdk.ProcessKillResult, error) {
-	return pluginsdk.ProcessKillResult{}, nil
-}
-func (a *anyEventVersionStdio) OnEvent(procID string, fn func(pluginapi.ProcessStdioEvent)) func() {
-	a.mu.Lock()
-	a.handlers[procID] = append(a.handlers[procID], fn)
-	a.mu.Unlock()
-	return func() {}
-}
-func (a *anyEventVersionStdio) OnAnyEvent(fn func(pluginapi.ProcessStdioEvent)) func() {
-	a.mu.Lock()
-	a.anyList = append(a.anyList, fn)
-	a.mu.Unlock()
-	return func() {}
-}
-func (a *anyEventVersionStdio) emit(ev pluginapi.ProcessStdioEvent) {
-	a.mu.Lock()
-	l1 := append([]func(pluginapi.ProcessStdioEvent){}, a.handlers[ev.ProcID]...)
-	l2 := append([]func(pluginapi.ProcessStdioEvent){}, a.anyList...)
-	a.mu.Unlock()
-	for _, fn := range l1 {
-		fn(ev)
-	}
-	for _, fn := range l2 {
-		fn(ev)
-	}
-}
-
 type flakyOnceKV struct {
 	*memKV
 	failFirst atomic.Bool
@@ -514,10 +451,10 @@ func (f *flakyOnceKV) Get(ctx context.Context, key string) (json.RawMessage, boo
 }
 
 func TestReadCLIVersionRaceMetaHydrateRetryPoisonWithoutCancelAndInputEdgeCases(t *testing.T) {
-	// 1. readCLIVersion 在 AnyEventProcessStdio 并发下无数据竞争。
-	stdio := &anyEventVersionStdio{handlers: make(map[string][]func(pluginapi.ProcessStdioEvent))}
-	ds := NewDiscoveryService(DiscoveryOptions{ProcessStdio: stdio, Host: newStubSessionHost()})
-	if ver := ds.readCLIVersion(context.Background(), ""); ver != "0.175.0" {
+	// 1. readCLIVersion 在原生管道并发读取下无数据竞争且准确解析版本。
+	rt := &stubDiscoveryRuntime{found: true, path: "/usr/bin/codex", fp: "fp-race", ver: "0.175.0"}
+	ds := newTestDiscovery(rt, newStubSessionHost(), nil)
+	if ver := ds.readCLIVersion(context.Background(), "/usr/bin/codex", ""); ver != "0.175.0" {
 		t.Fatalf("expected 0.175.0, got %q", ver)
 	}
 
@@ -527,7 +464,7 @@ func TestReadCLIVersionRaceMetaHydrateRetryPoisonWithoutCancelAndInputEdgeCases(
 	_ = kv.Set(context.Background(), ModelCacheStoreKey, StoredModelCatalogCache{
 		ModelMeta: map[string]CachedModelMeta{"gpt-5": {DefaultEffort: "high", SupportedEfforts: []string{"high"}}},
 	})
-	ds2 := NewDiscoveryService(DiscoveryOptions{ProcessStdio: stdio, Host: newStubSessionHost(), Store: kv})
+	ds2 := newTestDiscovery(rt, newStubSessionHost(), kv)
 	if _, ok := ds2.LoadCachedModelMeta(context.Background(), "gpt-5"); ok {
 		t.Fatal("first call should miss due to transient store error")
 	}
@@ -604,10 +541,7 @@ func TestListCommandsSeparateStartupBudgetAndTryResumeConfigFallback(t *testing.
 		}
 		return json.RawMessage(`{}`), nil
 	}
-	ds := NewDiscoveryService(DiscoveryOptions{
-		ProcessStdio: &stubDiscoveryStdio{found: true, path: "/usr/bin/codex", fp: "fp-sk", ver: "0.175.0"},
-		Host:         sh,
-	})
+	ds := newTestDiscovery(&stubDiscoveryRuntime{found: true, path: "/usr/bin/codex", fp: "fp-sk", ver: "0.175.0"}, sh, nil)
 	cmds := ds.ListCommands(context.Background())
 	if len(cmds) != 1 || cmds[0].Name != "lint" {
 		t.Fatalf("expected skills/list command, got %+v", cmds)

@@ -121,7 +121,7 @@ func (c *SessionCoordinator) executeIsolatedOneshot(ctx context.Context, modelID
 
 	settings := c.readSettings(octx)
 	args := host.BuildOneshotLaunchArgs(settings.ExtraArgs)
-	eph, err := c.pool.SpawnEphemeral(octx, "", "isolated-empty", args, true)
+	eph, err := c.pool.SpawnEphemeral(octx, "", args)
 	if err != nil {
 		return abortOrErrorResult(octx, err)
 	}

@@ -1,4 +1,4 @@
-// Package policy 实现 Plume ↔ Codex 权限沙箱策略映射、敏感路径/凭证检测与 ServerRequest 审批/提问安全闸。
+// Package policy 实现 Plume ↔ Codex 原生沙箱策略映射与 ServerRequest 统一审批/问答转发。
 //
 // mode.go 负责将 Plume 回合权限档位精确映射为 Codex thread/turn 策略与 collaborationMode。
 package policy
@@ -25,13 +25,12 @@ type AdditionalContextEntry struct {
 
 // TurnPolicyInput 描述单回合权限映射所需的全部上下文参数。
 type TurnPolicyInput struct {
-	PermissionMode           string
-	ReadOnly                 bool
-	Model                    string
-	Effort                   string
-	DeveloperInstructions    string
-	ExtraWritableRoots       []string
-	SupportsGranularApproval *bool
+	PermissionMode        string
+	ReadOnly              bool
+	Model                 string
+	Effort                string
+	DeveloperInstructions string
+	ExtraWritableRoots    []string
 }
 
 // TurnPolicy 表示下发给 Codex thread/start、thread/resume 与 turn/start 的完整安全策略。
@@ -96,26 +95,12 @@ func ResolveTurnPolicy(in TurnPolicyInput) TurnPolicy {
 	}
 
 	if mode == "full" {
-		supportsGranular := true
-		if in.SupportsGranularApproval != nil {
-			supportsGranular = *in.SupportsGranularApproval
-		}
-		var turnApproval any = "never"
-		if supportsGranular {
-			turnApproval = map[string]any{
-				"granular": map[string]any{
-					"mcp_elicitations":    true,
-					"request_permissions": false,
-					"rules":               false,
-					"sandbox_approval":    false,
-					"skill_approval":      false,
-				},
-			}
-		}
+		// full 档位保留 Codex 原生 dangerFullAccess 沙箱，但始终保持 on-request 审批回调，
+		// 确保高危与凭据红线操作仍经 Plume 宿主统一裁决而不静默绕过。
 		return TurnPolicy{
 			ThreadApprovalPolicy: "on-request",
 			ThreadSandbox:        "danger-full-access",
-			TurnApprovalPolicy:   turnApproval,
+			TurnApprovalPolicy:   "on-request",
 			TurnSandboxPolicy:    map[string]any{"type": "dangerFullAccess"},
 			CollaborationMode:    defaultCollab,
 			ApprovalsReviewer:    DefaultApprovalsReviewer,

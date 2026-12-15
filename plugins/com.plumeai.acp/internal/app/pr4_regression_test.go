@@ -11,6 +11,7 @@ import (
 
 	"github.com/wJiaaa/plume-plugins/pkg/acpkit"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/antigravity"
+	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/presets"
 	"github.com/wJiaaa/plume/pkg/pluginapi"
 	"github.com/wJiaaa/plume/pkg/pluginsdk"
 	"github.com/wJiaaa/plume/pkg/pluginsdk/plugintest"
@@ -18,7 +19,7 @@ import (
 
 func TestToolStreamRetainsIntermediateOutputMultiDiffAndLateUpdateSteps(t *testing.T) {
 	srv := newParityTestServer(t, func(ctx context.Context, run pluginsdk.EngineTurnRun) (pluginapi.EngineTurnResult, error) {
-		st := newTurnStreamState(ctx, run, antigravity.DefaultDialect, acpkit.PermissionEvalContext{})
+		st := newTurnStreamState(ctx, run, presets.Default(), acpkit.ApprovalBridgeContext{})
 		defer st.dispose()
 
 		// 1. 中间帧带输出和多块 Diff，终态 completed 帧省略 output/content 时绝不丢失。
@@ -105,21 +106,22 @@ func TestElicitationShowsTitleSubmitsConstAndHandlesDoubleUnderscoreOther(t *tes
 	var elResult acpkit.ElicitationResult
 
 	srv := newParityTestServer(t, func(ctx context.Context, run pluginsdk.EngineTurnRun) (pluginapi.EngineTurnResult, error) {
-		st := newTurnStreamState(ctx, run, antigravity.DefaultDialect, acpkit.PermissionEvalContext{})
+		st := newTurnStreamState(ctx, run, presets.Default(), acpkit.ApprovalBridgeContext{})
 		defer st.dispose()
 
 		elResult = st.handleElicitation(ctx, acpkit.ElicitationRequest{
 			SessionID: "nat-1",
 			RequestedSchema: map[string]any{
-				"required": []any{"q1"},
 				"properties": map[string]any{
 					"q1": map[string]any{
+						"type":  "string",
 						"title": "选择运行模式",
 						"oneOf": []any{
 							map[string]any{"const": "mode_fast", "title": "快速模式"},
 							map[string]any{"const": "mode_safe", "title": "安全模式"},
 						},
 					},
+					"q1__other": map[string]any{"type": "string"},
 					"q2": map[string]any{
 						"title":    "额外标签",
 						"type":     "array",
@@ -132,7 +134,6 @@ func TestElicitationShowsTitleSubmitsConstAndHandlesDoubleUnderscoreOther(t *tes
 							},
 						},
 					},
-					"q2__other": map[string]any{"type": "string"},
 				},
 			},
 		})
@@ -149,16 +150,16 @@ func TestElicitationShowsTitleSubmitsConstAndHandlesDoubleUnderscoreOther(t *tes
 				// 用户看到的是中文 title "安全模式"，不是机器值 "mode_safe"。
 				return pluginsdk.AskHumanResult{Answered: true, Answer: "安全模式"}, nil
 			}
-			// 多选 3 项 + 1 自定义项，受 maxItems=2 限制应截为前 2 个 const 并写 q2__other。
-			return pluginsdk.AskHumanResult{Answered: true, Answers: []string{"标签A", "标签B", "标签C", "补充项"}}, nil
+			// 多选 3 项受 maxItems=2 限制应截为前 2 个 const。
+			return pluginsdk.AskHumanResult{Answered: true, Answers: []string{"标签A", "标签B", "标签C"}}, nil
 		}),
 	)
 
 	if _, _, err := h.RunEngineTurn(pluginapi.EngineTurnRequest{EngineID: "antigravity", Text: "go"}); err != nil {
 		t.Fatalf("RunEngineTurn failed: %v", err)
 	}
-	if len(seenAskReqs) != 2 {
-		t.Fatalf("expected 2 AskHuman calls (q2__other folded), got %d", len(seenAskReqs))
+	if len(seenAskReqs) != 2 || !seenAskReqs[0].AllowCustomInput {
+		t.Fatalf("expected 2 AskHuman calls (q1__other folded into q1), got %+v", seenAskReqs)
 	}
 	if seenAskReqs[0].Options[0] != "快速模式" || seenAskReqs[0].Options[1] != "安全模式" {
 		t.Fatalf("expected human titles shown to user, got %v", seenAskReqs[0].Options)
@@ -172,9 +173,6 @@ func TestElicitationShowsTitleSubmitsConstAndHandlesDoubleUnderscoreOther(t *tes
 	q2Vals, _ := elResult.Content["q2"].([]string)
 	if len(q2Vals) != 2 || q2Vals[0] != "tag_a" || q2Vals[1] != "tag_b" {
 		t.Fatalf("expected maxItems=2 canonical values [tag_a tag_b], got %#v", elResult.Content["q2"])
-	}
-	if elResult.Content["q2__other"] != "补充项" {
-		t.Fatalf("expected q2__other populated, got %#v", elResult.Content)
 	}
 }
 

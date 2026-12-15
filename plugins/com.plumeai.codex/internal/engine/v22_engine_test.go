@@ -1,4 +1,4 @@
-// v22_engine_test.go 验证 v2.2 Force 模型缓存穿透与错误冒泡、action="oneshot" 隔离执行、state.sync 清理及 ProtectedDirs 透传。
+// v22_engine_test.go 验证 Force 模型缓存穿透与错误冒泡、action="oneshot" 隔离执行与 state.sync 清理。
 package engine
 
 import (
@@ -10,60 +10,42 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/wJiaaa/plume-plugins/pkg/enginekit"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.codex/internal/protocol"
 	"github.com/wJiaaa/plume/pkg/pluginapi"
-	"github.com/wJiaaa/plume/pkg/pluginsdk"
 )
 
-type probeCountStdio struct {
-	mu            sync.Mutex
-	found         bool
-	resolveErr    error
-	resolveCalls  int
-	versionCalls  int
-	ver           string
-	fp            string
-	protectedDirs []string
+type probeCountRuntime struct {
+	mu           sync.Mutex
+	found        bool
+	resolveErr   error
+	resolveCalls int
+	versionCalls int
+	ver          string
+	fp           string
 }
 
-func (s *probeCountStdio) Resolve(context.Context, pluginsdk.ProcessResolveRequest) (protocol.ResolveResult, error) {
+func (s *probeCountRuntime) Resolve(context.Context, enginekit.ResolveBinarySpec) (enginekit.ResolveResult, error) {
 	s.mu.Lock()
 	s.resolveCalls++
-	found, err, fp, pdirs := s.found, s.resolveErr, s.fp, append([]string(nil), s.protectedDirs...)
+	found, err, fp := s.found, s.resolveErr, s.fp
 	s.mu.Unlock()
 	if err != nil {
-		return protocol.ResolveResult{}, err
+		return enginekit.ResolveResult{}, err
 	}
-	return protocol.ResolveResult{Found: found, Path: "/usr/bin/codex", Fingerprint: fp, Platform: "darwin", ProtectedDirs: pdirs}, nil
+	return enginekit.ResolveResult{Found: found, Path: "/usr/bin/codex", Fingerprint: fp, Platform: "darwin"}, nil
 }
 
-func (s *probeCountStdio) Spawn(context.Context, pluginsdk.ProcessSpawnRequest) (pluginsdk.ProcessSpawnResult, error) {
+func (s *probeCountRuntime) Spawn(context.Context, enginekit.ProcessSpec) (enginekit.Process, error) {
 	s.mu.Lock()
 	s.versionCalls++
-	s.mu.Unlock()
-	return pluginsdk.ProcessSpawnResult{ProcID: "ver-probe", PID: 99}, nil
-}
-
-func (s *probeCountStdio) Write(context.Context, string, []byte) (pluginsdk.ProcessWriteResult, error) {
-	return pluginsdk.ProcessWriteResult{}, nil
-}
-func (s *probeCountStdio) CloseStdin(context.Context, string) error { return nil }
-func (s *probeCountStdio) Kill(context.Context, string, bool) (pluginsdk.ProcessKillResult, error) {
-	return pluginsdk.ProcessKillResult{}, nil
-}
-func (s *probeCountStdio) OnEvent(_ string, fn func(pluginapi.ProcessStdioEvent)) func() {
-	s.mu.Lock()
 	ver := s.ver
 	s.mu.Unlock()
-	go func() {
-		fn(pluginapi.ProcessStdioEvent{ProcID: "ver-probe", Kind: "stdout", Text: "codex-cli " + ver + "\n"})
-		fn(pluginapi.ProcessStdioEvent{ProcID: "ver-probe", Kind: "exit", ExitCode: 0})
-	}()
-	return func() {}
+	return newStubVersionProc(ver), nil
 }
 
 func TestV22DiscoveryForceBypassErrorBubblingAndEmptyNoCache(t *testing.T) {
-	stdio := &probeCountStdio{found: true, fp: "fp-v22", ver: "0.180.0"}
+	rt := &probeCountRuntime{found: true, fp: "fp-v22", ver: "0.180.0"}
 	sh := newStubSessionHost()
 	store := newMemKV()
 
@@ -88,7 +70,7 @@ func TestV22DiscoveryForceBypassErrorBubblingAndEmptyNoCache(t *testing.T) {
 		}
 	}
 
-	ds := NewDiscoveryService(DiscoveryOptions{ProcessStdio: stdio, Host: sh, Store: store})
+	ds := NewDiscoveryService(DiscoveryOptions{ResolveBinary: rt.Resolve, SpawnProcess: rt.Spawn, Host: sh, Store: store})
 
 	// 1. 首次拉取写入缓存，第二次 force=false 命中缓存且不重调 model/list 与 --version。
 	r1, err := ds.ListModels(context.Background(), false)
@@ -106,16 +88,16 @@ func TestV22DiscoveryForceBypassErrorBubblingAndEmptyNoCache(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "upstream 503 service unavailable") {
 		t.Fatalf("Force=true error must bubble verbatim, got err=%v", err)
 	}
-	stdio.mu.Lock()
-	verCallsAfterForce := stdio.versionCalls
-	stdio.mu.Unlock()
+	rt.mu.Lock()
+	verCallsAfterForce := rt.versionCalls
+	rt.mu.Unlock()
 	if verCallsAfterForce < 2 {
 		t.Fatalf("Force=true must re-probe CLI version, got versionCalls=%d", verCallsAfterForce)
 	}
 
 	// 3. 空模型列表绝不写正缓存。
 	emptyStore := newMemKV()
-	dsEmpty := NewDiscoveryService(DiscoveryOptions{ProcessStdio: stdio, Host: sh, Store: emptyStore})
+	dsEmpty := NewDiscoveryService(DiscoveryOptions{ResolveBinary: rt.Resolve, SpawnProcess: rt.Spawn, Host: sh, Store: emptyStore})
 	mode.Store(2)
 	beforeCalls := listCalls.Load()
 	rEmpty, err := dsEmpty.ListModels(context.Background(), false)
@@ -132,8 +114,8 @@ func TestV22DiscoveryForceBypassErrorBubblingAndEmptyNoCache(t *testing.T) {
 	}
 
 	// 4. CLI 缺失时必须返回真实错误而非吞错空列表。
-	stdioMissing := &probeCountStdio{found: false, fp: ""}
-	dsMissing := NewDiscoveryService(DiscoveryOptions{ProcessStdio: stdioMissing, Host: sh, Store: newMemKV()})
+	rtMissing := &probeCountRuntime{found: false, fp: ""}
+	dsMissing := NewDiscoveryService(DiscoveryOptions{ResolveBinary: rtMissing.Resolve, SpawnProcess: rtMissing.Spawn, Host: sh, Store: newMemKV()})
 	if _, err := dsMissing.ListModels(context.Background(), true); err == nil {
 		t.Fatal("missing CLI must return non-nil error")
 	}
@@ -221,10 +203,7 @@ func TestV22OneshotActionIsolationTokenUsageAndNoSessionPollution(t *testing.T) 
 		return json.RawMessage(`{}`), nil
 	}
 
-	ds := NewDiscoveryService(DiscoveryOptions{
-		ProcessStdio: &stubDiscoveryStdio{found: true, path: "/usr/bin/codex", fp: "fp-one", ver: "0.180.0"},
-		Host:         sh,
-	})
+	ds := newTestDiscovery(&stubDiscoveryRuntime{found: true, path: "/usr/bin/codex", fp: "fp-one", ver: "0.180.0"}, sh, nil)
 	coord := NewSessionCoordinator(SessionOptions{Host: sh, Discovery: ds})
 
 	run := &fakeTurnRun{
@@ -296,10 +275,7 @@ func TestV22OneshotFailsWhenToolActivityOccurs(t *testing.T) {
 		return json.RawMessage(`{}`), nil
 	}
 
-	ds := NewDiscoveryService(DiscoveryOptions{
-		ProcessStdio: &stubDiscoveryStdio{found: true, path: "/usr/bin/codex", fp: "fp-one-tool", ver: "0.180.0"},
-		Host:         sh,
-	})
+	ds := newTestDiscovery(&stubDiscoveryRuntime{found: true, path: "/usr/bin/codex", fp: "fp-one-tool", ver: "0.180.0"}, sh, nil)
 	coord := NewSessionCoordinator(SessionOptions{Host: sh, Discovery: ds})
 	run := &fakeTurnRun{
 		req: pluginapi.EngineTurnRequest{
@@ -349,10 +325,8 @@ func TestV22StateSyncClearsSessionBindingAndForcesNewThread(t *testing.T) {
 		return json.RawMessage(`{}`), nil
 	}
 
-	ds := NewDiscoveryService(DiscoveryOptions{
-		ProcessStdio: &probeCountStdio{found: true, fp: "fp-sync", ver: "0.180.0", protectedDirs: []string{"/Users/alice/.plume-mygo"}},
-		Host:         sh,
-	})
+	rtSync := &probeCountRuntime{found: true, fp: "fp-sync", ver: "0.180.0"}
+	ds := NewDiscoveryService(DiscoveryOptions{ResolveBinary: rtSync.Resolve, SpawnProcess: rtSync.Spawn, Host: sh})
 	coord := NewSessionCoordinator(SessionOptions{Host: sh, Discovery: ds})
 
 	res1 := coord.RunTurn(context.Background(), &fakeTurnRun{

@@ -39,7 +39,6 @@ type SyncPayload struct {
 	PermissionMode     string                      `json:"permissionMode"`
 	CWD                string                      `json:"cwd,omitempty"`
 	SystemPromptAppend string                      `json:"systemPromptAppend,omitempty"`
-	RequireApproval    bool                        `json:"requireApproval"`
 	MCPServers         []pluginapi.EngineMCPServer `json:"mcpServers,omitempty"`
 }
 
@@ -90,8 +89,8 @@ func ScriptHash() string {
 	return hex.EncodeToString(sum[:6])
 }
 
-// MaterializeScript 将无敏感信息的内嵌 bridge.mjs 原子写入 dir（留空时写入插件沙箱 os.TempDir()）并返回绝对路径。
-// 写入采用 0644 权限以便宿主 procstdio 子进程在 macOS Seatbelt / Linux bwrap / Windows 下只读加载。
+// MaterializeScript 将无敏感信息的内嵌 bridge.mjs 原子写入 dir（留空时写入 os.TempDir()）并返回绝对路径。
+// 写入采用 0644 权限以便直跑 Pi 子进程只读加载扩展脚本。
 func MaterializeScript(dir string) (string, error) {
 	baseDir := strings.TrimSpace(dir)
 	if baseDir == "" {

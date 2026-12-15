@@ -179,11 +179,7 @@ func (c *SessionCoordinator) forkSession(ctx context.Context, run TurnRun) error
 		DisableUserExtensions: !settings.LoadUserExtensions,
 		ExtraArgs:             settings.ExtraArgs,
 	})
-	cwdMode := "workspace"
-	if cwd == "" {
-		cwdMode = "isolated-empty"
-	}
-	eph, err := c.pool.SpawnEphemeral(ctx, cwd, cwdMode, args, true)
+	eph, err := c.pool.SpawnEphemeral(ctx, cwd, args)
 	if err != nil {
 		return err
 	}

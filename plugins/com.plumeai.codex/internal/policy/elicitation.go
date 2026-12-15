@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.codex/internal/protocol"
 	"github.com/wJiaaa/plume/pkg/pluginsdk"
 )
 
@@ -113,7 +114,7 @@ func (r *ServerRequestRouter) handleToolRequestUserInput(ctx context.Context, pa
 	return map[string]any{"answers": answers}
 }
 
-func (r *ServerRequestRouter) handleMcpElicitation(ctx context.Context, params map[string]any, rc ServerRequestContext) map[string]any {
+func (r *ServerRequestRouter) handleMcpElicitation(ctx context.Context, reqID protocol.RPCID, params map[string]any, rc ServerRequestContext) map[string]any {
 	cancelResp := map[string]any{"action": "cancel", "content": nil, "_meta": nil}
 	if ctx.Err() != nil || rc.Actor == nil {
 		return cancelResp
@@ -139,7 +140,7 @@ func (r *ServerRequestRouter) handleMcpElicitation(ctx context.Context, params m
 	props, _ := reqSchema["properties"].(map[string]any)
 	// 仅当 requestedSchema.properties 为空时走纯审批快捷路径（与 orca 一致）；携带表单字段时须先采集字段。
 	if len(props) == 0 {
-		return r.handleMcpToolCallApproval(ctx, serverName, message, meta, rc)
+		return r.handleMcpToolCallApproval(ctx, reqID, serverName, message, meta, rc)
 	}
 
 	requiredSet := make(map[string]bool)
@@ -284,7 +285,7 @@ func promptFormField(
 		AllowSkip:        !isReq,
 		Multiline:        false,
 	})
-	if err != nil || ctx.Err() != nil {
+	if err != nil || ctx.Err() != nil || res.Expired {
 		return nil, false, "cancel", false
 	}
 	if res.Declined {

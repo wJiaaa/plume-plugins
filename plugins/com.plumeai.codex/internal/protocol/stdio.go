@@ -1,6 +1,6 @@
 // Package protocol 实现 Codex app-server 的容错 JSON-RPC 2.0 传输层、协议类型定义、错误诊断与超长行窥探。
 //
-// stdio.go 复用 enginekit.StdioBridge 与 HostStdioBridge 抽象受控子进程 stdio 能力，并提供 stderr 诊断日志器。
+// stdio.go 提供直跑外部 CLI 二进制探测提示、退出状态提取接口与 stderr 诊断日志器。
 package protocol
 
 import (
@@ -9,19 +9,37 @@ import (
 	"sync"
 
 	"github.com/wJiaaa/plume-plugins/pkg/enginekit"
-	"github.com/wJiaaa/plume/pkg/pluginapi"
-	"github.com/wJiaaa/plume/pkg/pluginsdk"
 )
 
-// ProcessStdio 直接复用 enginekit.StdioBridge 抽象宿主受控子进程 stdio 能力（含 ProtectedDirs）。
-type ProcessStdio = enginekit.StdioBridge
-
-// ResolveResult 直接复用 enginekit.ResolveResult 描述二进制路径、指纹与宿主受保护目录列表。
+// ResolveResult 直接复用 enginekit.ResolveResult 描述外部 CLI 二进制路径、指纹与环境诊断信息。
 type ResolveResult = enginekit.ResolveResult
 
-// AnyEventProcessStdio 是可选扩展接口，用于在 Spawn 返回前捕获早到的子进程事件（如同步测试桩）。
-type AnyEventProcessStdio interface {
-	OnAnyEvent(fn func(pluginapi.ProcessStdioEvent)) func()
+// ProcessExitStatus 是可选的错误扩展接口，供测试假进程或自定义包装错误直接提供退出码与信号名。
+type ProcessExitStatus interface {
+	ExitCode() int
+	Signal() string
+}
+
+// CodexBinarySearchHints 返回跨平台定位本机 codex CLI 的受控根锚点搜索提示列表。
+func CodexBinarySearchHints() []enginekit.BinarySearchHint {
+	return []enginekit.BinarySearchHint{
+		{Root: enginekit.SearchHintRootPath},
+		{Root: enginekit.SearchHintRootOpt, Subpath: "homebrew/bin", OS: "darwin"},
+		{Root: enginekit.SearchHintRootUsrLocal, Subpath: "bin", OS: "darwin"},
+		{Root: enginekit.SearchHintRootUsrLocal, Subpath: "bin", OS: "linux"},
+		{Root: enginekit.SearchHintRootHome, Subpath: ".local/bin"},
+		{Root: enginekit.SearchHintRootHome, Subpath: ".npm-global/bin"},
+		{Root: enginekit.SearchHintRootHome, Subpath: ".volta/bin"},
+		{Root: enginekit.SearchHintRootHome, Subpath: ".bun/bin"},
+		{Root: enginekit.SearchHintRootHome, Subpath: ".cargo/bin"},
+		{Root: enginekit.SearchHintRootHome, Subpath: ".local/share/mise/shims"},
+		{Root: enginekit.SearchHintRootHome, Subpath: ".local/share/pnpm"},
+		{Root: enginekit.SearchHintRootHome, Subpath: ".nvm/versions/node", Glob: "*/bin"},
+		{Root: enginekit.SearchHintRootHome, Subpath: ".local/share/fnm/node-versions", Glob: "*/installation/bin"},
+		{Root: enginekit.SearchHintRootHome, Subpath: "AppData/Roaming/npm", OS: "windows"},
+		{Root: enginekit.SearchHintRootLocalAppData, Subpath: "Volta/bin", OS: "windows"},
+		{Root: enginekit.SearchHintRootLocalAppData, Subpath: "pnpm", OS: "windows"},
+	}
 }
 
 // Logger 定义只向 stderr 写入的诊断告警日志接口，确保绝不污染插件协议 stdout。
@@ -52,14 +70,4 @@ func (l *StderrLogger) Warn(msg string, fields ...any) {
 		return
 	}
 	_, _ = fmt.Fprintf(os.Stderr, "[%s] [warn] %s %v\n", l.prefix, msg, fields)
-}
-
-// SDKProcessStdio 基于 enginekit.HostStdioBridge 适配可动态绑定的 *pluginsdk.Host。
-type SDKProcessStdio struct {
-	*enginekit.HostStdioBridge
-}
-
-// NewSDKProcessStdio 创建可动态绑定最新 *pluginsdk.Host 的受控子进程适配器。
-func NewSDKProcessStdio(host *pluginsdk.Host) *SDKProcessStdio {
-	return &SDKProcessStdio{HostStdioBridge: enginekit.NewHostStdioBridge(host)}
 }

@@ -4,7 +4,6 @@ package engine
 import (
 	"context"
 	"errors"
-	"fmt"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -227,8 +226,7 @@ func (c *SessionCoordinator) RunTurn(ctx context.Context, run TurnRun) pluginapi
 
 // RunStandardTurn 执行完整的 Pi 流式对话回合。
 func (c *SessionCoordinator) RunStandardTurn(ctx context.Context, run TurnRun) pluginapi.EngineTurnResult {
-	cli, early := c.probeReadyCLI(ctx)
-	if early != nil {
+	if _, early := c.probeReadyCLI(ctx); early != nil {
 		return *early
 	}
 	req := run.Request()
@@ -311,52 +309,24 @@ func (c *SessionCoordinator) RunStandardTurn(ctx context.Context, run TurnRun) p
 		ContextWindow: ctxWin,
 	})
 
-	var (
-		transMu   sync.Mutex
-		ackMu     sync.Mutex
-		ackWaiter = make(map[string]chan bridge.Ack)
-	)
-	deliverAck := func(ack bridge.Ack) {
-		ackMu.Lock()
-		ch := ackWaiter[ack.ReqID]
-		if ch != nil {
-			delete(ackWaiter, ack.ReqID)
-		}
-		ackMu.Unlock()
-		if ch != nil {
-			ch <- ack
-		}
-	}
+	var transMu sync.Mutex
+	ackHub := newBridgeAckHub()
 
 	var infoNotifier InfoNotifier
 	if n, ok := run.(InfoNotifier); ok {
 		infoNotifier = n
 	}
 
-	hostMCPNames := make([]string, 0, len(req.MCPServers))
-	for _, srv := range req.MCPServers {
-		if n := strings.TrimSpace(srv.Name); n != "" {
-			hostMCPNames = append(hostMCPNames, n)
-		}
-	}
-
 	uiRouter := NewExtensionUIRouter(ExtensionUIRouterOptions{
 		Run:    run,
 		Client: sp.Client,
-		Policy: ApprovalPolicyContext{
-			PermissionMode: req.PermissionMode,
-			ReadOnly:       req.ReadOnly,
-			CWD:            cwd,
-			ExtraRoots:     req.ExtraRoots,
-			ProtectedDirs:  cli.ProtectedDirs,
-			HostMCPServers: hostMCPNames,
-		},
+		CWD:    cwd,
 		OnFileEvent: func(fev bridge.FileEvent) {
 			transMu.Lock()
 			_ = trans.EmitBridgeFileEvent(fev)
 			transMu.Unlock()
 		},
-		OnAck: deliverAck,
+		OnAck: ackHub.Deliver,
 		OnWarning: func(msg string) {
 			_ = run.Emit(ctx, pluginapi.EngineTurnEvent{Kind: "warning", Text: msg})
 		},
@@ -401,42 +371,15 @@ func (c *SessionCoordinator) RunStandardTurn(ctx context.Context, run TurnRun) p
 			uiRouter.Handle(ctx, uiReq)
 		},
 	)
+	defer func() {
+		uiRouter.AbortAll()
+		sp.Client.SetHandlers(nil, nil)
+		wq.Drain()
+	}()
 
-	// 若加载了 Plume 桥接扩展，每回合通过 stdin 私有命令实时同步权限、系统提示与回环 HTTP MCP（零磁盘敏感落盘）。
-	if sp.BridgeLoaded {
-		syncReqID := fmt.Sprintf("sync-%d", c.bridgeSeq.Add(1))
-		ackCh := make(chan bridge.Ack, 1)
-		ackMu.Lock()
-		ackWaiter[syncReqID] = ackCh
-		ackMu.Unlock()
-
-		syncCmd, encErr := bridge.EncodeSyncCommand(bridge.SyncPayload{
-			ReqID:              syncReqID,
-			ReadOnly:           req.ReadOnly,
-			PermissionMode:     req.PermissionMode,
-			CWD:                cwd,
-			SystemPromptAppend: assembly.NativeSystemPrompt,
-			RequireApproval:    true,
-			MCPServers:         req.MCPServers,
-		})
-		if encErr == nil {
-			if _, serr := sp.Client.Prompt(ctx, syncCmd, nil, "", bridgeSyncTimeout); serr == nil {
-				timer := time.NewTimer(bridgeSyncTimeout)
-				select {
-				case ack := <-ackCh:
-					timer.Stop()
-					for _, w := range ack.Warnings {
-						_ = run.Emit(ctx, pluginapi.EngineTurnEvent{Kind: "warning", Text: w})
-					}
-				case <-timer.C:
-				case <-ctx.Done():
-					timer.Stop()
-				}
-			}
-		}
-		ackMu.Lock()
-		delete(ackWaiter, syncReqID)
-		ackMu.Unlock()
+	// 强制在用户 Prompt 前完成桥接策略与 MCP 同步并收到 OK ACK；任一环节失败立即阻断本轮回合。
+	if syncErr := c.syncBridgeForTurn(ctx, sp, run, req, cwd, assembly.NativeSystemPrompt, ackHub); syncErr != nil {
+		return abortOrErrorResult(ctx, syncErr)
 	}
 
 	var mediaReader MediaReader
@@ -476,9 +419,6 @@ func (c *SessionCoordinator) RunStandardTurn(ctx context.Context, run TurnRun) p
 		c.mu.Lock()
 		delete(c.activeTurns, req.TurnID)
 		c.mu.Unlock()
-		uiRouter.AbortAll()
-		sp.Client.SetHandlers(nil, nil)
-		wq.Drain()
 	}()
 
 	promptResp, perr := sp.Client.Prompt(ctx, promptText, images, "", promptRPCTimeout)
@@ -532,63 +472,6 @@ func (c *SessionCoordinator) RunStandardTurn(ctx context.Context, run TurnRun) p
 	res := trans.Finalize(aborted, transportErr)
 	transMu.Unlock()
 	return res
-}
-
-func (c *SessionCoordinator) refreshPostTurnState(
-	ctx context.Context,
-	sessionID, cwd, modelID, thinking string,
-	briefingDelivered bool,
-	store enginekit.SessionKV,
-	client *protocol.Client,
-	trans *translator.Translator,
-	transMu *sync.Mutex,
-) {
-	qctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), postTurnQueryTimeout)
-	defer cancel()
-
-	prev, _, _ := c.bindings.Load(qctx, sessionID, store)
-	next := prev
-	next.CWD = cwd
-	if modelID != "" {
-		next.ModelID = modelID
-	}
-	if thinking != "" {
-		next.ThinkingLevel = thinking
-	}
-	next.BriefingDelivered = briefingDelivered || prev.BriefingDelivered
-	next.UpdatedAtMs = time.Now().UnixMilli()
-
-	if st, err := client.GetState(qctx, postTurnQueryTimeout); err == nil {
-		if strings.TrimSpace(st.SessionID) != "" {
-			next.PiSessionID = strings.TrimSpace(st.SessionID)
-		}
-		if strings.TrimSpace(st.SessionFile) != "" {
-			next.SessionFile = strings.TrimSpace(st.SessionFile)
-		}
-		if st.Model != nil {
-			if encoded := EncodeModelID(st.Model.Provider, st.Model.ID); encoded != "" {
-				next.ModelID = encoded
-			}
-		}
-		if strings.TrimSpace(st.ThinkingLevel) != "" {
-			next.ThinkingLevel = strings.TrimSpace(st.ThinkingLevel)
-		}
-	}
-	if stats, err := client.GetSessionStats(qctx, postTurnQueryTimeout); err == nil && stats.ContextUsage != nil && stats.ContextUsage.Tokens != nil {
-		transMu.Lock()
-		_ = trans.EmitContextUsage(*stats.ContextUsage.Tokens, stats.ContextUsage.ContextWindow)
-		transMu.Unlock()
-	}
-	if forkMsgs, err := client.GetForkMessages(qctx, postTurnQueryTimeout); err == nil && len(forkMsgs) > 0 {
-		ids := make([]string, 0, len(forkMsgs))
-		for _, m := range forkMsgs {
-			if id := strings.TrimSpace(m.EntryID); id != "" {
-				ids = append(ids, id)
-			}
-		}
-		next.TurnEntryIDs = ids
-	}
-	_ = c.bindings.Save(qctx, sessionID, store, next)
 }
 
 // SteerTurn 向运行中的 Pi 回合注入实时插话指令（通过原生 steer RPC）。
@@ -655,65 +538,5 @@ func abortOrErrorResult(ctx context.Context, err error) pluginapi.EngineTurnResu
 	return pluginapi.EngineTurnResult{
 		StopReason:   "error",
 		ErrorMessage: translator.FormatErrorMessage(err),
-	}
-}
-
-// serialQueue 保证单回合内所有异步事件严格按到达顺序串行翻译与发射，且绝不阻塞 stdio 读协程。
-type serialQueue struct {
-	mu     sync.Mutex
-	cond   *sync.Cond
-	tasks  []func()
-	closed bool
-	done   chan struct{}
-}
-
-func newSerialQueue() *serialQueue {
-	q := &serialQueue{done: make(chan struct{})}
-	q.cond = sync.NewCond(&q.mu)
-	go q.loop()
-	return q
-}
-
-func (q *serialQueue) Enqueue(fn func()) {
-	if fn == nil {
-		return
-	}
-	q.mu.Lock()
-	if !q.closed {
-		q.tasks = append(q.tasks, fn)
-		q.cond.Signal()
-	}
-	q.mu.Unlock()
-}
-
-func (q *serialQueue) Drain() {
-	q.mu.Lock()
-	if !q.closed {
-		q.closed = true
-		q.cond.Broadcast()
-	}
-	q.mu.Unlock()
-	<-q.done
-}
-
-func (q *serialQueue) loop() {
-	defer close(q.done)
-	for {
-		q.mu.Lock()
-		for len(q.tasks) == 0 && !q.closed {
-			q.cond.Wait()
-		}
-		if len(q.tasks) == 0 && q.closed {
-			q.mu.Unlock()
-			return
-		}
-		fn := q.tasks[0]
-		q.tasks[0] = nil
-		q.tasks = q.tasks[1:]
-		if len(q.tasks) == 0 {
-			q.tasks = nil
-		}
-		q.mu.Unlock()
-		fn()
 	}
 }

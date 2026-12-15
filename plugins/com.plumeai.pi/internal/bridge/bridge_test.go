@@ -86,7 +86,6 @@ func TestBridgeScriptExecutesUnderNodeMockAPI(t *testing.T) {
 		PermissionMode:     "auto",
 		CWD:                dir,
 		SystemPromptAppend: "Always be concise.",
-		RequireApproval:    true,
 		MCPServers: []pluginapi.EngineMCPServer{
 			{Name: "plume", URL: "http://127.0.0.1:18080/mcp", Headers: map[string]string{"Authorization": "Bearer tok"}},
 		},
@@ -112,8 +111,9 @@ const registeredMcp = new Map();
 const statuses = [];
 const confirmCalls = [];
 const activeToolsHistory = [];
-let activeTools = ["read", "bash", "edit", "write", "third_party_tool", "mcp__plume__task", "mcp__plume__memory_search", "mcp__github__create_issue"];
+let activeTools = ["read", "bash", "edit", "write", "third_party_tool", "mcp__plume__task", "mcp__plume__memory_search", "mcp__github__read_file", "mcp__github__create_issue"];
 let navigated = "";
+let confirmAnswer = true;
 
 const pi = {
   on(name, fn) { handlers.set(name, fn); },
@@ -127,8 +127,9 @@ const pi = {
       { name: "write" },
       { name: "third_party_tool" },
       { name: "mcp__plume__task" },
-      { name: "mcp__plume__memory_search" },
-      { name: "mcp__github__create_issue" },
+      { name: "mcp__plume__memory_search", annotations: { readOnlyHint: true } },
+      { name: "mcp__github__read_file", annotations: { readOnlyHint: true } },
+      { name: "mcp__github__create_issue", annotations: { readOnlyHint: false } },
     ];
   },
   setActiveTools(list) { activeTools = [...list]; activeToolsHistory.push(list); },
@@ -144,7 +145,7 @@ const ctx = {
     setStatus(k, v) { statuses.push({ k, v }); },
     async confirm(title) {
       confirmCalls.push(title);
-      return title.startsWith("__plume_approve__:");
+      return confirmAnswer && title.startsWith("__plume_approve__:");
     },
   },
   async waitForIdle() {},
@@ -160,38 +161,58 @@ if (activeToolsHistory.length !== 0) {
 
 const roArgs = process.env.SYNC_RO_CMD.replace(/^\/__plume_sync\s+/, "");
 await commands.get("__plume_sync").handler(roArgs, ctx);
-if (activeTools.includes("bash") || activeTools.includes("third_party_tool") || activeTools.includes("mcp__github__create_issue")) {
-  throw new Error("readonly sync should restrict non-host write tools, got: " + JSON.stringify(activeTools));
+if (
+  activeTools.includes("bash") ||
+  activeTools.includes("third_party_tool") ||
+  activeTools.includes("mcp__plume__task") ||
+  activeTools.includes("mcp__github__create_issue")
+) {
+  throw new Error("readonly sync must exclude non-readOnlyHint tools including mcp__plume__task, got: " + JSON.stringify(activeTools));
 }
-if (!activeTools.includes("mcp__plume__memory_search")) {
-  throw new Error("readonly sync should keep host-managed plume MCP tools, got: " + JSON.stringify(activeTools));
+if (!activeTools.includes("read") || !activeTools.includes("mcp__plume__memory_search") || !activeTools.includes("mcp__github__read_file")) {
+  throw new Error("readonly sync should keep built-in read tools and readOnlyHint MCP tools, got: " + JSON.stringify(activeTools));
 }
 await commands.get("__plume_sync").handler(syncArgs, ctx);
 if (!activeTools.includes("third_party_tool")) {
   throw new Error("leaving readonly should restore third_party_tool, got: " + JSON.stringify(activeTools));
 }
 
-// 宿主动态注册的 Plume 回环 MCP 工具应跳过桥接层 confirm 审批，第三方与仿冒前缀 MCP 仍须走 confirm。
-const hostMcpRes = await handlers.get("tool_call")({
-  toolName: "mcp__plume__task",
-  toolCallId: "tc-mcp-host",
-  input: { description: "audit", prompt: "check" },
-}, ctx);
-if (hostMcpRes && hostMcpRes.block) throw new Error("host plume MCP tool should pass through");
-if (confirmCalls.length !== 0) {
-  throw new Error("host plume MCP tool must skip duplicate bridge confirm, got: " + JSON.stringify(confirmCalls));
-}
-
-for (const externalTool of ["mcp__github__create_issue", "mcp__plume_evil__exec"]) {
+// v2.3: 所有 tool_call（含 mcp__plume__*、外部 MCP、仿冒前缀）均强制经由 ctx.ui.confirm 上报宿主裁决，无任何 JS 侧豁免。
+for (const toolName of ["mcp__plume__task", "mcp__github__create_issue", "mcp__plume_evil__exec"]) {
   const before = confirmCalls.length;
-  await handlers.get("tool_call")({
-    toolName: externalTool,
-    toolCallId: "tc-" + externalTool,
+  const res = await handlers.get("tool_call")({
+    toolName,
+    toolCallId: "tc-" + toolName,
     input: { title: "x" },
   }, ctx);
-  if (confirmCalls.length !== before + 1) {
-    throw new Error("external MCP tool must still require bridge confirm: " + externalTool);
+  if (res && res.block) {
+    throw new Error("approved tool should not block: " + toolName);
   }
+  if (confirmCalls.length !== before + 1 || !confirmCalls[confirmCalls.length - 1].startsWith("__plume_approve__:")) {
+    throw new Error("every tool_call must invoke bridge confirm: " + toolName);
+  }
+}
+
+// 宿主拒绝审批时必须阻断工具调用。
+confirmAnswer = false;
+const deniedRes = await handlers.get("tool_call")({
+  toolName: "bash",
+  toolCallId: "tc-denied",
+  input: { command: "rm -rf /tmp/x" },
+}, ctx);
+if (!deniedRes || !deniedRes.block) {
+  throw new Error("denied confirm must block tool_call");
+}
+confirmAnswer = true;
+
+// 无 UI 通道时必须 fail-closed 阻断工具调用，绝不静默放行。
+const noUIRes = await handlers.get("tool_call")({
+  toolName: "read",
+  toolCallId: "tc-noui",
+  input: { path: process.env.WORK_FILE },
+}, { cwd: process.env.WORK_DIR, hasUI: false });
+if (!noUIRes || !noUIRes.block) {
+  throw new Error("missing UI confirm channel must fail-closed block tool_call");
 }
 
 const promptPatch = await handlers.get("before_agent_start")({ systemPrompt: "Base prompt" }, ctx);

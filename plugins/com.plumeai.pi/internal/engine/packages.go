@@ -1,4 +1,4 @@
-// packages.go 实现基于 process.stdio 的 Pi 第三方包列表解析与安全装卸更新（pi list / install / remove / update）。
+// packages.go 实现基于直跑子进程的 Pi 第三方包列表解析与安全装卸更新（pi list / install / remove / update）。
 package engine
 
 import (
@@ -14,8 +14,6 @@ import (
 	"github.com/wJiaaa/plume-plugins/pkg/enginekit"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.pi/internal/host"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.pi/internal/protocol"
-	"github.com/wJiaaa/plume/pkg/pluginapi"
-	"github.com/wJiaaa/plume/pkg/pluginsdk"
 )
 
 const (
@@ -35,22 +33,26 @@ type PiPackage struct {
 
 // PackageServiceOptions 配置 PackageService 依赖。
 type PackageServiceOptions struct {
-	ProcessStdio protocol.ProcessStdio
-	GetSettings  func(ctx context.Context) (protocol.PluginSettings, error)
-	Logger       protocol.Logger
+	Spawn       func(context.Context, enginekit.ProcessSpec) (enginekit.Process, error)
+	GetSettings func(ctx context.Context) (protocol.PluginSettings, error)
+	Logger      protocol.Logger
 }
 
-// PackageService 封装通过受控 pi CLI 子进程执行包列举、安装、移除与批量更新的能力。
+// PackageService 封装通过直跑 pi CLI 子进程执行包列举、安装、移除与批量更新的能力。
 type PackageService struct {
-	stdio       protocol.ProcessStdio
+	spawn       func(context.Context, enginekit.ProcessSpec) (enginekit.Process, error)
 	getSettings func(ctx context.Context) (protocol.PluginSettings, error)
 	logger      protocol.Logger
 }
 
-// NewPackageService 构造 Pi 第三方包管理服务。
+// NewPackageService 构造 Pi 第三方包管理服务；未注入 Spawn 时默认使用 enginekit.SpawnDirectProcess。
 func NewPackageService(opts PackageServiceOptions) *PackageService {
+	spawnFn := opts.Spawn
+	if spawnFn == nil {
+		spawnFn = enginekit.SpawnDirectProcess
+	}
 	return &PackageService{
-		stdio:       opts.ProcessStdio,
+		spawn:       spawnFn,
 		getSettings: opts.GetSettings,
 		logger:      opts.Logger,
 	}
@@ -269,9 +271,13 @@ func (s *PackageService) UpdateExtensions(ctx context.Context) (string, error) {
 	return firstNonEmptyLine(stdout, stderr), nil
 }
 
+type exitCoder interface {
+	ExitCode() int
+}
+
 func (s *PackageService) runPiPackageCmd(ctx context.Context, args []string, allowWrite bool, timeout time.Duration) (stdoutText, stderrText string, exitCode int, err error) {
-	if s == nil || s.stdio == nil {
-		return "", "", -1, errors.New("pi stdio bridge is unavailable")
+	if s == nil || s.spawn == nil {
+		return "", "", -1, errors.New("pi direct process launcher is unavailable")
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -280,89 +286,71 @@ func (s *PackageService) runPiPackageCmd(ctx context.Context, args []string, all
 	defer cancel()
 
 	settings := s.readSettings(rctx)
-	sandboxMode := host.NormalizeSandboxMode(settings.SandboxMode)
-	req := pluginsdk.ProcessSpawnRequest{
+	spec := enginekit.ProcessSpec{
 		Binary:       host.BinaryName,
 		OverridePath: strings.TrimSpace(settings.OverridePath),
+		SearchHints:  host.PiBinarySearchHints,
 		Args:         args,
-		CWDMode:      "isolated-empty",
 		StripEnv:     append([]string(nil), host.StripEnvPatterns...),
-		SandboxMode:  sandboxMode,
 	}
-	if sandboxMode != "none" {
-		// Pi CLI（含 `pi list`）读取 ~/.pi/agent/settings.json 会创建 settings.json.lock 目录，
-		// 统一使用 workspace-write + isolated-empty + 仅放行 ~/.pi/agent；写包命令额外挂载独立 npm 缓存目录。
-		req.SandboxMode = "workspace-write"
-		req.AllowWriteDirs = []string{host.PiAgentAllowWriteDir}
-		if allowWrite {
-			req.TempDir = true
-			req.TempDirEnvKey = "NPM_CONFIG_CACHE"
-		}
+	if allowWrite {
+		// 写包命令挂载独立隔离临时目录作为 NPM_CONFIG_CACHE，避免并发 npm 安装污染用户全局缓存。
+		spec.IsolatedTempDir = true
+		spec.TempDirEnvKey = "NPM_CONFIG_CACHE"
 	}
 
-	spawnRes, serr := s.stdio.Spawn(rctx, req)
+	proc, serr := s.spawn(rctx, spec)
 	if serr != nil {
 		return "", "", -1, serr
 	}
+	_ = proc.CloseStdin()
 
 	var (
-		mu       sync.Mutex
-		outBuf   strings.Builder
-		errBuf   strings.Builder
-		code     = -1
-		streamEr string
-		doneCh   = make(chan struct{})
-		doneOnce sync.Once
+		stdoutBytes []byte
+		stderrBytes []byte
+		readWG      sync.WaitGroup
 	)
-	finish := func() { doneOnce.Do(func() { close(doneCh) }) }
-	unsub := s.stdio.OnEvent(spawnRes.ProcID, func(ev pluginapi.ProcessStdioEvent) {
-		mu.Lock()
-		switch ev.Kind {
-		case "stdout":
-			raw := enginekit.DecodeStdioChunk(ev, true)
-			if len(raw) > 0 && outBuf.Len() < maxPkgOutputBytes {
-				outBuf.Write(raw)
-			}
-		case "stderr":
-			raw := enginekit.DecodeStdioChunk(ev, false)
-			if len(raw) > 0 && errBuf.Len() < maxPkgOutputBytes {
-				errBuf.Write(raw)
-			}
-		case "exit":
-			code = ev.ExitCode
-			finish()
-		case "error":
-			if strings.TrimSpace(ev.Message) != "" {
-				streamEr = strings.TrimSpace(ev.Message)
-			}
-			finish()
-		}
-		mu.Unlock()
-	})
-	defer func() {
-		unsub()
-		kctx, kcancel := context.WithTimeout(context.Background(), 2*time.Second)
-		_, _ = s.stdio.Kill(kctx, spawnRes.ProcID, true)
-		kcancel()
+	if out := proc.Stdout(); out != nil {
+		readWG.Add(1)
+		go func() {
+			defer readWG.Done()
+			stdoutBytes = readBoundedAndDrain(out, maxPkgOutputBytes)
+		}()
+	}
+	if errStream := proc.Stderr(); errStream != nil {
+		readWG.Add(1)
+		go func() {
+			defer readWG.Done()
+			stderrBytes = readBoundedAndDrain(errStream, maxPkgOutputBytes)
+		}()
+	}
+
+	waitCh := make(chan error, 1)
+	go func() {
+		waitCh <- proc.Wait()
 	}()
 
+	var waitErr error
 	select {
-	case <-doneCh:
+	case waitErr = <-waitCh:
 	case <-rctx.Done():
+		_ = proc.Kill()
+		<-waitCh
+		readWG.Wait()
 		return "", "", -1, rctx.Err()
 	}
+	readWG.Wait()
 
-	mu.Lock()
-	stdoutText = outBuf.String()
-	stderrText = errBuf.String()
-	exitCode = code
-	stErr := streamEr
-	mu.Unlock()
-
-	if stErr != "" && exitCode < 0 {
-		return stdoutText, stderrText, exitCode, errors.New(stErr)
+	stdoutText = string(stdoutBytes)
+	stderrText = string(stderrBytes)
+	if waitErr == nil {
+		return stdoutText, stderrText, 0, nil
 	}
-	return stdoutText, stderrText, exitCode, nil
+	var ec exitCoder
+	if errors.As(waitErr, &ec) {
+		return stdoutText, stderrText, ec.ExitCode(), nil
+	}
+	return stdoutText, stderrText, -1, waitErr
 }
 
 // PackageDisplayLabel 返回面向 UI 展示的精简包名（本地长路径取末尾两段，远程 spec 保持原样）。

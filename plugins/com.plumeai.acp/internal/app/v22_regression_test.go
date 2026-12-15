@@ -1,4 +1,4 @@
-// v22_regression_test.go 覆盖 Plume v2.2 精修契约的核心回归用例：
+// v22_regression_test.go 覆盖核心引擎协议回归用例：
 // 1. EngineModelsRequest{Force:true} 穿透版本与模型缓存、原样冒泡真实错误、报错/空列表绝不写正缓存；
 // 2. 严禁拿 context_estimate 冒充 InputTokens（仅透传真实 session/prompt Usage）；
 // 3. 标准 5 态 PreImageState（present/missing/empty/deleted/unknown）file_will_write/file_changed 事件顺序与严格解码校验；
@@ -6,12 +6,9 @@
 package app
 
 import (
-	"bytes"
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -19,7 +16,9 @@ import (
 	"time"
 
 	"github.com/wJiaaa/plume-plugins/pkg/acpkit"
+	"github.com/wJiaaa/plume-plugins/pkg/enginekit"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/antigravity"
+	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/presets"
 	"github.com/wJiaaa/plume/pkg/pluginapi"
 	"github.com/wJiaaa/plume/pkg/pluginsdk"
 	"github.com/wJiaaa/plume/pkg/pluginsdk/plugintest"
@@ -28,135 +27,67 @@ import (
 func TestEngineModelsForceBypassReprobesCLIAndBubblesRealError(t *testing.T) {
 	var (
 		mu             sync.Mutex
-		bufs           = make(map[string]*bytes.Buffer)
-		seq            atomic.Int32
 		versionSpawns  atomic.Int32
 		discoverSpawns atomic.Int32
 		cliVersion     = "agy 1.5.25"
 		modelID        = "gemini-2.5-pro"
 		failDiscovery  = false
-		h              *plugintest.Harness
 	)
 
 	srv, plug, err := NewServer(Options{
 		CommandsWait: 30 * time.Millisecond,
 		UsageWait:    20 * time.Millisecond,
+		Resolve:      resolveOnlyAntigravity("fp-models"),
+		Spawn: func(_ context.Context, spec enginekit.ProcessSpec) (enginekit.Process, error) {
+			mu.Lock()
+			ver, curModel, shouldFail := cliVersion, modelID, failDiscovery
+			mu.Unlock()
+			if len(spec.Args) == 1 && spec.Args[0] == "--version" {
+				versionSpawns.Add(1)
+				return newFakeOutputProcess(ver+"\n", "", nil), nil
+			}
+			discoverSpawns.Add(1)
+			return newFakeACPProcess(spec.CWD, func(msg map[string]any, emit func(any)) {
+				rid := msg["id"]
+				switch msg["method"] {
+				case "initialize":
+					go emit(map[string]any{"jsonrpc": "2.0", "id": rid, "result": map[string]any{"protocolVersion": 1}})
+				case "session/new":
+					if shouldFail {
+						go emit(map[string]any{
+							"jsonrpc": "2.0", "id": rid,
+							"error": map[string]any{"code": -32001, "message": "AUTH_EXPIRED: please login again"},
+						})
+						return
+					}
+					var cfgOpts []any
+					if curModel != "" {
+						cfgOpts = []any{
+							map[string]any{
+								"id": "model", "category": "model", "currentValue": curModel,
+								"options": []any{map[string]any{"value": curModel, "name": curModel}},
+							},
+						}
+					}
+					go emit(map[string]any{
+						"jsonrpc": "2.0", "id": rid,
+						"result": map[string]any{"sessionId": "disc-1", "configOptions": cfgOpts},
+					})
+				}
+			}), nil
+		},
 	})
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)
 	}
 	defer plug.DisposeAll()
 
-	emit := func(procID string, msg any) {
-		raw, _ := json.Marshal(msg)
-		raw = append(raw, '\n')
-		_ = h.EmitProcessStdioEvent(pluginapi.ProcessStdioEvent{
-			ProcID:     procID,
-			Kind:       "stdout",
-			DataBase64: base64.StdEncoding.EncodeToString(raw),
-		})
-	}
-
-	h = plugintest.New(t, srv,
-		plugintest.WithAllCapabilities(),
-		plugintest.WithTimeout(8*time.Second),
-		plugintest.WithProcessStdioHandler(func(_ context.Context, op string, raw json.RawMessage) (json.RawMessage, error) {
-			marshal := func(v any) (json.RawMessage, error) {
-				b, err := json.Marshal(v)
-				return b, err
-			}
-			switch op {
-			case "resolve":
-				return marshal(map[string]any{"found": true, "path": "/bin/agy", "fingerprint": "fp-models", "platform": "darwin"})
-			case "spawn":
-				var req pluginsdk.ProcessSpawnRequest
-				_ = json.Unmarshal(raw, &req)
-				id := fmt.Sprintf("pm-%d", seq.Add(1))
-				mu.Lock()
-				bufs[id] = &bytes.Buffer{}
-				ver := cliVersion
-				mu.Unlock()
-				if len(req.Args) == 1 && req.Args[0] == "--version" {
-					versionSpawns.Add(1)
-					go func() {
-						_ = h.EmitProcessStdioEvent(pluginapi.ProcessStdioEvent{ProcID: id, Kind: "stdout", DataBase64: base64.StdEncoding.EncodeToString([]byte(ver + "\n"))})
-						_ = h.EmitProcessStdioEvent(pluginapi.ProcessStdioEvent{ProcID: id, Kind: "exit", ExitCode: 0})
-					}()
-				} else {
-					discoverSpawns.Add(1)
-				}
-				return marshal(pluginsdk.ProcessSpawnResult{ProcID: id, PID: int(seq.Load()), ResolvedCWD: "/tmp/iso"})
-			case "write":
-				var req struct {
-					ProcID     string `json:"procId"`
-					DataBase64 string `json:"dataBase64"`
-				}
-				_ = json.Unmarshal(raw, &req)
-				data, _ := base64.StdEncoding.DecodeString(req.DataBase64)
-				mu.Lock()
-				buf := bufs[req.ProcID]
-				buf.Write(data)
-				var lines [][]byte
-				for {
-					idx := bytes.IndexByte(buf.Bytes(), '\n')
-					if idx < 0 {
-						break
-					}
-					lines = append(lines, append([]byte(nil), buf.Bytes()[:idx]...))
-					buf.Next(idx + 1)
-				}
-				curModel := modelID
-				shouldFail := failDiscovery
-				mu.Unlock()
-				for _, line := range lines {
-					var msg map[string]any
-					if json.Unmarshal(line, &msg) != nil {
-						continue
-					}
-					rid := msg["id"]
-					switch msg["method"] {
-					case "initialize":
-						go emit(req.ProcID, map[string]any{"jsonrpc": "2.0", "id": rid, "result": map[string]any{"protocolVersion": 1}})
-					case "session/new":
-						if shouldFail {
-							go emit(req.ProcID, map[string]any{
-								"jsonrpc": "2.0",
-								"id":      rid,
-								"error":   map[string]any{"code": -32001, "message": "AUTH_EXPIRED: please login again"},
-							})
-							continue
-						}
-						var cfgOpts []any
-						if curModel != "" {
-							cfgOpts = []any{
-								map[string]any{
-									"id": "model", "category": "model", "currentValue": curModel,
-									"options": []any{map[string]any{"value": curModel, "name": curModel}},
-								},
-							}
-						}
-						go emit(req.ProcID, map[string]any{
-							"jsonrpc": "2.0", "id": rid,
-							"result": map[string]any{"sessionId": "disc-1", "configOptions": cfgOpts},
-						})
-					}
-				}
-				return marshal(pluginsdk.ProcessWriteResult{BytesWritten: len(data)})
-			case "kill":
-				return marshal(pluginsdk.ProcessKillResult{OK: true, Exited: true})
-			default:
-				return marshal(map[string]any{"ok": true})
-			}
-		}),
-	)
+	h := plugintest.New(t, srv, plugintest.WithAllCapabilities(), plugintest.WithTimeout(8*time.Second))
 
 	// 1. 首次非强刷探测写正缓存。
 	resp1, err := h.ListEngineModels(antigravity.EngineID)
-	if err != nil {
-		t.Fatalf("first ListEngineModels: %v", err)
-	}
-	if len(resp1.Models) != 1 || resp1.Models[0].ModelID != "gemini-2.5-pro" {
-		t.Fatalf("unexpected first models: %+v", resp1.Models)
+	if err != nil || len(resp1.Models) != 1 || resp1.Models[0].ModelID != "gemini-2.5-pro" {
+		t.Fatalf("first ListEngineModels failed: err=%v resp=%+v", err, resp1)
 	}
 	if versionSpawns.Load() != 1 || discoverSpawns.Load() != 1 {
 		t.Fatalf("expected 1 version + 1 discover spawn, got ver=%d disc=%d", versionSpawns.Load(), discoverSpawns.Load())
@@ -177,7 +108,7 @@ func TestEngineModelsForceBypassReprobesCLIAndBubblesRealError(t *testing.T) {
 	modelID = "gemini-3-pro"
 	mu.Unlock()
 
-	host := plug.bridge.Host()
+	host := plug.boundHost()
 	if host == nil {
 		t.Fatal("expected bound host after ListEngineModels")
 	}
@@ -185,11 +116,8 @@ func TestEngineModelsForceBypassReprobesCLIAndBubblesRealError(t *testing.T) {
 		EngineID: antigravity.EngineID,
 		Force:    true,
 	}, host)
-	if err != nil {
-		t.Fatalf("Force=true listModels failed: %v", err)
-	}
-	if len(resp3.Models) != 1 || resp3.Models[0].ModelID != "gemini-3-pro" {
-		t.Fatalf("expected refreshed model gemini-3-pro, got %+v", resp3.Models)
+	if err != nil || len(resp3.Models) != 1 || resp3.Models[0].ModelID != "gemini-3-pro" {
+		t.Fatalf("Force=true listModels failed: err=%v resp=%+v", err, resp3)
 	}
 	if versionSpawns.Load() != 2 || discoverSpawns.Load() != 2 {
 		t.Fatalf("Force=true must re-probe CLI version and models, got ver=%d disc=%d", versionSpawns.Load(), discoverSpawns.Load())
@@ -211,123 +139,58 @@ func TestEngineModelsForceBypassReprobesCLIAndBubblesRealError(t *testing.T) {
 func TestEngineModelsEmptyListNeverWritesPositiveCache(t *testing.T) {
 	var (
 		mu             sync.Mutex
-		bufs           = make(map[string]*bytes.Buffer)
-		seq            atomic.Int32
 		discoverSpawns atomic.Int32
 		returnModel    = ""
-		h              *plugintest.Harness
 	)
 
 	srv, plug, err := NewServer(Options{
 		CommandsWait: 20 * time.Millisecond,
 		UsageWait:    15 * time.Millisecond,
+		Resolve:      resolveOnlyAntigravity("fp-empty"),
+		Spawn: func(_ context.Context, spec enginekit.ProcessSpec) (enginekit.Process, error) {
+			if len(spec.Args) == 1 && spec.Args[0] == "--version" {
+				return newFakeOutputProcess("agy 1.5.25\n", "", nil), nil
+			}
+			discoverSpawns.Add(1)
+			mu.Lock()
+			m := returnModel
+			mu.Unlock()
+			return newFakeACPProcess(spec.CWD, func(msg map[string]any, emit func(any)) {
+				rid := msg["id"]
+				switch msg["method"] {
+				case "initialize":
+					go emit(map[string]any{"jsonrpc": "2.0", "id": rid, "result": map[string]any{"protocolVersion": 1}})
+				case "session/new":
+					var cfgOpts []any
+					if m != "" {
+						cfgOpts = []any{
+							map[string]any{
+								"id": "model", "category": "model", "currentValue": m,
+								"options": []any{map[string]any{"value": m, "name": m}},
+							},
+						}
+					}
+					go emit(map[string]any{
+						"jsonrpc": "2.0", "id": rid,
+						"result": map[string]any{"sessionId": "disc-empty", "configOptions": cfgOpts},
+					})
+				}
+			}), nil
+		},
 	})
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)
 	}
 	defer plug.DisposeAll()
 
-	emit := func(procID string, msg any) {
-		raw, _ := json.Marshal(msg)
-		raw = append(raw, '\n')
-		_ = h.EmitProcessStdioEvent(pluginapi.ProcessStdioEvent{
-			ProcID:     procID,
-			Kind:       "stdout",
-			DataBase64: base64.StdEncoding.EncodeToString(raw),
-		})
-	}
-
-	h = plugintest.New(t, srv,
-		plugintest.WithAllCapabilities(),
-		plugintest.WithTimeout(8*time.Second),
-		plugintest.WithProcessStdioHandler(func(_ context.Context, op string, raw json.RawMessage) (json.RawMessage, error) {
-			marshal := func(v any) (json.RawMessage, error) {
-				b, err := json.Marshal(v)
-				return b, err
-			}
-			switch op {
-			case "resolve":
-				return marshal(map[string]any{"found": true, "path": "/bin/agy", "fingerprint": "fp-empty", "platform": "darwin"})
-			case "spawn":
-				var req pluginsdk.ProcessSpawnRequest
-				_ = json.Unmarshal(raw, &req)
-				id := fmt.Sprintf("pe-%d", seq.Add(1))
-				mu.Lock()
-				bufs[id] = &bytes.Buffer{}
-				mu.Unlock()
-				if len(req.Args) == 1 && req.Args[0] == "--version" {
-					go func() {
-						_ = h.EmitProcessStdioEvent(pluginapi.ProcessStdioEvent{ProcID: id, Kind: "stdout", DataBase64: base64.StdEncoding.EncodeToString([]byte("agy 1.5.25\n"))})
-						_ = h.EmitProcessStdioEvent(pluginapi.ProcessStdioEvent{ProcID: id, Kind: "exit", ExitCode: 0})
-					}()
-				} else {
-					discoverSpawns.Add(1)
-				}
-				return marshal(pluginsdk.ProcessSpawnResult{ProcID: id, PID: int(seq.Load()), ResolvedCWD: "/tmp/iso"})
-			case "write":
-				var req struct {
-					ProcID     string `json:"procId"`
-					DataBase64 string `json:"dataBase64"`
-				}
-				_ = json.Unmarshal(raw, &req)
-				data, _ := base64.StdEncoding.DecodeString(req.DataBase64)
-				mu.Lock()
-				buf := bufs[req.ProcID]
-				buf.Write(data)
-				var lines [][]byte
-				for {
-					idx := bytes.IndexByte(buf.Bytes(), '\n')
-					if idx < 0 {
-						break
-					}
-					lines = append(lines, append([]byte(nil), buf.Bytes()[:idx]...))
-					buf.Next(idx + 1)
-				}
-				m := returnModel
-				mu.Unlock()
-				for _, line := range lines {
-					var msg map[string]any
-					if json.Unmarshal(line, &msg) != nil {
-						continue
-					}
-					rid := msg["id"]
-					switch msg["method"] {
-					case "initialize":
-						go emit(req.ProcID, map[string]any{"jsonrpc": "2.0", "id": rid, "result": map[string]any{"protocolVersion": 1}})
-					case "session/new":
-						var cfgOpts []any
-						if m != "" {
-							cfgOpts = []any{
-								map[string]any{
-									"id": "model", "category": "model", "currentValue": m,
-									"options": []any{map[string]any{"value": m, "name": m}},
-								},
-							}
-						}
-						go emit(req.ProcID, map[string]any{
-							"jsonrpc": "2.0", "id": rid,
-							"result": map[string]any{"sessionId": "disc-empty", "configOptions": cfgOpts},
-						})
-					}
-				}
-				return marshal(pluginsdk.ProcessWriteResult{BytesWritten: len(data)})
-			case "kill":
-				return marshal(pluginsdk.ProcessKillResult{OK: true, Exited: true})
-			default:
-				return marshal(map[string]any{"ok": true})
-			}
-		}),
-	)
+	h := plugintest.New(t, srv, plugintest.WithAllCapabilities(), plugintest.WithTimeout(8*time.Second))
 
 	// 1. 首次返回空模型列表 -> 绝不能写入内存或持久化正缓存。
 	respEmpty, err := h.ListEngineModels(antigravity.EngineID)
-	if err != nil {
-		t.Fatalf("empty ListEngineModels: %v", err)
+	if err != nil || len(respEmpty.Models) != 0 {
+		t.Fatalf("expected 0 models initially, err=%v resp=%+v", err, respEmpty)
 	}
-	if len(respEmpty.Models) != 0 {
-		t.Fatalf("expected 0 models initially, got %+v", respEmpty.Models)
-	}
-	if _, ok := plug.catalogCache.Peek(); ok {
+	if _, ok := plug.catalogCacheFor(antigravity.EngineID).Peek(); ok {
 		t.Fatal("empty model list must NOT populate in-memory positive cache")
 	}
 	if _, ok := h.StoreValue(antigravity.CatalogCacheStoreKey); ok {
@@ -339,11 +202,8 @@ func TestEngineModelsEmptyListNeverWritesPositiveCache(t *testing.T) {
 	returnModel = "gemini-2.5-pro"
 	mu.Unlock()
 	respOk, err := h.ListEngineModels(antigravity.EngineID)
-	if err != nil {
-		t.Fatalf("recovered ListEngineModels: %v", err)
-	}
-	if len(respOk.Models) != 1 || respOk.Models[0].ModelID != "gemini-2.5-pro" {
-		t.Fatalf("expected recovered model after uncached empty result, got %+v", respOk.Models)
+	if err != nil || len(respOk.Models) != 1 || respOk.Models[0].ModelID != "gemini-2.5-pro" {
+		t.Fatalf("expected recovered model after uncached empty result, err=%v resp=%+v", err, respOk)
 	}
 	if discoverSpawns.Load() != 2 {
 		t.Fatalf("expected second call to re-fetch after empty list, discoverSpawns=%d", discoverSpawns.Load())
@@ -352,137 +212,70 @@ func TestEngineModelsEmptyListNeverWritesPositiveCache(t *testing.T) {
 
 func TestTurnResultNeverFakesInputTokensFromContextEstimate(t *testing.T) {
 	workDir := t.TempDir()
-	var (
-		mu          sync.Mutex
-		bufs        = make(map[string]*bytes.Buffer)
-		seq         atomic.Int32
-		returnUsage atomic.Bool
-		h           *plugintest.Harness
-	)
+	var returnUsage atomic.Bool
 
-	srv, plug, err := NewServer(Options{IdleTimeout: time.Minute})
+	srv, plug, err := NewServer(Options{
+		IdleTimeout: time.Minute,
+		Resolve:     resolveOnlyAntigravity("fp-usage"),
+		Spawn: func(_ context.Context, spec enginekit.ProcessSpec) (enginekit.Process, error) {
+			if len(spec.Args) == 1 && spec.Args[0] == "--version" {
+				return newFakeOutputProcess("agy 1.5.25\n", "", nil), nil
+			}
+			return newFakeACPProcess(workDir, func(msg map[string]any, emit func(any)) {
+				rid := msg["id"]
+				params, _ := msg["params"].(map[string]any)
+				switch msg["method"] {
+				case "initialize":
+					go emit(map[string]any{"jsonrpc": "2.0", "id": rid, "result": map[string]any{"protocolVersion": 1}})
+				case "session/new":
+					go emit(map[string]any{"jsonrpc": "2.0", "id": rid, "result": map[string]any{"sessionId": "nat-usage-1"}})
+				case "session/resume":
+					go emit(map[string]any{"jsonrpc": "2.0", "id": rid, "result": map[string]any{"sessionId": params["sessionId"]}})
+				case "session/prompt":
+					withRealUsage := returnUsage.Load()
+					go func(rpcID any, realUsage bool) {
+						emit(map[string]any{
+							"jsonrpc": "2.0", "method": "session/update",
+							"params": map[string]any{
+								"sessionId": "nat-usage-1",
+								"update":    map[string]any{"sessionUpdate": "usage_update", "used": 4321, "size": 500000},
+							},
+						})
+						emit(map[string]any{
+							"jsonrpc": "2.0", "method": "session/update",
+							"params": map[string]any{
+								"sessionId": "nat-usage-1",
+								"update":    map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]any{"text": "answer"}},
+							},
+						})
+						resBody := map[string]any{"stopReason": "end_turn"}
+						if realUsage {
+							resBody["usage"] = map[string]any{
+								"inputTokens": 1200, "outputTokens": 345,
+								"cachedReadTokens": 800, "cachedWriteTokens": 50,
+							}
+						}
+						emit(map[string]any{"jsonrpc": "2.0", "id": rpcID, "result": resBody})
+					}(rid, withRealUsage)
+				}
+			}), nil
+		},
+	})
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)
 	}
 	defer plug.DisposeAll()
 
-	emit := func(procID string, msg any) {
-		raw, _ := json.Marshal(msg)
-		raw = append(raw, '\n')
-		_ = h.EmitProcessStdioEvent(pluginapi.ProcessStdioEvent{
-			ProcID:     procID,
-			Kind:       "stdout",
-			DataBase64: base64.StdEncoding.EncodeToString(raw),
-		})
-	}
-
-	h = plugintest.New(t, srv,
+	h := plugintest.New(t, srv,
 		plugintest.WithAllCapabilities(),
 		plugintest.WithCWD(workDir),
 		plugintest.WithSessionID("sess-usage"),
 		plugintest.WithTimeout(8*time.Second),
-		plugintest.WithProcessStdioHandler(func(_ context.Context, op string, raw json.RawMessage) (json.RawMessage, error) {
-			marshal := func(v any) (json.RawMessage, error) {
-				b, err := json.Marshal(v)
-				return b, err
-			}
-			switch op {
-			case "resolve":
-				return marshal(map[string]any{"found": true, "path": "/bin/agy", "fingerprint": "fp-usage", "platform": "darwin"})
-			case "spawn":
-				var req pluginsdk.ProcessSpawnRequest
-				_ = json.Unmarshal(raw, &req)
-				id := fmt.Sprintf("pu-%d", seq.Add(1))
-				mu.Lock()
-				bufs[id] = &bytes.Buffer{}
-				mu.Unlock()
-				if len(req.Args) == 1 && req.Args[0] == "--version" {
-					go func() {
-						_ = h.EmitProcessStdioEvent(pluginapi.ProcessStdioEvent{ProcID: id, Kind: "stdout", DataBase64: base64.StdEncoding.EncodeToString([]byte("agy 1.5.25\n"))})
-						_ = h.EmitProcessStdioEvent(pluginapi.ProcessStdioEvent{ProcID: id, Kind: "exit", ExitCode: 0})
-					}()
-				}
-				return marshal(pluginsdk.ProcessSpawnResult{ProcID: id, PID: int(seq.Load()), ResolvedCWD: workDir})
-			case "write":
-				var req struct {
-					ProcID     string `json:"procId"`
-					DataBase64 string `json:"dataBase64"`
-				}
-				_ = json.Unmarshal(raw, &req)
-				data, _ := base64.StdEncoding.DecodeString(req.DataBase64)
-				mu.Lock()
-				buf := bufs[req.ProcID]
-				buf.Write(data)
-				var lines [][]byte
-				for {
-					idx := bytes.IndexByte(buf.Bytes(), '\n')
-					if idx < 0 {
-						break
-					}
-					lines = append(lines, append([]byte(nil), buf.Bytes()[:idx]...))
-					buf.Next(idx + 1)
-				}
-				mu.Unlock()
-				for _, line := range lines {
-					var msg map[string]any
-					if json.Unmarshal(line, &msg) != nil {
-						continue
-					}
-					rid := msg["id"]
-					params, _ := msg["params"].(map[string]any)
-					switch msg["method"] {
-					case "initialize":
-						go emit(req.ProcID, map[string]any{"jsonrpc": "2.0", "id": rid, "result": map[string]any{"protocolVersion": 1}})
-					case "session/new":
-						go emit(req.ProcID, map[string]any{"jsonrpc": "2.0", "id": rid, "result": map[string]any{"sessionId": "nat-usage-1"}})
-					case "session/resume":
-						go emit(req.ProcID, map[string]any{"jsonrpc": "2.0", "id": rid, "result": map[string]any{"sessionId": params["sessionId"]}})
-					case "session/prompt":
-						withRealUsage := returnUsage.Load()
-						go func(rpcID any, realUsage bool) {
-							emit(req.ProcID, map[string]any{
-								"jsonrpc": "2.0", "method": "session/update",
-								"params": map[string]any{
-									"sessionId": "nat-usage-1",
-									"update":    map[string]any{"sessionUpdate": "usage_update", "used": 4321, "size": 500000},
-								},
-							})
-							emit(req.ProcID, map[string]any{
-								"jsonrpc": "2.0", "method": "session/update",
-								"params": map[string]any{
-									"sessionId": "nat-usage-1",
-									"update":    map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]any{"text": "answer"}},
-								},
-							})
-							resBody := map[string]any{"stopReason": "end_turn"}
-							if realUsage {
-								resBody["usage"] = map[string]any{
-									"inputTokens":       1200,
-									"outputTokens":      345,
-									"cachedReadTokens":  800,
-									"cachedWriteTokens": 50,
-								}
-							}
-							emit(req.ProcID, map[string]any{"jsonrpc": "2.0", "id": rpcID, "result": resBody})
-						}(rid, withRealUsage)
-					}
-				}
-				return marshal(pluginsdk.ProcessWriteResult{BytesWritten: len(data)})
-			case "kill":
-				return marshal(pluginsdk.ProcessKillResult{OK: true, Exited: true})
-			default:
-				return marshal(map[string]any{"ok": true})
-			}
-		}),
 	)
 
 	// 1. 无真实 Usage 时：context_estimate 照常发射，InputTokens 等真实用量字段必须严格为 0！
 	res1, evs1, err := h.RunEngineTurn(pluginapi.EngineTurnRequest{
-		EngineID:  antigravity.EngineID,
-		SessionID: "sess-usage",
-		TurnID:    "turn-no-usage",
-		CWD:       workDir,
-		Text:      "estimate only",
+		EngineID: antigravity.EngineID, SessionID: "sess-usage", TurnID: "turn-no-usage", CWD: workDir, Text: "estimate only",
 	})
 	if err != nil || res1.StopReason != "done" {
 		t.Fatalf("turn 1 failed: err=%v res=%+v", err, res1)
@@ -503,11 +296,7 @@ func TestTurnResultNeverFakesInputTokensFromContextEstimate(t *testing.T) {
 	// 2. 回传真实 Usage 时：如实透传真实 token 用量（而非 context_estimate 的 4321）。
 	returnUsage.Store(true)
 	res2, _, err := h.RunEngineTurn(pluginapi.EngineTurnRequest{
-		EngineID:  antigravity.EngineID,
-		SessionID: "sess-usage",
-		TurnID:    "turn-real-usage",
-		CWD:       workDir,
-		Text:      "with real usage",
+		EngineID: antigravity.EngineID, SessionID: "sess-usage", TurnID: "turn-real-usage", CWD: workDir, Text: "with real usage",
 	})
 	if err != nil || res2.StopReason != "done" {
 		t.Fatalf("turn 2 failed: err=%v res=%+v", err, res2)
@@ -519,47 +308,27 @@ func TestTurnResultNeverFakesInputTokensFromContextEstimate(t *testing.T) {
 
 func TestPreImageFileEventsAllFiveStatesAndDecoderValidation(t *testing.T) {
 	srv := newParityTestServer(t, func(ctx context.Context, run pluginsdk.EngineTurnRun) (pluginapi.EngineTurnResult, error) {
-		st := newTurnStreamState(ctx, run, antigravity.DefaultDialect, acpkit.PermissionEvalContext{})
+		st := newTurnStreamState(ctx, run, presets.Default(), acpkit.ApprovalBridgeContext{})
 		defer st.dispose()
 
 		cases := []struct {
 			id   string
 			diff map[string]any
 		}{
-			{
-				id:   "tc-present",
-				diff: map[string]any{"type": "diff", "path": "/repo/present.go", "oldText": "old", "newText": "new"},
-			},
-			{
-				id:   "tc-missing",
-				diff: map[string]any{"type": "diff", "path": "/repo/missing.go", "oldText": nil, "newText": "created"},
-			},
-			{
-				id:   "tc-empty",
-				diff: map[string]any{"type": "diff", "path": "/repo/empty.go", "oldText": "", "newText": "filled"},
-			},
-			{
-				id:   "tc-deleted",
-				diff: map[string]any{"type": "diff", "path": "/repo/deleted.go", "oldText": "bye", "newText": "ignored", "deleted": true},
-			},
-			{
-				id:   "tc-unknown",
-				diff: map[string]any{"type": "diff", "path": "/repo/unknown.go", "newText": "partial"},
-			},
+			{id: "tc-present", diff: map[string]any{"type": "diff", "path": "/repo/present.go", "oldText": "old", "newText": "new"}},
+			{id: "tc-missing", diff: map[string]any{"type": "diff", "path": "/repo/missing.go", "oldText": nil, "newText": "created"}},
+			{id: "tc-empty", diff: map[string]any{"type": "diff", "path": "/repo/empty.go", "oldText": "", "newText": "filled"}},
+			{id: "tc-deleted", diff: map[string]any{"type": "diff", "path": "/repo/deleted.go", "oldText": "bye", "newText": "ignored", "deleted": true}},
+			{id: "tc-unknown", diff: map[string]any{"type": "diff", "path": "/repo/unknown.go", "newText": "partial"}},
 		}
 		for _, tc := range cases {
 			st.handleSessionUpdate(acpkit.RawSessionUpdate{
-				"sessionUpdate": "tool_call",
-				"toolCallId":    tc.id,
-				"toolName":      "replace_file_content",
-				"kind":          "edit",
-				"status":        "in_progress",
-				"content":       []any{tc.diff},
+				"sessionUpdate": "tool_call", "toolCallId": tc.id,
+				"toolName": "replace_file_content", "kind": "edit", "status": "in_progress",
+				"content": []any{tc.diff},
 			})
 			st.handleSessionUpdate(acpkit.RawSessionUpdate{
-				"sessionUpdate": "tool_call_update",
-				"toolCallId":    tc.id,
-				"status":        "completed",
+				"sessionUpdate": "tool_call_update", "toolCallId": tc.id, "status": "completed",
 			})
 		}
 		return pluginapi.EngineTurnResult{StopReason: "done"}, nil
@@ -567,10 +336,7 @@ func TestPreImageFileEventsAllFiveStatesAndDecoderValidation(t *testing.T) {
 
 	h := plugintest.New(t, srv, plugintest.WithAllCapabilities())
 	_, evs, err := h.RunEngineTurn(pluginapi.EngineTurnRequest{
-		EngineID:  antigravity.EngineID,
-		SessionID: "sess-preimage",
-		TurnID:    "turn-preimage",
-		Text:      "mutate 5 files",
+		EngineID: antigravity.EngineID, SessionID: "sess-preimage", TurnID: "turn-preimage", Text: "mutate 5 files",
 	})
 	if err != nil {
 		t.Fatalf("RunEngineTurn: %v", err)
@@ -600,24 +366,17 @@ func TestPreImageFileEventsAllFiveStatesAndDecoderValidation(t *testing.T) {
 			t.Fatalf("marshal event #%d: %v", i, err)
 		}
 		if _, err := pluginapi.DecodeEngineTurnEvent(raw); err != nil {
-			t.Fatalf("event #%d (%s) failed v2.2 DecodeEngineTurnEvent: %v", i, ev.Kind, err)
+			t.Fatalf("event #%d (%s) failed DecodeEngineTurnEvent: %v", i, ev.Kind, err)
 		}
 		switch ev.Kind {
 		case "file_will_write":
 			willWriteIdx[ev.DiffPath] = i
-			if ev.ToolCallID != wantID[ev.DiffPath] {
-				t.Fatalf("file_will_write(%s) toolCallId=%q, want %q", ev.DiffPath, ev.ToolCallID, wantID[ev.DiffPath])
-			}
-			if ev.PreImageState != want[ev.DiffPath] {
-				t.Fatalf("file_will_write(%s) state=%q, want %q", ev.DiffPath, ev.PreImageState, want[ev.DiffPath])
+			if ev.ToolCallID != wantID[ev.DiffPath] || ev.PreImageState != want[ev.DiffPath] {
+				t.Fatalf("file_will_write(%s) got id=%q state=%q", ev.DiffPath, ev.ToolCallID, ev.PreImageState)
 			}
 		case "file_changed":
-			wwIdx, ok := willWriteIdx[ev.DiffPath]
-			if !ok || wwIdx >= i {
-				t.Fatalf("file_will_write must precede file_changed for %s (ww=%v changed=%d)", ev.DiffPath, ok, i)
-			}
-			if ev.ToolCallID != wantID[ev.DiffPath] {
-				t.Fatalf("file_changed(%s) toolCallId=%q, want %q", ev.DiffPath, ev.ToolCallID, wantID[ev.DiffPath])
+			if wwIdx, ok := willWriteIdx[ev.DiffPath]; !ok || wwIdx >= i {
+				t.Fatalf("file_will_write must precede file_changed for %s", ev.DiffPath)
 			}
 			changedEv[ev.DiffPath] = ev
 		case "tool_done":
@@ -629,14 +388,8 @@ func TestPreImageFileEventsAllFiveStatesAndDecoderValidation(t *testing.T) {
 
 	for p, wantState := range want {
 		ev, ok := changedEv[p]
-		if !ok {
-			t.Fatalf("missing file_changed for %s", p)
-		}
-		if doneIDByPath[p] != ev.ToolCallID {
-			t.Fatalf("file_changed(%s) toolCallId=%q must match tool_done toolCallId=%q", p, ev.ToolCallID, doneIDByPath[p])
-		}
-		if ev.PreImageState != wantState {
-			t.Fatalf("file_changed(%s) state=%q, want %q", p, ev.PreImageState, wantState)
+		if !ok || doneIDByPath[p] != ev.ToolCallID || ev.PreImageState != wantState {
+			t.Fatalf("file_changed(%s) mismatch: ok=%v ev=%+v doneID=%q", p, ok, ev, doneIDByPath[p])
 		}
 		if wantState == pluginapi.EngineFilePreImageDeleted && ev.DiffNew != "" {
 			t.Fatalf("deleted file_changed must have empty DiffNew, got %q", ev.DiffNew)
@@ -648,140 +401,77 @@ func TestActionOneshotForkRevertUnsupportedAndStateSync(t *testing.T) {
 	workDir := t.TempDir()
 	var (
 		mu          sync.Mutex
-		bufs        = make(map[string]*bytes.Buffer)
-		seq         atomic.Int32
-		oneshotCWDs []string
-		h           *plugintest.Harness
+		oneshotDirs []string
 	)
 
-	srv, plug, err := NewServer(Options{IdleTimeout: time.Minute})
+	srv, plug, err := NewServer(Options{
+		IdleTimeout: time.Minute,
+		Resolve:     resolveOnlyAntigravity("fp-act"),
+		Spawn: func(_ context.Context, spec enginekit.ProcessSpec) (enginekit.Process, error) {
+			if len(spec.Args) == 1 && spec.Args[0] == "--version" {
+				return newFakeOutputProcess("agy 1.5.25\n", "", nil), nil
+			}
+			if spec.IsolatedTempDir {
+				mu.Lock()
+				oneshotDirs = append(oneshotDirs, spec.CWD)
+				mu.Unlock()
+			}
+			return newFakeACPProcess(spec.CWD, func(msg map[string]any, emit func(any)) {
+				rid := msg["id"]
+				switch msg["method"] {
+				case "initialize":
+					go emit(map[string]any{
+						"jsonrpc": "2.0", "id": rid,
+						"result": map[string]any{
+							"protocolVersion": 1,
+							"agentCapabilities": map[string]any{
+								"sessionCapabilities": map[string]any{"resume": map[string]any{}, "fork": map[string]any{}},
+							},
+						},
+					})
+				case "session/new":
+					go emit(map[string]any{"jsonrpc": "2.0", "id": rid, "result": map[string]any{"sessionId": "nat-main-1"}})
+				case "session/fork":
+					go emit(map[string]any{"jsonrpc": "2.0", "id": rid, "result": map[string]any{"sessionId": "nat-fork-2"}})
+				case "session/prompt":
+					go func(rpcID any) {
+						emit(map[string]any{
+							"jsonrpc": "2.0", "method": "session/update",
+							"params": map[string]any{
+								"sessionId": "nat-main-1",
+								"update":    map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]any{"text": "oneshot reply"}},
+							},
+						})
+						emit(map[string]any{
+							"jsonrpc": "2.0", "id": rpcID,
+							"result": map[string]any{
+								"stopReason": "end_turn",
+								"usage":      map[string]any{"inputTokens": 42, "outputTokens": 11},
+							},
+						})
+					}(rid)
+				}
+			}), nil
+		},
+	})
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)
 	}
 	defer plug.DisposeAll()
 
-	emit := func(procID string, msg any) {
-		raw, _ := json.Marshal(msg)
-		raw = append(raw, '\n')
-		_ = h.EmitProcessStdioEvent(pluginapi.ProcessStdioEvent{
-			ProcID:     procID,
-			Kind:       "stdout",
-			DataBase64: base64.StdEncoding.EncodeToString(raw),
-		})
-	}
-
-	h = plugintest.New(t, srv,
+	h := plugintest.New(t, srv,
 		plugintest.WithAllCapabilities(),
 		plugintest.WithCWD(workDir),
 		plugintest.WithSessionID("sess-main"),
 		plugintest.WithTimeout(8*time.Second),
-		plugintest.WithProcessStdioHandler(func(_ context.Context, op string, raw json.RawMessage) (json.RawMessage, error) {
-			marshal := func(v any) (json.RawMessage, error) {
-				b, err := json.Marshal(v)
-				return b, err
-			}
-			switch op {
-			case "resolve":
-				return marshal(map[string]any{"found": true, "path": "/bin/agy", "fingerprint": "fp-act", "platform": "darwin"})
-			case "spawn":
-				var req pluginsdk.ProcessSpawnRequest
-				_ = json.Unmarshal(raw, &req)
-				id := fmt.Sprintf("pa-%d", seq.Add(1))
-				mu.Lock()
-				bufs[id] = &bytes.Buffer{}
-				if req.TempDir && req.CWDMode == "isolated-empty" {
-					oneshotCWDs = append(oneshotCWDs, req.CWDMode)
-				}
-				mu.Unlock()
-				if len(req.Args) == 1 && req.Args[0] == "--version" {
-					go func() {
-						_ = h.EmitProcessStdioEvent(pluginapi.ProcessStdioEvent{ProcID: id, Kind: "stdout", DataBase64: base64.StdEncoding.EncodeToString([]byte("agy 1.5.25\n"))})
-						_ = h.EmitProcessStdioEvent(pluginapi.ProcessStdioEvent{ProcID: id, Kind: "exit", ExitCode: 0})
-					}()
-				}
-				return marshal(pluginsdk.ProcessSpawnResult{ProcID: id, PID: int(seq.Load()), ResolvedCWD: "/tmp/iso"})
-			case "write":
-				var req struct {
-					ProcID     string `json:"procId"`
-					DataBase64 string `json:"dataBase64"`
-				}
-				_ = json.Unmarshal(raw, &req)
-				data, _ := base64.StdEncoding.DecodeString(req.DataBase64)
-				mu.Lock()
-				buf := bufs[req.ProcID]
-				buf.Write(data)
-				var lines [][]byte
-				for {
-					idx := bytes.IndexByte(buf.Bytes(), '\n')
-					if idx < 0 {
-						break
-					}
-					lines = append(lines, append([]byte(nil), buf.Bytes()[:idx]...))
-					buf.Next(idx + 1)
-				}
-				mu.Unlock()
-				for _, line := range lines {
-					var msg map[string]any
-					if json.Unmarshal(line, &msg) != nil {
-						continue
-					}
-					rid := msg["id"]
-					switch msg["method"] {
-					case "initialize":
-						go emit(req.ProcID, map[string]any{
-							"jsonrpc": "2.0", "id": rid,
-							"result": map[string]any{
-								"protocolVersion": 1,
-								"agentCapabilities": map[string]any{
-									"sessionCapabilities": map[string]any{"resume": map[string]any{}, "fork": map[string]any{}},
-								},
-							},
-						})
-					case "session/new":
-						go emit(req.ProcID, map[string]any{"jsonrpc": "2.0", "id": rid, "result": map[string]any{"sessionId": "nat-main-1"}})
-					case "session/fork":
-						go emit(req.ProcID, map[string]any{"jsonrpc": "2.0", "id": rid, "result": map[string]any{"sessionId": "nat-fork-2"}})
-					case "session/prompt":
-						go func(rpcID any) {
-							emit(req.ProcID, map[string]any{
-								"jsonrpc": "2.0", "method": "session/update",
-								"params": map[string]any{
-									"sessionId": "nat-main-1",
-									"update":    map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]any{"text": "oneshot reply"}},
-								},
-							})
-							emit(req.ProcID, map[string]any{
-								"jsonrpc": "2.0", "id": rpcID,
-								"result": map[string]any{
-									"stopReason": "end_turn",
-									"usage":      map[string]any{"inputTokens": 42, "outputTokens": 11},
-								},
-							})
-						}(rid)
-					}
-				}
-				return marshal(pluginsdk.ProcessWriteResult{BytesWritten: len(data)})
-			case "kill":
-				return marshal(pluginsdk.ProcessKillResult{OK: true, Exited: true})
-			default:
-				return marshal(map[string]any{"ok": true})
-			}
-		}),
 	)
 
 	// 1. action="oneshot"：隔离临时目录运行、流式文本、透传真实 Usage、绝不写 session_store。
 	oneRes, oneEvs, err := h.RunEngineTurn(pluginapi.EngineTurnRequest{
-		EngineID:  antigravity.EngineID,
-		SessionID: "sess-oneshot",
-		TurnID:    "turn-oneshot",
-		Action:    "oneshot",
-		Text:      "Summarize in one sentence",
+		EngineID: antigravity.EngineID, SessionID: "sess-oneshot", TurnID: "turn-oneshot", Action: "oneshot", Text: "Summarize in one sentence",
 	})
-	if err != nil || oneRes.StopReason != "done" || oneRes.Text != "oneshot reply" {
+	if err != nil || oneRes.StopReason != "done" || oneRes.Text != "oneshot reply" || oneRes.InputTokens != 42 || oneRes.OutputTokens != 11 {
 		t.Fatalf("action=oneshot failed: err=%v res=%+v", err, oneRes)
-	}
-	if oneRes.InputTokens != 42 || oneRes.OutputTokens != 11 {
-		t.Fatalf("expected oneshot real usage 42/11, got %+v", oneRes)
 	}
 	if _, persisted := h.SessionStoreValue("sess-oneshot", SessionKeyACPSession); persisted {
 		t.Fatal("action=oneshot must NOT persist session_store state")
@@ -796,18 +486,15 @@ func TestActionOneshotForkRevertUnsupportedAndStateSync(t *testing.T) {
 		t.Fatalf("expected streamed text event for action=oneshot, got %+v", oneEvs)
 	}
 	mu.Lock()
-	if len(oneshotCWDs) == 0 {
+	if len(oneshotDirs) == 0 {
 		mu.Unlock()
-		t.Fatal("expected action=oneshot to spawn with isolated tempDir placeholder")
+		t.Fatal("expected action=oneshot to spawn with isolated tempDir")
 	}
 	mu.Unlock()
 
 	// 2. action="revert"：明确返回 pluginapi.CodeUnsupported。
 	_, _, revErr := h.RunEngineTurn(pluginapi.EngineTurnRequest{
-		EngineID:  antigravity.EngineID,
-		SessionID: "sess-main",
-		TurnID:    "turn-revert",
-		Action:    "revert",
+		EngineID: antigravity.EngineID, SessionID: "sess-main", TurnID: "turn-revert", Action: "revert",
 	})
 	var perr *pluginapi.Error
 	if !errors.As(revErr, &perr) || perr.Code != pluginapi.CodeUnsupported {
@@ -816,23 +503,14 @@ func TestActionOneshotForkRevertUnsupportedAndStateSync(t *testing.T) {
 
 	// 3. 标准回合 + action="fork" 通过 engine.turn_start 路由落地分叉并绑定目标会话。
 	mainRes, _, err := h.RunEngineTurn(pluginapi.EngineTurnRequest{
-		EngineID:  antigravity.EngineID,
-		SessionID: "sess-main",
-		TurnID:    "turn-main-1",
-		CWD:       workDir,
-		Text:      "hello main",
+		EngineID: antigravity.EngineID, SessionID: "sess-main", TurnID: "turn-main-1", CWD: workDir, Text: "hello main",
 	})
 	if err != nil || mainRes.StopReason != "done" {
 		t.Fatalf("main turn failed: err=%v res=%+v", err, mainRes)
 	}
 	forkRes, _, err := h.RunEngineTurn(pluginapi.EngineTurnRequest{
-		EngineID:        antigravity.EngineID,
-		SessionID:       "sess-forked",
-		SourceSessionID: "sess-main",
-		TurnID:          "turn-fork-1",
-		Action:          "fork",
-		CWD:             workDir,
-		KeepTurns:       1,
+		EngineID: antigravity.EngineID, SessionID: "sess-forked", SourceSessionID: "sess-main",
+		TurnID: "turn-fork-1", Action: "fork", CWD: workDir, KeepTurns: 1,
 	})
 	if err != nil || forkRes.StopReason != "done" {
 		t.Fatalf("action=fork failed: err=%v res=%+v", err, forkRes)
@@ -843,18 +521,16 @@ func TestActionOneshotForkRevertUnsupportedAndStateSync(t *testing.T) {
 	}
 
 	// 4. state.sync(scope=sessionStore) 必须清理内存会话绑定缓存。
-	if _, cached := plug.sessionStore.Cached("sess-forked"); !cached {
+	if _, cached := plug.sessionStoreFor(antigravity.EngineID).Cached("sess-forked"); !cached {
 		t.Fatal("expected sess-forked cached in sessionStore before state.sync")
 	}
 	if err := h.EmitStateSync(pluginapi.StateSyncBody{
-		Scope:     "sessionStore",
-		SessionID: "sess-forked",
-		Data:      json.RawMessage(`{"key":"acp_session","found":false}`),
+		Scope: "sessionStore", SessionID: "sess-forked", Data: json.RawMessage(`{"key":"acp_session","found":false}`),
 	}); err != nil {
 		t.Fatalf("EmitStateSync: %v", err)
 	}
 	waitCondition(t, 2*time.Second, func() bool {
-		_, cached := plug.sessionStore.Cached("sess-forked")
+		_, cached := plug.sessionStoreFor(antigravity.EngineID).Cached("sess-forked")
 		return !cached
 	}, "state.sync(scope=sessionStore) evicted cached session binding")
 }

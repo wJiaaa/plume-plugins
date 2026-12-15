@@ -1,22 +1,17 @@
 package plugin
 
 import (
-	"context"
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
-	"github.com/wJiaaa/plume-plugins/pkg/enginekit"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.pi/internal/bridge"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.pi/internal/engine"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.pi/internal/host"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.pi/internal/protocol"
 	"github.com/wJiaaa/plume/pkg/pluginapi"
-	"github.com/wJiaaa/plume/pkg/pluginsdk"
 	"github.com/wJiaaa/plume/pkg/pluginsdk/plugintest"
 	"github.com/wJiaaa/plume/pkg/uischema"
 )
@@ -104,215 +99,13 @@ func TestNativeSettingsDocumentWithPackagesAndPendingConfirmValid(t *testing.T) 
 	}
 }
 
-type tier2FakePiStdio struct {
-	mu          sync.Mutex
-	nextProc    int
-	handlers    map[string]func(pluginapi.ProcessStdioEvent)
-	packages    []string
-	spawnedCmds [][]string
-	emitExtUI   bool
-}
-
-func newTier2FakePiStdio() *tier2FakePiStdio {
-	return &tier2FakePiStdio{
-		handlers: make(map[string]func(pluginapi.ProcessStdioEvent)),
-		packages: []string{"npm:@acme/existing"},
-	}
-}
-
-func (f *tier2FakePiStdio) Resolve(context.Context, pluginsdk.ProcessResolveRequest) (enginekit.ResolveResult, error) {
-	return enginekit.ResolveResult{Found: true, Path: "/usr/local/bin/pi", Fingerprint: "fp-tier2"}, nil
-}
-
-func (f *tier2FakePiStdio) Spawn(_ context.Context, req pluginsdk.ProcessSpawnRequest) (pluginsdk.ProcessSpawnResult, error) {
-	f.mu.Lock()
-	f.nextProc++
-	pid := fmt.Sprintf("t2p-%d", f.nextProc)
-	f.spawnedCmds = append(f.spawnedCmds, append([]string(nil), req.Args...))
-	f.mu.Unlock()
-	return pluginsdk.ProcessSpawnResult{ProcID: pid, PID: 5000 + f.nextProc, ResolvedCWD: req.CWD}, nil
-}
-
-func (f *tier2FakePiStdio) OnEvent(procID string, fn func(pluginapi.ProcessStdioEvent)) func() {
-	f.mu.Lock()
-	f.handlers[procID] = fn
-	var args []string
-	if len(f.spawnedCmds) > 0 {
-		args = f.spawnedCmds[len(f.spawnedCmds)-1]
-	}
-	f.mu.Unlock()
-
-	if len(args) > 0 {
-		switch args[0] {
-		case "--version":
-			go func() {
-				f.emitStdout(procID, "1.8.0\n")
-				f.emit(pluginapi.ProcessStdioEvent{ProcID: procID, Kind: "exit", ExitCode: 0})
-			}()
-		case "list":
-			go func() {
-				f.mu.Lock()
-				listCopy := append([]string(nil), f.packages...)
-				f.mu.Unlock()
-				var sb strings.Builder
-				sb.WriteString("User packages:\n")
-				if len(listCopy) == 0 {
-					sb.WriteString("  None\n")
-				} else {
-					for _, src := range listCopy {
-						sb.WriteString("  " + src + "\n")
-						sb.WriteString("    /home/.pi/agent/packages/" + src + "\n")
-					}
-				}
-				f.emitStdout(procID, sb.String())
-				f.emit(pluginapi.ProcessStdioEvent{ProcID: procID, Kind: "exit", ExitCode: 0})
-			}()
-		case "install":
-			go func() {
-				if len(args) >= 2 {
-					f.mu.Lock()
-					f.packages = append(f.packages, args[1])
-					f.mu.Unlock()
-				}
-				f.emitStdout(procID, "Installed\n")
-				f.emit(pluginapi.ProcessStdioEvent{ProcID: procID, Kind: "exit", ExitCode: 0})
-			}()
-		case "remove":
-			go func() {
-				if len(args) >= 2 {
-					f.mu.Lock()
-					filtered := f.packages[:0]
-					for _, src := range f.packages {
-						if src != args[1] {
-							filtered = append(filtered, src)
-						}
-					}
-					f.packages = filtered
-					f.mu.Unlock()
-				}
-				f.emitStdout(procID, "Removed\n")
-				f.emit(pluginapi.ProcessStdioEvent{ProcID: procID, Kind: "exit", ExitCode: 0})
-			}()
-		case "update":
-			go func() {
-				f.emitStdout(procID, "Updated all\n")
-				f.emit(pluginapi.ProcessStdioEvent{ProcID: procID, Kind: "exit", ExitCode: 0})
-			}()
-		}
-	}
-
-	return func() {
-		f.mu.Lock()
-		delete(f.handlers, procID)
-		f.mu.Unlock()
-	}
-}
-
-func (f *tier2FakePiStdio) Write(_ context.Context, procID string, data []byte) (pluginsdk.ProcessWriteResult, error) {
-	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
-		if strings.TrimSpace(line) == "" {
-			continue
-		}
-		var msg map[string]any
-		if json.Unmarshal([]byte(line), &msg) != nil {
-			continue
-		}
-		go f.replyRPC(procID, msg)
-	}
-	return pluginsdk.ProcessWriteResult{BytesWritten: len(data)}, nil
-}
-func (f *tier2FakePiStdio) CloseStdin(context.Context, string) error { return nil }
-func (f *tier2FakePiStdio) Kill(_ context.Context, procID string, _ bool) (pluginsdk.ProcessKillResult, error) {
-	f.emit(pluginapi.ProcessStdioEvent{ProcID: procID, Kind: "exit", ExitCode: 0})
-	return pluginsdk.ProcessKillResult{OK: true, Exited: true}, nil
-}
-func (f *tier2FakePiStdio) emit(ev pluginapi.ProcessStdioEvent) {
-	f.mu.Lock()
-	h := f.handlers[ev.ProcID]
-	f.mu.Unlock()
-	if h != nil {
-		h(ev)
-	}
-}
-func (f *tier2FakePiStdio) emitStdout(procID, s string) {
-	f.emit(pluginapi.ProcessStdioEvent{
-		ProcID:     procID,
-		Kind:       "stdout",
-		DataBase64: base64.StdEncoding.EncodeToString([]byte(s)),
-	})
-}
-func (f *tier2FakePiStdio) sendJSON(procID string, v any) {
-	raw, _ := json.Marshal(v)
-	f.emitStdout(procID, string(raw)+"\n")
-}
-
-func (f *tier2FakePiStdio) replyRPC(procID string, msg map[string]any) {
-	typ, _ := msg["type"].(string)
-	id, _ := msg["id"].(string)
-	okResp := func(data any) {
-		f.sendJSON(procID, map[string]any{"id": id, "type": "response", "command": typ, "success": true, "data": data})
-	}
-	switch typ {
-	case protocol.CmdGetState:
-		okResp(map[string]any{"sessionId": "pi-s1", "sessionFile": "/tmp/pi-s1.jsonl"})
-	case protocol.CmdSetModel, protocol.CmdSetThinkingLevel:
-		okResp(map[string]any{})
-	case protocol.CmdGetSessionStats:
-		okResp(map[string]any{})
-	case protocol.CmdGetForkMessages:
-		okResp(map[string]any{"messages": []any{}})
-	case protocol.CmdPrompt:
-		text, _ := msg["message"].(string)
-		if strings.HasPrefix(text, "/__plume_sync ") {
-			rawJSON, _ := base64.StdEncoding.DecodeString(strings.TrimSpace(strings.TrimPrefix(text, "/__plume_sync ")))
-			var sp bridge.SyncPayload
-			_ = json.Unmarshal(rawJSON, &sp)
-			ack, _ := json.Marshal(bridge.Ack{Op: "sync", ReqID: sp.ReqID, OK: true, MCPSupported: true})
-			f.sendJSON(procID, map[string]any{
-				"type": "extension_ui_request", "id": "ack-1", "method": "setStatus",
-				"statusKey": bridge.StatusAckKey, "statusText": string(ack),
-			})
-			okResp(map[string]any{"disposition": "handled"})
-			return
-		}
-		okResp(map[string]any{"disposition": "started"})
-		f.sendJSON(procID, map[string]any{"type": "turn_start"})
-		if f.emitExtUI {
-			f.sendJSON(procID, map[string]any{
-				"type": "extension_ui_request", "id": "st-user", "method": "setStatus",
-				"statusKey": "git-guard", "statusText": "clean",
-			})
-			f.sendJSON(procID, map[string]any{
-				"type": "extension_ui_request", "id": "wd-user", "method": "setWidget",
-				"widgetKey": "subagents", "widgetLines": []string{"researcher: done", "reviewer: idle"},
-				"widgetPlacement": "aboveEditor",
-			})
-		}
-		f.sendJSON(procID, map[string]any{"type": "message_start", "message": map[string]any{"role": "assistant"}})
-		f.sendJSON(procID, map[string]any{"type": "message_update", "assistantMessageEvent": map[string]any{"type": "text_delta", "contentIndex": 0, "delta": "ok"}})
-		f.sendJSON(procID, map[string]any{"type": "message_end", "message": map[string]any{"role": "assistant"}})
-		f.sendJSON(procID, map[string]any{"type": "agent_settled", "aborted": false})
-	}
-}
-
-func (f *tier2FakePiStdio) countCmd(subcmd string) int {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	n := 0
-	for _, args := range f.spawnedCmds {
-		if len(args) > 0 && args[0] == subcmd {
-			n++
-		}
-	}
-	return n
-}
-
 func TestExtensionStatusWidgetSessionScopedAndHookCleanup(t *testing.T) {
-	fake := newTier2FakePiStdio()
+	fake := newPluginFakePiRuntime("npm:@acme/existing")
 	fake.emitExtUI = true
 	zero := time.Duration(0)
 	p, err := New(Options{
-		ProcessStdio:       fake,
+		Spawn:              fake.Spawn,
+		ResolveBinary:      fake.ResolveBinary,
 		BridgeDir:          t.TempDir(),
 		DisableIdleTimeout: true,
 		ExtUIDebounce:      &zero,
@@ -416,10 +209,11 @@ func makeActionPayload(t *testing.T, actionID string, values map[string]any) jso
 }
 
 func TestExtUIStateManagerLRUEvictionCapsQuota(t *testing.T) {
-	fake := newTier2FakePiStdio()
+	fake := newPluginFakePiRuntime("npm:@acme/existing")
 	zero := time.Duration(0)
 	p, err := New(Options{
-		ProcessStdio:       fake,
+		Spawn:              fake.Spawn,
+		ResolveBinary:      fake.ResolveBinary,
 		BridgeDir:          t.TempDir(),
 		DisableIdleTimeout: true,
 		ExtUIDebounce:      &zero,
@@ -430,7 +224,6 @@ func TestExtUIStateManagerLRUEvictionCapsQuota(t *testing.T) {
 	defer p.Shutdown("test_done")
 
 	h := plugintest.New(t, p.Server())
-	// 挂载一下以绑定 Host，并等后台初始化完成避免关闭时打印多余警告。
 	if err := h.MountUI(pluginapi.UIMountRequest{
 		Kind:      pluginapi.UISlotKind(uischema.SlotNativeSettings),
 		SlotID:    NativeSettingsID,
@@ -463,10 +256,11 @@ func TestExtUIStateManagerLRUEvictionCapsQuota(t *testing.T) {
 }
 
 func TestSettingsPackagesTwoStepInstallRemoveAndUpdate(t *testing.T) {
-	fake := newTier2FakePiStdio()
+	fake := newPluginFakePiRuntime("npm:@acme/existing")
 	zero := time.Duration(0)
 	p, err := New(Options{
-		ProcessStdio:       fake,
+		Spawn:              fake.Spawn,
+		ResolveBinary:      fake.ResolveBinary,
 		BridgeDir:          t.TempDir(),
 		DisableIdleTimeout: true,
 		ExtUIDebounce:      &zero,
@@ -485,7 +279,6 @@ func TestSettingsPackagesTwoStepInstallRemoveAndUpdate(t *testing.T) {
 		t.Fatalf("MountUI: %v", err)
 	}
 
-	// 挂载后应自动探测 CLI 并加载初始包列表。
 	waitUntil(t, 2*time.Second, "initial package list rendered in settings", func() bool {
 		pubs := h.PublishedUIs()
 		if len(pubs) == 0 {

@@ -14,7 +14,6 @@ import (
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.codex/internal/policy"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.codex/internal/protocol"
 	"github.com/wJiaaa/plume/pkg/pluginapi"
-	"github.com/wJiaaa/plume/pkg/pluginsdk"
 )
 
 type stubMediaReader struct {
@@ -89,10 +88,7 @@ func TestCodexHostContextMCPBriefingResetAndMediaRW(t *testing.T) {
 		return json.RawMessage(`{}`), nil
 	}
 
-	disc := NewDiscoveryService(DiscoveryOptions{
-		ProcessStdio: &stubDiscoveryStdio{found: true, path: "/usr/bin/codex", fp: "fp-1", ver: "0.174.0"},
-		Host:         sh,
-	})
+	disc := newTestDiscovery(&stubDiscoveryRuntime{found: true, path: "/usr/bin/codex", fp: "fp-1", ver: "0.174.0"}, sh, nil)
 	coord := NewSessionCoordinator(SessionOptions{Host: sh, Discovery: disc})
 	sessStore := newMemKV()
 	reader := &stubMediaReader{data: []byte{0x89, 0x50, 0x4e, 0x47}, mime: "image/png"}
@@ -270,10 +266,7 @@ func TestCodexCompactTitleActionsAndSkillsList(t *testing.T) {
 		return json.RawMessage(`{}`), nil
 	}
 
-	disc := NewDiscoveryService(DiscoveryOptions{
-		ProcessStdio: &stubDiscoveryStdio{found: true, path: "/usr/bin/codex", fp: "fp-1", ver: "0.174.0"},
-		Host:         sh,
-	})
+	disc := newTestDiscovery(&stubDiscoveryRuntime{found: true, path: "/usr/bin/codex", fp: "fp-1", ver: "0.174.0"}, sh, nil)
 	coord := NewSessionCoordinator(SessionOptions{Host: sh, Discovery: disc})
 
 	// 1. skills/list 转斜杠命令。
@@ -377,10 +370,7 @@ func TestPoisonedEncryptedThreadAutoRecoversOnNextTurn(t *testing.T) {
 		return json.RawMessage(`{}`), nil
 	}
 
-	disc := NewDiscoveryService(DiscoveryOptions{
-		ProcessStdio: &stubDiscoveryStdio{found: true, path: "/usr/bin/codex", fp: "fp-1", ver: "0.174.0"},
-		Host:         sh,
-	})
+	disc := newTestDiscovery(&stubDiscoveryRuntime{found: true, path: "/usr/bin/codex", fp: "fp-1", ver: "0.174.0"}, sh, nil)
 	coord := NewSessionCoordinator(SessionOptions{Host: sh, Discovery: disc})
 	sessStore := newMemKV()
 
@@ -411,9 +401,8 @@ func TestPoisonedEncryptedThreadAutoRecoversOnNextTurn(t *testing.T) {
 	}
 }
 
-// 编译期守卫：确保 policy/pluginsdk 接口满足预期。
+// 编译期守卫：确保 policy 接口满足预期。
 var (
 	_ policy.TurnActor = (*fakeTurnRun)(nil)
 	_                  = time.Second
-	_                  = pluginsdk.ProcessResolveRequest{}
 )

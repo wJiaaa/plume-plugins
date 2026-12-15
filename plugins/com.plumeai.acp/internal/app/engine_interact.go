@@ -1,14 +1,17 @@
 // engine_interact.go 实现回合内反向交互桥接：
-// 统一委托 acpkit.BridgePermission 与 acpkit.BridgeElicitation 桥接审批卡与表单提问卡，并处理 plan 更新。
+// 统一委托 acpkit.BridgePermission 与 acpkit.BridgeElicitation 桥接宿主审批卡、表单征询与 Qwen user_question，
+// 并接入 acpkit.ExtractPlanUpdate（items/markdown/file 与严格 5 态稳定 ID todo_write）。
 package app
 
 import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 
 	"github.com/wJiaaa/plume-plugins/pkg/acpkit"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/antigravity"
+	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/presets"
 	"github.com/wJiaaa/plume/pkg/pluginapi"
 )
 
@@ -52,12 +55,18 @@ func (s *turnStreamState) handlePermission(ctx context.Context, req acpkit.Permi
 	ictx, cleanup := s.interactionContext(ctx)
 	defer cleanup()
 
-	evalCtx := s.evalCtx
-	evalCtx.Evaluate = antigravity.EvaluatePermission
-	evalCtx.WarningText = func(r acpkit.PermissionRequest) string {
+	bridgeCtx := s.approvalCtx
+	bridgeCtx.Dialect = s.preset.Dialect
+	bridgeCtx.Tracker = s.tracker
+	bridgeCtx.IsUnreadableToolCall = s.isOversizedToolCall
+	bridgeCtx.WarningText = func(r acpkit.PermissionRequest) string {
 		return antigravity.RedactVerificationTokens(antigravity.ExtractSecurityWarningText(r))
 	}
-	out := acpkit.BridgePermission(ictx, s.run, req, evalCtx)
+	if s.preset.ID == presets.EngineQwen {
+		bridgeCtx.CustomInteractionHandler = presets.HandleQwenUserQuestion
+	}
+
+	out := acpkit.BridgePermission(ictx, s.run, req, bridgeCtx)
 	if s.isTurnCancelled() {
 		return acpkit.PermissionOutcome{Outcome: "cancelled"}
 	}
@@ -79,6 +88,31 @@ func (s *turnStreamState) handleElicitation(ctx context.Context, req acpkit.Elic
 }
 
 func (s *turnStreamState) handlePlanUpdate(upd acpkit.RawSessionUpdate, removed bool) {
+	if plan, ok := acpkit.ExtractPlanUpdate(upd); ok {
+		if plan.Removed || removed {
+			s.emitPlanTodoCard([]map[string]any{})
+			return
+		}
+		if len(plan.Entries) > 0 {
+			if todos := antigravity.ConvertPlanEntriesToTodos(plan.Entries); len(todos) > 0 {
+				s.emitPlanTodoCard(todos)
+				return
+			}
+		}
+		switch strings.ToLower(strings.TrimSpace(plan.Type)) {
+		case "markdown":
+			if content := strings.TrimSpace(plan.Content); content != "" {
+				s.emit(pluginapi.EngineTurnEvent{Kind: "warning", Text: content})
+				return
+			}
+		case "file":
+			if uri := strings.TrimSpace(plan.URI); uri != "" {
+				s.emit(pluginapi.EngineTurnEvent{Kind: "warning", Text: "Plan file: " + antigravity.NormalizeFileURIPath(uri)})
+				return
+			}
+		}
+	}
+
 	var todos []map[string]any
 	if removed {
 		todos = []map[string]any{}
@@ -95,6 +129,10 @@ func (s *turnStreamState) handlePlanUpdate(upd acpkit.RawSessionUpdate, removed 
 			return
 		}
 	}
+	s.emitPlanTodoCard(todos)
+}
+
+func (s *turnStreamState) emitPlanTodoCard(todos []map[string]any) {
 	s.mu.Lock()
 	s.planSeq++
 	callID := fmt.Sprintf("plan-%d", s.planSeq)

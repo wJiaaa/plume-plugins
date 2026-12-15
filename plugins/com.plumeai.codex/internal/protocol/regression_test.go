@@ -1,131 +1,108 @@
-// regression_test.go 覆盖 P0-5、P1-10 与 P2 协议传输层修复的定向回归测试。
+// regression_test.go 覆盖 P0-5、P1-10 与 P2 协议传输层原生管道修复的定向回归测试。
 package protocol
 
 import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
-
-	"github.com/wJiaaa/plume/pkg/pluginapi"
-	"github.com/wJiaaa/plume/pkg/pluginsdk"
 )
 
-type chunkFailStdio struct {
-	*fakeStdio
-	failOnWrite int32
-	writeCalls  atomic.Int32
-	writeGate   chan struct{}
-	onEventHook func(procID string, fn func(pluginapi.ProcessStdioEvent))
+type gatedFailWriter struct {
+	gate        chan struct{}
+	partialFail bool
+	closed      bool
+	mu          sync.Mutex
 }
 
-func (c *chunkFailStdio) Write(ctx context.Context, procID string, data []byte) (pluginsdk.ProcessWriteResult, error) {
-	n := c.writeCalls.Add(1)
-	if c.writeGate != nil {
-		select {
-		case <-c.writeGate:
-		case <-ctx.Done():
-			return pluginsdk.ProcessWriteResult{}, ctx.Err()
+func (w *gatedFailWriter) Write(p []byte) (int, error) {
+	if w.gate != nil {
+		<-w.gate
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed {
+		return 0, io.ErrClosedPipe
+	}
+	if w.partialFail {
+		if len(p) > 4 {
+			return 4, errors.New("broken pipe mid-frame")
 		}
+		return 0, errors.New("broken pipe")
 	}
-	if c.failOnWrite > 0 && n == c.failOnWrite {
-		return pluginsdk.ProcessWriteResult{}, errors.New("broken pipe on second chunk")
-	}
-	return c.fakeStdio.Write(ctx, procID, data)
+	return len(p), nil
 }
 
-func (c *chunkFailStdio) OnEvent(procID string, fn func(pluginapi.ProcessStdioEvent)) func() {
-	unsub := c.fakeStdio.OnEvent(procID, fn)
-	if c.onEventHook != nil {
-		c.onEventHook(procID, fn)
-	}
-	return unsub
+func (w *gatedFailWriter) Close() error {
+	w.mu.Lock()
+	w.closed = true
+	w.mu.Unlock()
+	return nil
 }
 
 func TestAsyncServerResponseErrorDoesNotBlockReader(t *testing.T) {
 	gate := make(chan struct{})
-	stdio := &chunkFailStdio{fakeStdio: newFakeStdio(), writeGate: gate}
-	client := NewClient(ClientOptions{
-		ProcessStdio: stdio,
-		ProcID:       "p-async",
-		MaxLineBytes: 128,
-		// OnServerRequest 为 nil，触发 sendServerResponseError。
-	})
+	proc := newFakePipeProcess(nil)
+	proc.stdinW = &gatedFailWriter{gate: gate}
 	defer func() {
 		close(gate)
-		client.Close(nil)
+		proc.finish(nil)
 	}()
 
-	done := make(chan struct{})
-	go func() {
-		stdio.emitStdoutBytes("p-async", []byte(`{"id":"r1","method":"unknown/req"}`+"\n"))
-		oversized := `{"id":"r2","method":"item/commandExecution/requestApproval","params":{"blob":"` + strings.Repeat("a", 300) + `"}}` + "\n"
-		stdio.emitStdoutBytes("p-async", []byte(oversized))
-		close(done)
-	}()
-
-	select {
-	case <-done:
-	case <-time.After(1 * time.Second):
-		t.Fatal("sendServerResponseError blocked stdio reader callback")
-	}
-}
-
-func TestPartialChunkWriteFailureClosesClient(t *testing.T) {
-	stdio := &chunkFailStdio{fakeStdio: newFakeStdio(), failOnWrite: 2}
-	client := NewClient(ClientOptions{ProcessStdio: stdio, ProcID: "p-chunk"})
-	defer client.Close(nil)
-
-	bigPayload := map[string]any{"blob": strings.Repeat("x", pluginapi.MaxStdioChunkBytes+1024)}
-	_, err := client.Request(context.Background(), "big/write", bigPayload, 2*time.Second)
-	if err == nil {
-		t.Fatal("expected error on second chunk write failure")
-	}
-	if !client.IsClosed() {
-		t.Fatal("expected client to close immediately after partial chunk write failure")
-	}
-}
-
-func TestInitialEventsOrderingAndEOFOversizedFlushAndSignalExit(t *testing.T) {
-	var order []string
-	var orderMu sync.Mutex
-	stdio := &chunkFailStdio{fakeStdio: newFakeStdio()}
-	stdio.onEventHook = func(procID string, fn func(pluginapi.ProcessStdioEvent)) {
-		// 模拟注册 OnEvent 时同步到达的实时事件，绝不可插队到 InitialEvents 之前。
-		fn(pluginapi.ProcessStdioEvent{ProcID: procID, Kind: "stdout", Text: `{"method":"step","params":{"seq":2}}` + "\n"})
-	}
-
+	notifCh := make(chan string, 1)
 	client := NewClient(ClientOptions{
-		ProcessStdio: stdio,
-		ProcID:       "p-order",
-		InitialEvents: []pluginapi.ProcessStdioEvent{
-			{ProcID: "p-order", Kind: "stdout", Text: `{"method":"step","params":{"seq":1}}` + "\n"},
-		},
-		OnNotification: func(method string, params map[string]any) {
-			orderMu.Lock()
-			order = append(order, method+":"+string(mustMarshal(params["seq"])))
-			orderMu.Unlock()
+		Process:      proc,
+		MaxLineBytes: 128,
+		// OnServerRequest 为 nil，触发异步 sendServerResponseError。
+		OnNotification: func(method string, _ map[string]any) {
+			notifCh <- method
 		},
 	})
 	defer client.Close(nil)
 
-	orderMu.Lock()
-	gotOrder := append([]string(nil), order...)
-	orderMu.Unlock()
-	if len(gotOrder) != 2 || gotOrder[0] != "step:1" || gotOrder[1] != "step:2" {
-		t.Fatalf("expected [step:1 step:2], got %v", gotOrder)
-	}
+	proc.writeStdout([]byte(`{"id":"r1","method":"unknown/req"}` + "\n"))
+	oversized := `{"id":"r2","method":"item/commandExecution/requestApproval","params":{"blob":"` + strings.Repeat("a", 300) + `"}}` + "\n"
+	proc.writeStdout([]byte(oversized))
+	proc.writeStdout([]byte(`{"method":"after/error","params":{}}` + "\n"))
 
-	// 验证无尾部换行符的超限行在 exit 时仍刷出，且带 signal 退出时 HasExitCode=false。
+	select {
+	case m := <-notifCh:
+		if m != "after/error" {
+			t.Fatalf("expected after/error notification, got %q", m)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatal("sendServerResponseError blocked native stdout reader loop")
+	}
+}
+
+func TestPartialWriteFailureClosesClient(t *testing.T) {
+	proc := newFakePipeProcess(nil)
+	proc.stdinW = &gatedFailWriter{partialFail: true}
+	defer proc.finish(nil)
+
+	client := NewClient(ClientOptions{Process: proc})
+	defer client.Close(nil)
+
+	_, err := client.Request(context.Background(), "big/write", map[string]any{"blob": strings.Repeat("x", 1024)}, 2*time.Second)
+	if err == nil {
+		t.Fatal("expected error on partial stdin write failure")
+	}
+	if !client.IsClosed() {
+		t.Fatal("expected client to close immediately after partial write failure")
+	}
+}
+
+func TestEOFOversizedFlushAndSignalExit(t *testing.T) {
+	// 验证无尾部换行符的超限行在进程退出时仍刷出，且带 signal 退出时 HasExitCode=false。
+	proc := newFakePipeProcess(nil)
 	oversizedCh := make(chan OversizedNotification, 1)
 	exitCh := make(chan *ProcessExitError, 1)
 	c2 := NewClient(ClientOptions{
-		ProcessStdio:            stdio,
-		ProcID:                  "p-eof",
+		Process:                 proc,
 		MaxLineBytes:            128,
 		OnOversizedNotification: func(ev OversizedNotification) { oversizedCh <- ev },
 		OnExit:                  func(err *ProcessExitError) { exitCh <- err },
@@ -133,8 +110,8 @@ func TestInitialEventsOrderingAndEOFOversizedFlushAndSignalExit(t *testing.T) {
 	defer c2.Close(nil)
 
 	noNewline := `{"method":"turn/completed","params":{"threadId":"t1","turn":{"id":"turn-eof","status":"failed","error":{"message":"boom","codexErrorInfo":"rateLimitExceeded"},"blob":"` + strings.Repeat("z", 300) + `"}}}`
-	stdio.emitStdoutBytes("p-eof", []byte(noNewline))
-	stdio.emit(pluginapi.ProcessStdioEvent{ProcID: "p-eof", Kind: "exit", ExitCode: 0, Signal: "SIGTERM"})
+	proc.writeStdout([]byte(noNewline))
+	proc.finish(fakeExitError{code: -1, signal: "SIGTERM"})
 
 	select {
 	case ev := <-oversizedCh:

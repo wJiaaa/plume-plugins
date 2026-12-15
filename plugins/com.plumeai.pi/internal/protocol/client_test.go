@@ -1,95 +1,118 @@
 package protocol
 
 import (
+	"bufio"
 	"context"
-	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"io"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/wJiaaa/plume-plugins/pkg/enginekit"
-	"github.com/wJiaaa/plume/pkg/pluginapi"
-	"github.com/wJiaaa/plume/pkg/pluginsdk"
 )
 
-type fakeBridge struct {
-	mu       sync.Mutex
-	handlers map[string]func(pluginapi.ProcessStdioEvent)
-	written  [][]byte
-	onWrite  func(procID string, data []byte)
+type fakePipeProcess struct {
+	pid     int
+	stdinR  *io.PipeReader
+	stdinW  *io.PipeWriter
+	stdoutR *io.PipeReader
+	stdoutW *io.PipeWriter
+	stderrR *io.PipeReader
+	stderrW *io.PipeWriter
+
+	outMu    sync.Mutex
+	errMu    sync.Mutex
+	exitOnce sync.Once
+	exitDone chan struct{}
+	exitErr  error
 }
 
-func newFakeBridge() *fakeBridge {
-	return &fakeBridge{handlers: make(map[string]func(pluginapi.ProcessStdioEvent))}
+var _ enginekit.Process = (*fakePipeProcess)(nil)
+
+func newFakePipeProcess(pid int, onStdinLine func(line string)) *fakePipeProcess {
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	errR, errW := io.Pipe()
+	p := &fakePipeProcess{
+		pid:      pid,
+		stdinR:   inR,
+		stdinW:   inW,
+		stdoutR:  outR,
+		stdoutW:  outW,
+		stderrR:  errR,
+		stderrW:  errW,
+		exitDone: make(chan struct{}),
+	}
+	go func() {
+		sc := bufio.NewScanner(inR)
+		sc.Buffer(make([]byte, 4096), 1024*1024)
+		for sc.Scan() {
+			if onStdinLine != nil {
+				onStdinLine(sc.Text())
+			}
+		}
+	}()
+	return p
 }
 
-func (f *fakeBridge) Resolve(context.Context, pluginsdk.ProcessResolveRequest) (enginekit.ResolveResult, error) {
-	return enginekit.ResolveResult{Found: true, Path: "/usr/local/bin/pi"}, nil
+func (p *fakePipeProcess) Stdin() io.WriteCloser { return p.stdinW }
+func (p *fakePipeProcess) Stdout() io.ReadCloser { return p.stdoutR }
+func (p *fakePipeProcess) Stderr() io.ReadCloser { return p.stderrR }
+func (p *fakePipeProcess) PID() int              { return p.pid }
+func (p *fakePipeProcess) ResolvedCWD() string   { return "" }
+func (p *fakePipeProcess) TempDir() string       { return "" }
+func (p *fakePipeProcess) CloseStdin() error     { return p.stdinW.Close() }
+
+func (p *fakePipeProcess) Wait() error {
+	<-p.exitDone
+	return p.exitErr
 }
-func (f *fakeBridge) Spawn(context.Context, pluginsdk.ProcessSpawnRequest) (pluginsdk.ProcessSpawnResult, error) {
-	return pluginsdk.ProcessSpawnResult{ProcID: "proc-1", PID: 1001}, nil
+
+func (p *fakePipeProcess) Terminate(time.Duration) error {
+	p.finish(nil)
+	return nil
 }
-func (f *fakeBridge) Write(_ context.Context, procID string, data []byte) (pluginsdk.ProcessWriteResult, error) {
-	cp := append([]byte(nil), data...)
-	f.mu.Lock()
-	f.written = append(f.written, cp)
-	cb := f.onWrite
-	f.mu.Unlock()
-	if cb != nil {
-		cb(procID, cp)
-	}
-	return pluginsdk.ProcessWriteResult{BytesWritten: len(data)}, nil
+
+func (p *fakePipeProcess) Kill() error {
+	p.finish(nil)
+	return nil
 }
-func (f *fakeBridge) CloseStdin(context.Context, string) error { return nil }
-func (f *fakeBridge) Kill(context.Context, string, bool) (pluginsdk.ProcessKillResult, error) {
-	return pluginsdk.ProcessKillResult{OK: true, Exited: true}, nil
+
+func (p *fakePipeProcess) emitStdout(raw []byte) {
+	p.outMu.Lock()
+	defer p.outMu.Unlock()
+	_, _ = p.stdoutW.Write(raw)
 }
-func (f *fakeBridge) OnEvent(procID string, fn func(pluginapi.ProcessStdioEvent)) func() {
-	f.mu.Lock()
-	f.handlers[procID] = fn
-	f.mu.Unlock()
-	return func() {
-		f.mu.Lock()
-		delete(f.handlers, procID)
-		f.mu.Unlock()
-	}
+
+func (p *fakePipeProcess) emitStderr(raw []byte) {
+	p.errMu.Lock()
+	defer p.errMu.Unlock()
+	_, _ = p.stderrW.Write(raw)
 }
-func (f *fakeBridge) emitStdout(procID string, raw []byte) {
-	f.mu.Lock()
-	h := f.handlers[procID]
-	f.mu.Unlock()
-	if h != nil {
-		h(pluginapi.ProcessStdioEvent{
-			ProcID:     procID,
-			Kind:       "stdout",
-			DataBase64: base64.StdEncoding.EncodeToString(raw),
-		})
-	}
-}
-func (f *fakeBridge) emitEvent(ev pluginapi.ProcessStdioEvent) {
-	f.mu.Lock()
-	h := f.handlers[ev.ProcID]
-	f.mu.Unlock()
-	if h != nil {
-		h(ev)
-	}
+
+func (p *fakePipeProcess) finish(err error) {
+	p.exitOnce.Do(func() {
+		p.exitErr = err
+		_ = p.stdoutW.Close()
+		_ = p.stderrW.Close()
+		_ = p.stdinW.Close()
+		_ = p.stdinR.Close()
+		close(p.exitDone)
+	})
 }
 
 func TestClientStrictLFFramingPreservesUnicodeSeparators(t *testing.T) {
-	fb := newFakeBridge()
-	var (
-		mu     sync.Mutex
-		events []RawEvent
-	)
+	proc := newFakePipeProcess(1001, nil)
+	defer proc.finish(nil)
+
+	eventCh := make(chan RawEvent, 4)
 	client, err := NewClient(ClientOptions{
-		Bridge: fb,
-		ProcID: "proc-1",
+		Proc: proc,
 		OnEvent: func(ev RawEvent) {
-			mu.Lock()
-			events = append(events, ev)
-			mu.Unlock()
+			eventCh <- ev
 		},
 	})
 	if err != nil {
@@ -101,14 +124,18 @@ func TestClientStrictLFFramingPreservesUnicodeSeparators(t *testing.T) {
 	line1 := "{\"type\":\"message_update\",\"assistantMessageEvent\":{\"type\":\"text_delta\",\"delta\":\"a\u2028b\u2029c\"}}\r\n"
 	line2 := "{\"type\":\"agent_settled\",\"aborted\":false}\n"
 	combined := []byte(line1 + line2)
-	fb.emitStdout("proc-1", combined[:25])
-	fb.emitStdout("proc-1", combined[25:70])
-	fb.emitStdout("proc-1", combined[70:])
+	proc.emitStdout(combined[:25])
+	proc.emitStdout(combined[25:70])
+	proc.emitStdout(combined[70:])
 
-	mu.Lock()
-	defer mu.Unlock()
-	if len(events) != 2 {
-		t.Fatalf("expected 2 events, got %d", len(events))
+	var events []RawEvent
+	for len(events) < 2 {
+		select {
+		case ev := <-eventCh:
+			events = append(events, ev)
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for events, got %d", len(events))
+		}
 	}
 	if events[0].Type != EventMessageUpdate || !strings.Contains(string(events[0].Raw), "\u2028") || !strings.Contains(string(events[0].Raw), "\u2029") {
 		t.Fatalf("unicode separators corrupted: %s", string(events[0].Raw))
@@ -119,13 +146,15 @@ func TestClientStrictLFFramingPreservesUnicodeSeparators(t *testing.T) {
 }
 
 func TestClientConcurrentRequestCorrelationAndDialogDispatch(t *testing.T) {
-	fb := newFakeBridge()
-	var client *Client
+	var (
+		client *Client
+		proc   *fakePipeProcess
+	)
 	dialogDone := make(chan string, 1)
 
-	fb.onWrite = func(procID string, data []byte) {
+	proc = newFakePipeProcess(1002, func(line string) {
 		var msg map[string]any
-		if json.Unmarshal(bytesTrimNL(data), &msg) != nil {
+		if json.Unmarshal([]byte(strings.TrimSpace(line)), &msg) != nil {
 			return
 		}
 		if msg["type"] == "extension_ui_response" {
@@ -145,14 +174,14 @@ func TestClientConcurrentRequestCorrelationAndDialogDispatch(t *testing.T) {
 				"success": true,
 				"data":    map[string]any{"sessionId": "s-" + cmd},
 			})
-			fb.emitStdout(procID, append(resp, '\n'))
+			proc.emitStdout(append(resp, '\n'))
 		}()
-	}
+	})
+	defer proc.finish(nil)
 
 	var err error
 	client, err = NewClient(ClientOptions{
-		Bridge: fb,
-		ProcID: "proc-1",
+		Proc: proc,
 		OnExtensionUI: func(req ExtensionUIRequest) {
 			if req.Method == UIMethodConfirm {
 				_ = client.RespondExtensionUI(context.Background(), NewConfirmUIResponse(req.ID, true))
@@ -188,7 +217,7 @@ func TestClientConcurrentRequestCorrelationAndDialogDispatch(t *testing.T) {
 		t.Fatalf("mismatched correlation: st1=%+v st2=%+v", st1, st2)
 	}
 
-	fb.emitStdout("proc-1", []byte(`{"type":"extension_ui_request","id":"ui-9","method":"confirm","title":"Allow?","message":"test"}`+"\n"))
+	proc.emitStdout([]byte(`{"type":"extension_ui_request","id":"ui-9","method":"confirm","title":"Allow?","message":"test"}` + "\n"))
 	select {
 	case gotID := <-dialogDone:
 		if gotID != "ui-9" {
@@ -200,8 +229,8 @@ func TestClientConcurrentRequestCorrelationAndDialogDispatch(t *testing.T) {
 }
 
 func TestClientExitWakesPendingWithStderrTail(t *testing.T) {
-	fb := newFakeBridge()
-	client, err := NewClient(ClientOptions{Bridge: fb, ProcID: "proc-1"})
+	proc := newFakePipeProcess(1003, nil)
+	client, err := NewClient(ClientOptions{Proc: proc})
 	if err != nil {
 		t.Fatalf("NewClient: %v", err)
 	}
@@ -213,8 +242,8 @@ func TestClientExitWakesPendingWithStderrTail(t *testing.T) {
 	}()
 
 	time.Sleep(20 * time.Millisecond)
-	fb.emitEvent(pluginapi.ProcessStdioEvent{ProcID: "proc-1", Kind: "stderr", Text: "auth failed: missing key\n"})
-	fb.emitEvent(pluginapi.ProcessStdioEvent{ProcID: "proc-1", Kind: "exit", ExitCode: 2})
+	proc.emitStderr([]byte("auth failed: missing key\n"))
+	proc.finish(errors.New("exit status 2"))
 
 	select {
 	case rerr := <-errCh:
@@ -224,8 +253,4 @@ func TestClientExitWakesPendingWithStderrTail(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("pending request did not wake on process exit")
 	}
-}
-
-func bytesTrimNL(b []byte) []byte {
-	return []byte(strings.TrimSpace(string(b)))
 }

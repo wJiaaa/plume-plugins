@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -12,8 +11,8 @@ import (
 	"time"
 
 	"github.com/wJiaaa/plume-plugins/pkg/acpkit"
-	"github.com/wJiaaa/plume-plugins/pkg/enginekit"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/antigravity"
+	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/presets"
 	"github.com/wJiaaa/plume/pkg/pluginapi"
 	"github.com/wJiaaa/plume/pkg/pluginsdk"
 	"github.com/wJiaaa/plume/pkg/pluginsdk/plugintest"
@@ -35,16 +34,16 @@ func TestCancelUnblocksPendingApproveAndVerificationImmediately(t *testing.T) {
 
 		rec := &activeTurnRecord{
 			turnID:         run.Request.TurnID,
+			engineID:       presets.EngineAntigravity,
 			sessionID:      run.Request.SessionID,
 			promptDone:     promptDone,
 			cancel:         promptCancel,
 			interactCtx:    interactCtx,
 			interactCancel: interactCancel,
 		}
-		st := newTurnStreamState(promptCtx, run, antigravity.DefaultDialect, acpkit.PermissionEvalContext{
-			Dialect:        antigravity.DefaultDialect,
-			WorkspaceCWD:   "/repo",
-			PermissionMode: "ask",
+		st := newTurnStreamState(promptCtx, run, presets.Default(), acpkit.ApprovalBridgeContext{
+			Dialect:      antigravity.DefaultDialect,
+			WorkspaceCWD: "/repo",
 		})
 		st.interactCtx = interactCtx
 		st.cancelCheck = rec.wasCancelled
@@ -57,7 +56,7 @@ func TestCancelUnblocksPendingApproveAndVerificationImmediately(t *testing.T) {
 
 		// 1. 取消时挂起的 Approve 立即唤醒并返回 cancelled（绝不返回 reject_once）。
 		approveOutcome = st.handlePermission(context.Background(), acpkit.PermissionRequest{
-			ToolCall: &acpkit.PermissionToolCall{ToolCallID: "tc-1", Title: "Run cmd", Kind: "execute"},
+			ToolCall: &acpkit.ToolCall{ToolCallID: "tc-1", Title: "Run cmd", Kind: "execute"},
 			Options: []acpkit.PermissionOption{
 				{OptionID: "allow_once", Name: "Allow", Kind: "allow_once"},
 				{OptionID: "reject_once", Name: "Reject", Kind: "reject_once"},
@@ -86,7 +85,7 @@ func TestCancelUnblocksPendingApproveAndVerificationImmediately(t *testing.T) {
 		t.Fatalf("RunEngineTurn failed: %v", err)
 	}
 	if time.Since(start) > 3*time.Second {
-		t.Fatalf("expected immediate cancel settlement without 15s hang, took %v", time.Since(start))
+		t.Fatalf("expected immediate cancel settlement without hang, took %v", time.Since(start))
 	}
 	if approveOutcome.Outcome != "cancelled" {
 		t.Fatalf("expected cancelled outcome on cancel, got %+v", approveOutcome)
@@ -97,7 +96,7 @@ func TestCancelUnblocksPendingApproveAndVerificationImmediately(t *testing.T) {
 }
 
 func TestPayloadSanitizationPassesStrictV21Decoders(t *testing.T) {
-	hugeText := strings.Repeat("你好世界<>\"\\", 60000) // > 480 KiB raw & even larger JSON
+	hugeText := strings.Repeat("你好世界<>\"\\", 60000)
 	hugeInput, _ := json.Marshal(map[string]any{"blob": strings.Repeat("x", 300*1024)})
 	ev := sanitizeTurnEvent(pluginapi.EngineTurnEvent{
 		TurnID:     "turn-1",
@@ -117,7 +116,7 @@ func TestPayloadSanitizationPassesStrictV21Decoders(t *testing.T) {
 		t.Fatalf("marshal event: %v", err)
 	}
 	if _, err := pluginapi.DecodeEngineTurnEvent(rawEv); err != nil {
-		t.Fatalf("sanitized EngineTurnEvent must pass strict v2.1 decoder: %v", err)
+		t.Fatalf("sanitized EngineTurnEvent must pass strict decoder: %v", err)
 	}
 
 	res := sanitizeTurnResult(pluginapi.EngineTurnResult{
@@ -131,14 +130,14 @@ func TestPayloadSanitizationPassesStrictV21Decoders(t *testing.T) {
 		t.Fatalf("marshal result: %v", err)
 	}
 	if _, err := pluginapi.DecodeEngineTurnResult(rawRes); err != nil {
-		t.Fatalf("sanitized EngineTurnResult must pass strict v2.1 decoder: %v", err)
+		t.Fatalf("sanitized EngineTurnResult must pass strict decoder: %v", err)
 	}
 }
 
 func TestStreamPlanCommandsCancelledToolDeltaAndResourceChunks(t *testing.T) {
 	var updatedCmds []acpkit.SlashCommand
 	srv := newParityTestServer(t, func(ctx context.Context, run pluginsdk.EngineTurnRun) (pluginapi.EngineTurnResult, error) {
-		st := newTurnStreamState(ctx, run, antigravity.DefaultDialect, acpkit.PermissionEvalContext{})
+		st := newTurnStreamState(ctx, run, presets.Default(), acpkit.ApprovalBridgeContext{})
 		st.onCommandsUpdate = func(cmds []acpkit.SlashCommand) { updatedCmds = cmds }
 		st.seedPeakTokens(10000)
 		defer st.dispose()
@@ -162,14 +161,18 @@ func TestStreamPlanCommandsCancelledToolDeltaAndResourceChunks(t *testing.T) {
 			},
 		})
 
-		// 3. cancelled 工具发出 tool_done(isError=true)，非前缀替换输出安全发射增量。
+		// 3. 滚动输出按后缀-前缀重叠发射增量尾巴，完全无法对齐时不重复刷屏，cancelled 发射 tool_done(isError=true)。
 		st.handleSessionUpdate(acpkit.RawSessionUpdate{
 			"sessionUpdate": "tool_call", "toolCallId": "tc-delta", "toolName": "bash", "status": "in_progress",
-			"rawOutput": "中文前缀",
+			"rawOutput": "line1\nline2\nline3\n",
 		})
 		st.handleSessionUpdate(acpkit.RawSessionUpdate{
 			"sessionUpdate": "tool_call_update", "toolCallId": "tc-delta", "status": "in_progress",
-			"rawOutput": "完全替换的新内容",
+			"rawOutput": "line2\nline3\nline4\n",
+		})
+		st.handleSessionUpdate(acpkit.RawSessionUpdate{
+			"sessionUpdate": "tool_call_update", "toolCallId": "tc-delta", "status": "in_progress",
+			"rawOutput": "completely-disjoint-frame",
 		})
 		st.handleSessionUpdate(acpkit.RawSessionUpdate{
 			"sessionUpdate": "tool_call_update", "toolCallId": "tc-delta", "status": "cancelled",
@@ -212,7 +215,7 @@ func TestStreamPlanCommandsCancelledToolDeltaAndResourceChunks(t *testing.T) {
 		t.Fatalf("expected resource & resource_link text extracted, got %q", res.Text)
 	}
 
-	var sawPlanTodos, sawPlanCleared, sawCancelDone, sawBadTitle, sawReplacedDelta bool
+	var sawPlanTodos, sawPlanCleared, sawCancelDone, sawBadTitle, sawOverlapDelta, sawDisjointDup bool
 	for _, ev := range events {
 		if ev.Kind == "tool_done" && ev.ToolName == "todo_write" {
 			if strings.Contains(string(ev.ToolInput), `"completed"`) {
@@ -225,33 +228,38 @@ func TestStreamPlanCommandsCancelledToolDeltaAndResourceChunks(t *testing.T) {
 		if ev.Kind == "tool_done" && ev.ToolCallID == "tc-delta" && ev.IsError {
 			sawCancelDone = true
 		}
-		if ev.Kind == "tool_output_delta" && ev.ToolCallID == "tc-delta" && ev.ToolOutput == "完全替换的新内容" {
-			sawReplacedDelta = true
+		if ev.Kind == "tool_output_delta" && ev.ToolCallID == "tc-delta" {
+			if ev.ToolOutput == "line4\n" {
+				sawOverlapDelta = true
+			}
+			if ev.ToolOutput == "completely-disjoint-frame" {
+				sawDisjointDup = true
+			}
 		}
 		if ev.Kind == "session_title" {
 			sawBadTitle = true
 		}
 	}
-	if !sawPlanTodos || !sawPlanCleared || !sawCancelDone || !sawReplacedDelta || sawBadTitle {
-		t.Fatalf("stream checks failed: planTodos=%v planCleared=%v cancelDone=%v replacedDelta=%v badTitle=%v",
-			sawPlanTodos, sawPlanCleared, sawCancelDone, sawReplacedDelta, sawBadTitle)
+	if !sawPlanTodos || !sawPlanCleared || !sawCancelDone || !sawOverlapDelta || sawDisjointDup || sawBadTitle {
+		t.Fatalf("stream checks failed: planTodos=%v planCleared=%v cancelDone=%v overlapDelta=%v disjointDup=%v badTitle=%v",
+			sawPlanTodos, sawPlanCleared, sawCancelDone, sawOverlapDelta, sawDisjointDup, sawBadTitle)
 	}
 }
 
 func TestInteractionApproveAlwaysAndElicitationStructuredAnswersAndSkip(t *testing.T) {
 	var gotApprove pluginsdk.ApproveRequest
+	var permOut acpkit.PermissionOutcome
 	var gotAsks []pluginsdk.AskHumanRequest
 	var elRes acpkit.ElicitationResult
 
 	srv := newParityTestServer(t, func(ctx context.Context, run pluginsdk.EngineTurnRun) (pluginapi.EngineTurnResult, error) {
-		st := newTurnStreamState(ctx, run, antigravity.DefaultDialect, acpkit.PermissionEvalContext{
-			Dialect:        antigravity.DefaultDialect,
-			WorkspaceCWD:   "/repo",
-			PermissionMode: "ask",
+		st := newTurnStreamState(ctx, run, presets.Default(), acpkit.ApprovalBridgeContext{
+			Dialect:      antigravity.DefaultDialect,
+			WorkspaceCWD: "/repo",
 		})
 		defer st.dispose()
-		_ = st.handlePermission(ctx, acpkit.PermissionRequest{
-			ToolCall: &acpkit.PermissionToolCall{
+		permOut = st.handlePermission(ctx, acpkit.PermissionRequest{
+			ToolCall: &acpkit.ToolCall{
 				ToolCallID: "tc-perm", Title: "Run tests", Kind: "execute",
 				RawInput: map[string]any{"command": "go test ./..."},
 			},
@@ -263,9 +271,8 @@ func TestInteractionApproveAlwaysAndElicitationStructuredAnswersAndSkip(t *testi
 
 		elRes = st.handleElicitation(ctx, acpkit.ElicitationRequest{
 			RequestedSchema: map[string]any{
-				"required": []any{"q1"},
 				"properties": map[string]any{
-					"q1":       map[string]any{"type": "array", "title": "Tags", "items": map[string]any{"enum": []any{"A", "B"}}},
+					"q1":       map[string]any{"type": "string", "title": "Mode", "enum": []any{"A", "B"}},
 					"q1_other": map[string]any{"type": "string"},
 					"q2":       map[string]any{"type": "string", "title": "Optional note"},
 				},
@@ -279,13 +286,13 @@ func TestInteractionApproveAlwaysAndElicitationStructuredAnswersAndSkip(t *testi
 		plugintest.WithAllCapabilities(),
 		plugintest.WithApproveHandler(func(_ context.Context, req pluginsdk.ApproveRequest) (pluginsdk.ApproveResult, error) {
 			gotApprove = req
-			return pluginsdk.ApproveResult{Approved: true, Always: true}, nil
+			return pluginsdk.ApproveResult{Decision: pluginapi.ApproveDecisionAlwaysAllow}, nil
 		}),
 		plugintest.WithAskHumanHandler(func(_ context.Context, req pluginsdk.AskHumanRequest) (pluginsdk.AskHumanResult, error) {
 			gotAsks = append(gotAsks, req)
 			askIdx++
 			if askIdx == 1 {
-				return pluginsdk.AskHumanResult{Answered: true, Answers: []string{"A", "CustomTag"}}, nil
+				return pluginsdk.AskHumanResult{Answered: true, Answer: "CustomMode"}, nil
 			}
 			return pluginsdk.AskHumanResult{Skipped: true}, nil
 		}),
@@ -293,131 +300,177 @@ func TestInteractionApproveAlwaysAndElicitationStructuredAnswersAndSkip(t *testi
 	if _, _, err := h.RunEngineTurn(pluginapi.EngineTurnRequest{EngineID: "antigravity", Text: "go"}); err != nil {
 		t.Fatalf("RunEngineTurn: %v", err)
 	}
-	if !gotApprove.AllowAlways || gotApprove.Subject != "go test ./..." || gotApprove.Reason == "" {
-		t.Fatalf("expected AllowAlways+Subject+Reason populated, got %+v", gotApprove)
+	if gotApprove.Command != "go test ./..." || gotApprove.Op != pluginapi.ApproveOpBash || gotApprove.Enforcement != pluginsdk.EnforcementUnsandboxed {
+		t.Fatalf("unexpected bridged ApproveRequest: %+v", gotApprove)
 	}
-	if len(gotAsks) != 2 || gotAsks[0].SelectionMode != "multi" || !gotAsks[0].AllowCustomInput || !gotAsks[1].AllowSkip {
+	// Plume 独占永久授权：即便宿主返回 Always=true，也仅回传 allow_once。
+	if permOut.Outcome != "selected" || permOut.OptionID != "allow_once" {
+		t.Fatalf("expected allow_once sent to CLI even when host approved always, got %+v", permOut)
+	}
+	if len(gotAsks) != 2 || gotAsks[0].SelectionMode != "single" || !gotAsks[0].AllowCustomInput || !gotAsks[1].AllowSkip {
 		t.Fatalf("unexpected AskHuman metadata: %+v", gotAsks)
 	}
-	if elRes.Action != "accept" || elRes.Content["q1_other"] != "CustomTag" {
-		t.Fatalf("expected structured multi-select answers + skipped optional q2, got %+v", elRes)
+	if elRes.Action != "accept" || elRes.Content["q1_other"] != "CustomMode" {
+		t.Fatalf("expected structured answer in q1_other + skipped optional q2, got %+v", elRes)
 	}
 	if _, hasQ2 := elRes.Content["q2"]; hasQ2 {
 		t.Fatalf("skipped optional question q2 must be omitted, got %+v", elRes.Content)
 	}
 }
 
-func TestSettingsFullPermissionModeWindowsPathsAndBriefingAfterSlash(t *testing.T) {
-	// EffectivePermissionMode("follow", "full") 必须保留 "full"，显式锁定 ask/auto 时仍遵守插件策略。
-	if got := EffectivePermissionMode("follow", "full"); got != "full" {
-		t.Fatalf("EffectivePermissionMode(follow, full) = %q, want full", got)
-	}
-	if got := EffectivePermissionMode("auto", "full"); got != "auto" {
-		t.Fatalf("EffectivePermissionMode(auto, full) = %q, want auto", got)
-	}
-	if got := EffectivePermissionMode("ask", "full"); got != "ask" {
-		t.Fatalf("EffectivePermissionMode(ask, full) = %q, want ask", got)
-	}
-
-	// P1-14: USERPROFILE + Windows CWD + ~\ & // blocked roots
-	t.Setenv("USERPROFILE", `C:\Users\Alice`)
-	if !isRootOrHome(`c:/users/alice/`) {
-		t.Fatal("isRootOrHome must recognize USERPROFILE case-insensitively on Windows paths")
-	}
+func TestSettingsWindowsPathsExtraRootsAndBriefingAfterSlash(t *testing.T) {
 	if got := CanonicalizeWorkspaceCWD(`c:/repo/sub/../app/`); got != `C:\repo\app` {
 		t.Fatalf("CanonicalizeWorkspaceCWD Windows normalization = %q, want C:\\repo\\app", got)
 	}
-	roots, err := ParseExtraBlockedRootsInput("~/.ssh\n~\\secrets\n//fileserver/vault")
-	if err != nil || len(roots) != 3 {
-		t.Fatalf("ParseExtraBlockedRootsInput must accept ~\\ and // UNC, got roots=%v err=%v", roots, err)
+	// NormalizeExtraRoots 严格过滤含通配符 * / ? 的非法路径并去重排序。
+	roots := NormalizeExtraRoots("/repo", []string{"/repo", "/extra/b", "/extra/a*", "/extra/c?", "/extra/a"})
+	if len(roots) != 2 || roots[0] != "/extra/a" || roots[1] != "/extra/b" {
+		t.Fatalf("unexpected NormalizeExtraRoots: %v", roots)
+	}
+	if _, err := ValidateOverridePath("relative/agy"); err == nil {
+		t.Fatal("expected relative override path rejected")
+	}
+	prev := defaultSettings()
+	next := prev
+	next.OverridePathGemini = "/usr/local/bin/gemini"
+	changed := ChangedEngineIDs(prev, next)
+	if len(changed) != 1 || changed[0] != presets.EngineGemini {
+		t.Fatalf("expected only gemini marked changed, got %v", changed)
 	}
 
-	// P1-5: 首轮为 /plan 跳过 Briefing，第二轮普通消息（!isFirstTurn && !BriefingDelivered）仍递送 Briefing。
-	p1, delivered1, _ := BuildContextPrefixText("/plan design", "brief-body", "sys-body", true, false, nil)
+	// 首轮为 /plan 跳过 Briefing，第二轮普通消息（!BriefingDelivered）仍递送 Briefing。
+	p1, delivered1, _ := BuildContextPrefixText("/plan design", "brief-body", "sys-body", true, false, false, true, nil)
 	if p1 != "" || delivered1 {
 		t.Fatalf("slash command turn must not inject prefix, got p1=%q delivered=%v", p1, delivered1)
 	}
-	p2, delivered2, _ := BuildContextPrefixText("implement now", "brief-body", "sys-body", true, false, nil)
+	p2, delivered2, _ := BuildContextPrefixText("implement now", "brief-body", "sys-body", true, false, false, true, nil)
 	if !delivered2 || !strings.Contains(p2, "brief-body") || !strings.Contains(p2, "sys-body") {
 		t.Fatalf("first non-slash turn must deliver briefing and fallback sys prompt, got p2=%q delivered=%v", p2, delivered2)
 	}
 }
 
-func TestSessionOptionsDriftAndEstablishSessionFailFastAndMCPFingerprint(t *testing.T) {
-	// 1. buildOrderedConfigUpdates 切换模型时即使旧模型 thought_level 相同或缺失，仍追加 thought_level。
-	opts := []acpkit.ConfigOption{
-		{ID: "model", Category: "model", CurrentValue: "m1"},
-		{ID: "thought_level", Category: "thought_level", CurrentValue: "high"},
-	}
-	updates := buildOrderedConfigUpdates(opts, "default", "m2", "high")
-	if len(updates) != 2 || updates[0].Category != "model" || updates[1].Category != "thought_level" {
-		t.Fatalf("expected model + thought_level updates on model switch, got %+v", updates)
-	}
-
-	// 2. establishSession: 401 快速失败不回退 SessionLoad/SessionNew；MCPFingerprint 变更走 SessionNew。
-	var methods []string
-	var mu sync.Mutex
-	br := &sessionTestBridge{
-		listeners: make(map[string]func(pluginapi.ProcessStdioEvent)),
-		onRPC: func(method string, id any, params map[string]any) (string, bool) {
-			mu.Lock()
-			methods = append(methods, method)
-			mu.Unlock()
-			switch method {
-			case "session/resume":
-				if params["sessionId"] == "unauth-sess" {
-					return fmt.Sprintf(`{"jsonrpc":"2.0","id":%v,"error":{"code":-32001,"message":"HTTP 401 UNAUTHENTICATED"}}`, id), true
-				}
-				return fmt.Sprintf(`{"jsonrpc":"2.0","id":%v,"result":{}}`, id), true
-			case "session/new":
-				return fmt.Sprintf(`{"jsonrpc":"2.0","id":%v,"result":{"sessionId":"new-sess"}}`, id), true
-			case "session/set_mode":
-				return fmt.Sprintf(`{"jsonrpc":"2.0","id":%v,"error":{"code":-32603,"message":"cannot set default mode"}}`, id), true
-			case "session/set_config_option":
-				return fmt.Sprintf(`{"jsonrpc":"2.0","id":%v,"result":{"configOptions":[]}}`, id), true
+func TestSessionOptionsEstablishSessionFailFastAndMCPFingerprint(t *testing.T) {
+	var (
+		mu      sync.Mutex
+		methods []string
+	)
+	proc := newFakeACPProcess("/repo", func(msg map[string]any, emit func(any)) {
+		method, _ := msg["method"].(string)
+		id := msg["id"]
+		params, _ := msg["params"].(map[string]any)
+		mu.Lock()
+		methods = append(methods, method)
+		mu.Unlock()
+		switch method {
+		case "session/resume":
+			if params["sessionId"] == "unauth-sess" {
+				go emit(map[string]any{"jsonrpc": "2.0", "id": id, "error": map[string]any{"code": -32001, "message": "HTTP 401 UNAUTHENTICATED"}})
+				return
 			}
-			return "", false
-		},
+			go emit(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{}})
+		case "session/new":
+			go emit(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"sessionId": "new-sess"}})
+		case "session/set_mode":
+			go emit(map[string]any{"jsonrpc": "2.0", "id": id, "error": map[string]any{"code": -32603, "message": "cannot set default mode"}})
+		case "session/set_config_option":
+			go emit(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"configOptions": []any{}}})
+		}
+	})
+	rpc, err := acpkit.NewRPCClient(acpkit.RPCClientOptions{Process: proc})
+	if err != nil {
+		t.Fatalf("NewRPCClient: %v", err)
 	}
-	rpc, _ := acpkit.NewRPCClient(acpkit.RPCClientOptions{Bridge: br, ProcID: "ps-1"})
 	defer rpc.Dispose("done", nil)
-	conn, _ := acpkit.NewConnection(acpkit.ConnectionOptions{RPC: rpc, Dialect: antigravity.DefaultDialect})
+	conn, err := acpkit.NewConnection(acpkit.ConnectionOptions{RPC: rpc, Dialect: antigravity.DefaultDialect})
+	if err != nil {
+		t.Fatalf("NewConnection: %v", err)
+	}
 
-	_, _, err := establishSession(context.Background(), conn, &acpkit.PersistedSessionState{
-		NativeSessionID: "unauth-sess", CanonicalCWD: "/repo", MCPFingerprint: "fp1",
-	}, "/repo", "/repo", nil, nil, "fp1", SystemPromptDelivery{}, false)
+	// 1. 401 快速失败不回退 session/load 或 session/new。
+	_, err = establishSessionForPreset(context.Background(), establishSessionParams{
+		Preset:     presets.Default(),
+		Conn:       conn,
+		LaunchFP:   "fp-launch",
+		SessionCWD: "/repo",
+		Persisted: &acpkit.PersistedSessionState{
+			EngineID:                presets.EngineAntigravity,
+			NativeSessionID:         "unauth-sess",
+			CanonicalCWD:            "/repo",
+			LaunchConfigFingerprint: "fp-launch",
+			MCPFingerprint:          acpkit.ComputeMCPFingerprint(nil),
+		},
+	})
 	if err == nil || !antigravity.IsUnauthorizedError(err) {
 		t.Fatalf("expected fail-fast 401 error, got %v", err)
 	}
-	if len(methods) != 1 || methods[0] != "session/resume" {
-		t.Fatalf("401 on resume must NOT fall back to load/new, called=%v", methods)
-	}
-
-	// MCPFingerprint 变化 -> 直接走 session/new。
+	mu.Lock()
+	called := append([]string(nil), methods...)
 	methods = nil
-	resNew, isFirst, err := establishSession(context.Background(), conn, &acpkit.PersistedSessionState{
-		NativeSessionID: "old-sess", CanonicalCWD: "/repo", MCPFingerprint: "fp1",
-	}, "/repo", "/repo", nil, nil, "fp2", SystemPromptDelivery{}, false)
-	if err != nil || !isFirst || resNew.SessionID != "new-sess" || len(methods) != 1 || methods[0] != "session/new" {
-		t.Fatalf("MCPFingerprint drift must re-establish via session/new, res=%+v isFirst=%v methods=%v err=%v", resNew, isFirst, methods, err)
+	mu.Unlock()
+	if len(called) != 1 || called[0] != "session/resume" {
+		t.Fatalf("401 on resume must NOT fall back to load/new, called=%v", called)
 	}
 
-	// applySessionOptions: SessionSetMode("default") 失败绝不吞错。
-	err = applySessionOptions(context.Background(), conn, &acpkit.SessionNewResult{
-		SessionID: "s-1",
-		Modes:     &acpkit.SessionModes{CurrentModeID: "plan"},
-	}, false, "", "")
+	// 2. MCPFingerprint 变化 -> 直接走 session/new。
+	outNew, err := establishSessionForPreset(context.Background(), establishSessionParams{
+		Preset:     presets.Default(),
+		Conn:       conn,
+		LaunchFP:   "fp-launch",
+		SessionCWD: "/repo",
+		HostMCP:    []pluginapi.EngineMCPServer{{Name: "srv", URL: "http://127.0.0.1:9999/mcp"}},
+		Persisted: &acpkit.PersistedSessionState{
+			EngineID:                presets.EngineAntigravity,
+			NativeSessionID:         "old-sess",
+			CanonicalCWD:            "/repo",
+			LaunchConfigFingerprint: "fp-launch",
+			MCPFingerprint:          "stale-fp",
+		},
+	})
+	if err != nil || outNew.Result.Action != "created" || outNew.Result.Session.SessionID != "new-sess" {
+		t.Fatalf("MCPFingerprint drift must re-establish via session/new, out=%+v err=%v", outNew, err)
+	}
+
+	// 3. applySessionOptionsForPreset: SessionSetMode("default") 失败绝不吞错。
+	_, err = applySessionOptionsForPreset(context.Background(), applyOptionsInput{
+		Preset: presets.Default(),
+		Conn:   conn,
+		SessionRes: &acpkit.SessionNewResult{
+			SessionID: "s-1",
+			Modes: &acpkit.SessionModes{
+				CurrentModeID:  "plan",
+				AvailableModes: []acpkit.SessionMode{{ID: "default"}, {ID: "plan"}},
+			},
+		},
+		PermissionMode: "ask",
+	})
 	if err == nil {
-		t.Fatal("applySessionOptions must NOT swallow SessionSetMode(default) error")
+		t.Fatal("applySessionOptionsForPreset must NOT swallow SessionSetMode(default) error")
 	}
 
-	// applySessionOptions: ConfigOptions 为空时下发 model 与 thought_level。
+	// 4. 空 ConfigOptions 下发 model 且不盲发 thought_level；带 thought_level 选项时显式下发。
+	mu.Lock()
 	methods = nil
-	if err := applySessionOptions(context.Background(), conn, &acpkit.SessionNewResult{SessionID: "s-empty"}, false, "m2", "high"); err != nil {
-		t.Fatalf("empty ConfigOptions fallback failed: %v", err)
+	mu.Unlock()
+	if _, err := applySessionOptionsForPreset(context.Background(), applyOptionsInput{
+		Preset: presets.Default(),
+		Conn:   conn,
+		SessionRes: &acpkit.SessionNewResult{
+			SessionID: "s-with-think",
+			ConfigOptions: []acpkit.ConfigOption{
+				{ConfigID: "model", Category: "model", CurrentValue: "m1"},
+				{ConfigID: "thought_level", Category: "thought_level", CurrentValue: "low", Options: []acpkit.ConfigOptionValue{{Value: "low"}, {Value: "high"}}},
+			},
+		},
+		ModelID:        "m2",
+		ThinkingEffort: "high",
+	}); err != nil {
+		t.Fatalf("applySessionOptionsForPreset model+thinking failed: %v", err)
 	}
-	if len(methods) != 2 || methods[0] != "session/set_config_option" || methods[1] != "session/set_config_option" {
-		t.Fatalf("expected both model and thought_level applied when ConfigOptions empty, methods=%v", methods)
+	mu.Lock()
+	called = append([]string(nil), methods...)
+	mu.Unlock()
+	if len(called) != 2 || called[0] != "session/set_config_option" || called[1] != "session/set_config_option" {
+		t.Fatalf("expected 2 set_config_option calls (model + thought_level), got %v", called)
 	}
 }
 
@@ -427,18 +480,41 @@ func TestSteerModeDriftRejectionAndCancelAndUsageReentrancy(t *testing.T) {
 	defer interactCancel()
 	var promptCanceled atomic.Bool
 
-	br := &sessionTestBridge{
-		listeners: make(map[string]func(pluginapi.ProcessStdioEvent)),
-		onRPC: func(method string, _ any, _ map[string]any) (string, bool) {
-			return "", false
-		},
+	var (
+		steerMu     sync.Mutex
+		steerReqID  any
+		steerEmitFn func(any)
+	)
+	proc := newFakeACPProcess("/repo", func(msg map[string]any, emit func(any)) {
+		switch msg["method"] {
+		case "session/prompt":
+			steerMu.Lock()
+			steerReqID = msg["id"]
+			steerEmitFn = emit
+			steerMu.Unlock()
+		case "session/cancel":
+			steerMu.Lock()
+			rid, fn := steerReqID, steerEmitFn
+			steerReqID = nil
+			steerMu.Unlock()
+			if rid != nil && fn != nil {
+				go fn(map[string]any{"jsonrpc": "2.0", "id": rid, "result": map[string]any{"stopReason": "cancelled"}})
+			}
+		}
+	})
+	rpc, err := acpkit.NewRPCClient(acpkit.RPCClientOptions{Process: proc})
+	if err != nil {
+		t.Fatalf("NewRPCClient: %v", err)
 	}
-	rpc, _ := acpkit.NewRPCClient(acpkit.RPCClientOptions{Bridge: br, ProcID: "ps-steer"})
 	defer rpc.Dispose("done", nil)
-	conn, _ := acpkit.NewConnection(acpkit.ConnectionOptions{RPC: rpc, Dialect: antigravity.DefaultDialect})
+	conn, err := acpkit.NewConnection(acpkit.ConnectionOptions{RPC: rpc, Dialect: antigravity.DefaultDialect})
+	if err != nil {
+		t.Fatalf("NewConnection: %v", err)
+	}
 
 	rec := &activeTurnRecord{
 		turnID:          "t-steer",
+		engineID:        presets.EngineAntigravity,
 		sessionID:       "s-steer",
 		nativeSessionID: "nat-steer",
 		permissionMode:  "ask",
@@ -454,14 +530,14 @@ func TestSteerModeDriftRejectionAndCancelAndUsageReentrancy(t *testing.T) {
 
 	// 1. 权限模式或只读模式变更时拒绝 steer。
 	res1, _ := p.steerTurn(context.Background(), pluginapi.EngineTurnSteerRequest{
-		TurnID: "t-steer", Text: "next", PermissionMode: "auto",
+		TurnID: "t-steer", EngineID: presets.EngineAntigravity, Text: "next", PermissionMode: "auto",
 	}, nil)
 	if res1.Accepted {
 		t.Fatalf("expected steer rejected when permissionMode changed, got %+v", res1)
 	}
 	ro := true
 	res2, _ := p.steerTurn(context.Background(), pluginapi.EngineTurnSteerRequest{
-		TurnID: "t-steer", Text: "next", ReadOnly: &ro,
+		TurnID: "t-steer", EngineID: presets.EngineAntigravity, Text: "next", ReadOnly: &ro,
 	}, nil)
 	if res2.Accepted {
 		t.Fatalf("expected steer rejected when readOnly changed, got %+v", res2)
@@ -469,7 +545,7 @@ func TestSteerModeDriftRejectionAndCancelAndUsageReentrancy(t *testing.T) {
 
 	// 2. 同模式下受理 steer，且 CancelTurn 取消在途 steer。
 	res3, _ := p.steerTurn(context.Background(), pluginapi.EngineTurnSteerRequest{
-		TurnID: "t-steer", Text: "keep going", PermissionMode: "ask",
+		TurnID: "t-steer", EngineID: presets.EngineAntigravity, Text: "keep going", PermissionMode: "ask",
 	}, nil)
 	if !res3.Accepted {
 		t.Fatalf("expected matching-mode steer accepted, got %+v", res3)
@@ -496,55 +572,7 @@ func TestSteerModeDriftRejectionAndCancelAndUsageReentrancy(t *testing.T) {
 	p.usageLoading = true
 	p.mu.Unlock()
 	reRes := p.executeManualUsageQuery(context.Background(), nil)
-	if reRes.OK || !strings.Contains(reRes.Error, "正在进行") {
+	if reRes.OK || !strings.Contains(strings.ToLower(reRes.Error), "in progress") {
 		t.Fatalf("expected re-entrancy guard error, got %+v", reRes)
-	}
-}
-
-type sessionTestBridge struct {
-	mu        sync.Mutex
-	listeners map[string]func(pluginapi.ProcessStdioEvent)
-	onRPC     func(method string, id any, params map[string]any) (string, bool)
-}
-
-func (b *sessionTestBridge) Resolve(_ context.Context, _ pluginsdk.ProcessResolveRequest) (enginekit.ResolveResult, error) {
-	return enginekit.ResolveResult{Found: true}, nil
-}
-
-func (b *sessionTestBridge) Spawn(_ context.Context, _ pluginsdk.ProcessSpawnRequest) (pluginsdk.ProcessSpawnResult, error) {
-	return pluginsdk.ProcessSpawnResult{ProcID: "ps-1"}, nil
-}
-
-func (b *sessionTestBridge) Write(_ context.Context, procID string, data []byte) (pluginsdk.ProcessWriteResult, error) {
-	var msg map[string]any
-	if json.Unmarshal(data, &msg) == nil && b.onRPC != nil {
-		method, _ := msg["method"].(string)
-		params, _ := msg["params"].(map[string]any)
-		if resp, ok := b.onRPC(method, msg["id"], params); ok {
-			b.mu.Lock()
-			fn := b.listeners[procID]
-			b.mu.Unlock()
-			if fn != nil {
-				go fn(pluginapi.ProcessStdioEvent{ProcID: procID, Kind: "stdout", Text: resp + "\n"})
-			}
-		}
-	}
-	return pluginsdk.ProcessWriteResult{BytesWritten: len(data)}, nil
-}
-
-func (b *sessionTestBridge) CloseStdin(_ context.Context, _ string) error { return nil }
-
-func (b *sessionTestBridge) Kill(_ context.Context, _ string, _ bool) (pluginsdk.ProcessKillResult, error) {
-	return pluginsdk.ProcessKillResult{OK: true}, nil
-}
-
-func (b *sessionTestBridge) OnEvent(procID string, fn func(pluginapi.ProcessStdioEvent)) func() {
-	b.mu.Lock()
-	b.listeners[procID] = fn
-	b.mu.Unlock()
-	return func() {
-		b.mu.Lock()
-		delete(b.listeners, procID)
-		b.mu.Unlock()
 	}
 }

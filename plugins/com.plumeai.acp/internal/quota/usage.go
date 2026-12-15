@@ -1,21 +1,21 @@
 // Package quota 实现 Antigravity `agy usage --json` 配额查询、结构化解析、失败分类与异常熔断保护。
 //
-// usage.go 负责隔离只读拉起 `agy usage --json`、64 KiB stdout 封顶、零 stderr 透传与熔断持久化。
+// usage.go 负责直跑 `agy usage --json`、64 KiB stdout 封顶、零 stderr 透传与熔断持久化。
 package quota
 
 import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"fmt"
+	"errors"
+	"io"
+	"os/exec"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/wJiaaa/plume-plugins/pkg/enginekit"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/antigravity"
-	"github.com/wJiaaa/plume/pkg/pluginapi"
-	"github.com/wJiaaa/plume/pkg/pluginsdk"
 )
 
 const (
@@ -57,15 +57,15 @@ type UsageResult struct {
 	Error         string         `json:"error,omitempty"`
 }
 
-// QueryUsageOptions 配置手动配额查询。
+// QueryUsageOptions 配置手动配额查询（支持注入 Spawn 便于离线单测）。
 type QueryUsageOptions struct {
-	Bridge       enginekit.StdioBridge
 	Store        antigravity.StoreBridge
 	OverridePath string
 	CLIVersion   string
 	Fingerprint  string
 	ResetCircuit bool
 	Timeout      time.Duration
+	Spawn        func(context.Context, enginekit.ProcessSpec) (enginekit.Process, error)
 }
 
 type usageCircuitState struct {
@@ -101,7 +101,7 @@ func LoadUsageCircuitStateFor(ctx context.Context, store antigravity.StoreBridge
 	}
 	var b bool
 	if json.Unmarshal(raw, &b) == nil && b {
-		return true, "检测到上游 /usage 触发了非零模型回合，已自动熔断保护。"
+		return true, msgUsageCircuitBrokenDefault
 	}
 	var st usageCircuitState
 	if json.Unmarshal(raw, &st) == nil && st.Broken {
@@ -113,7 +113,7 @@ func LoadUsageCircuitStateFor(ctx context.Context, store antigravity.StoreBridge
 		}
 		reason := st.Reason
 		if reason == "" {
-			reason = "检测到上游 /usage 触发了非零模型回合，已自动熔断保护。"
+			reason = msgUsageCircuitBrokenDefault
 		}
 		return true, reason
 	}
@@ -122,9 +122,6 @@ func LoadUsageCircuitStateFor(ctx context.Context, store antigravity.StoreBridge
 
 // QueryUsageManual 执行 `agy usage --json`（要求 agy >= 1.5.22）获取结构化配额快照。
 func QueryUsageManual(ctx context.Context, opts QueryUsageOptions) UsageResult {
-	if opts.Bridge == nil {
-		return UsageResult{Error: "受控进程能力未就绪，无法查询配额。"}
-	}
 	if opts.ResetCircuit {
 		ResetUsageCircuitState(ctx, opts.Store)
 	} else if broken, reason := LoadUsageCircuitStateFor(ctx, opts.Store, strings.TrimSpace(opts.CLIVersion), strings.TrimSpace(opts.Fingerprint)); broken {
@@ -140,94 +137,112 @@ func QueryUsageManual(ctx context.Context, opts QueryUsageOptions) UsageResult {
 
 func runUsageQueryOnce(ctx context.Context, opts QueryUsageOptions, args []string, timeout time.Duration) UsageResult {
 	if timeout <= 0 {
-		return UsageResult{FailureKind: FailureKindTimeout, Error: "配额查询超时（20 秒），请稍后重试。"}
+		return UsageResult{FailureKind: FailureKindTimeout, Error: msgUsageTimeout}
 	}
-	spawned, err := opts.Bridge.Spawn(ctx, pluginsdk.ProcessSpawnRequest{
+	spawnFn := opts.Spawn
+	if spawnFn == nil {
+		spawnFn = enginekit.SpawnDirectProcess
+	}
+
+	tctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	proc, err := spawnFn(tctx, enginekit.ProcessSpec{
 		Binary:       antigravity.BinaryName,
 		OverridePath: strings.TrimSpace(opts.OverridePath),
+		SearchHints:  antigravity.BinarySearchHints(),
 		Args:         args,
-		CWDMode:      "isolated-empty",
-		SandboxMode:  "read-only",
 		Env:          map[string]string{"AGY_CLI_DISABLE_AUTO_UPDATE": "true"},
 		StripEnv:     append([]string(nil), antigravity.StripEnvPatterns...),
 	})
 	if err != nil {
-		return UsageResult{Error: "启动 agy 配额查询进程失败，请确认 CLI 已安装且登录状态正常。"}
+		return UsageResult{Error: msgUsageSpawnFailed}
 	}
+	defer func() {
+		_ = proc.Terminate(3 * time.Second)
+	}()
 
 	var (
 		mu       sync.Mutex
 		outBuf   bytes.Buffer
 		errBuf   bytes.Buffer
 		overflow bool
-		exited   bool
 		exitCode int
-		doneOnce sync.Once
-		doneCh   = make(chan struct{})
+		readWG   sync.WaitGroup
 	)
-	finish := func() { doneOnce.Do(func() { close(doneCh) }) }
 
-	unsub := opts.Bridge.OnEvent(spawned.ProcID, func(ev pluginapi.ProcessStdioEvent) {
-		mu.Lock()
-		switch ev.Kind {
-		case "stdout":
-			chunk := enginekit.DecodeStdioChunk(ev, true)
-			if outBuf.Len()+len(chunk) > MaxUsageStdoutBytes {
-				overflow = true
-				mu.Unlock()
-				finish()
-				return
+	if stdout := proc.Stdout(); stdout != nil {
+		readWG.Add(1)
+		go func() {
+			defer readWG.Done()
+			buf := make([]byte, 4096)
+			for {
+				n, rerr := stdout.Read(buf)
+				if n > 0 {
+					mu.Lock()
+					if outBuf.Len()+n > MaxUsageStdoutBytes {
+						overflow = true
+						mu.Unlock()
+						_ = proc.Terminate(2 * time.Second)
+						return
+					}
+					outBuf.Write(buf[:n])
+					mu.Unlock()
+				}
+				if rerr != nil {
+					return
+				}
 			}
-			outBuf.Write(chunk)
-		case "stderr":
+		}()
+	}
+
+	if stderr := proc.Stderr(); stderr != nil {
+		readWG.Add(1)
+		go func() {
+			defer readWG.Done()
 			// 仅在内存有限缓冲内检测固定特征短语（绝不透传或拼入返回错误文本）。
 			const maxInternalStderrScan = 4096
-			if errBuf.Len() < maxInternalStderrScan {
-				chunk := enginekit.DecodeStdioChunk(ev, true)
-				remain := maxInternalStderrScan - errBuf.Len()
-				if len(chunk) > remain {
-					chunk = chunk[:remain]
-				}
-				errBuf.Write(chunk)
-			}
-		case "exit":
-			exited = true
-			exitCode = ev.ExitCode
+			chunk, _ := io.ReadAll(io.LimitReader(stderr, maxInternalStderrScan))
+			mu.Lock()
+			errBuf.Write(chunk)
 			mu.Unlock()
-			finish()
-			return
-		case "error":
-			exited = true
-			exitCode = -1
-			mu.Unlock()
-			finish()
-			return
-		}
-		mu.Unlock()
-	})
-	defer func() {
-		unsub()
-		mu.Lock()
-		done := exited
-		mu.Unlock()
-		if !done {
-			kctx, kcancel := context.WithTimeout(context.Background(), 3*time.Second)
-			// 超时或超限后强杀查询进程，进程已退出时忽略错误。
-			_, _ = opts.Bridge.Kill(kctx, spawned.ProcID, true)
-			kcancel()
-		}
-	}()
+			_, _ = io.Copy(io.Discard, stderr)
+		}()
+	}
 
-	timer := time.NewTimer(timeout)
-	defer timer.Stop()
+	doneCh := make(chan struct{})
+	go func() {
+		defer close(doneCh)
+		readWG.Wait()
+		werr := proc.Wait()
+		mu.Lock()
+		if werr != nil {
+			var exitErr *exec.ExitError
+			if errors.As(werr, &exitErr) {
+				exitCode = exitErr.ExitCode()
+			} else {
+				exitCode = -1
+			}
+		} else {
+			exitCode = 0
+		}
+		mu.Unlock()
+	}()
 
 	var timedOut, aborted bool
 	select {
 	case <-doneCh:
-	case <-timer.C:
-		timedOut = true
-	case <-ctx.Done():
-		aborted = true
+	case <-tctx.Done():
+		_ = proc.Terminate(2 * time.Second)
+		if ctx.Err() != nil {
+			aborted = true
+		} else {
+			timedOut = true
+		}
+		select {
+		case <-doneCh:
+		case <-time.After(250 * time.Millisecond):
+		}
 	}
 
 	mu.Lock()
@@ -238,20 +253,20 @@ func runUsageQueryOnce(ctx context.Context, opts QueryUsageOptions, args []strin
 	mu.Unlock()
 
 	if aborted {
-		return UsageResult{Error: "配额查询已取消。"}
+		return UsageResult{Error: msgUsageCanceled}
 	}
 	if timedOut {
 		if stderrShowsInteractiveSignIn(stderrLower) {
 			return UsageResult{
 				FailureKind: FailureKindMissingCredentials,
 				SignInHold:  true,
-				Error:       "配额查询未认证，请先在终端执行 agy acp --login 登录后重试。",
+				Error:       msgUsageUnauth,
 			}
 		}
-		return UsageResult{FailureKind: FailureKindTimeout, Error: "配额查询超时（20 秒），请稍后重试。"}
+		return UsageResult{FailureKind: FailureKindTimeout, Error: msgUsageTimeout}
 	}
 	if isOverflow {
-		return UsageResult{Error: "配额查询输出超过 64 KiB 上限，已安全终止。"}
+		return UsageResult{Error: msgUsageOverflow}
 	}
 
 	parsed := ParseUsageOutput(rawOut, time.Now().UnixMilli())
@@ -275,7 +290,7 @@ func runUsageQueryOnce(ctx context.Context, opts QueryUsageOptions, args []strin
 			parsed.Error = classified.message
 		} else if code != 0 && parsed.Error == "" {
 			parsed.FailureKind = FailureKindParse
-			parsed.Error = fmt.Sprintf("配额查询退出异常（code=%d），请确认已完成 agy 登录。", code)
+			parsed.Error = msgUsageExitError(code)
 		} else if parsed.FailureKind == "" {
 			parsed.FailureKind = FailureKindParse
 		}

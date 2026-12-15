@@ -1,26 +1,28 @@
-// engine_stream_tools.go 实现单回合内的工具调用状态聚合与标准前像文件事件发射：
-// 缓存中间帧输出与多块 Diff、在写前发射 file_will_write、在完成时按文件发射带 5 态 PreImageState 的 file_changed。
+// engine_stream_tools.go 实现单回合内的工具调用状态聚合、Qwen preparing 占位过滤、
+// Kiro/Qwen 子代理工具分流、滚动输出重叠求差去重、光栅图纯文本占位与标准 5 态前像文件事件发射。
 package app
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 
 	"github.com/wJiaaa/plume-plugins/pkg/acpkit"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/antigravity"
+	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/presets"
 	"github.com/wJiaaa/plume/pkg/pluginapi"
 )
 
 type trackedToolCall struct {
-	toolName         string
-	kind             string
-	rawInput         map[string]any
-	started          bool
-	done             bool
-	lastOutput       string
-	hasOutput        bool
-	diffs            []acpkit.FileDiff
-	willWriteEmitted map[string]bool
+	toolName       string
+	kind           string
+	rawInput       map[string]any
+	started        bool
+	done           bool
+	lastOutput     string
+	hasOutput      bool
+	diffs          []acpkit.FileDiff
+	willWriteState map[string]pluginapi.EngineFilePreImageState
 }
 
 type pendingWillWrite struct {
@@ -34,6 +36,25 @@ func (s *turnStreamState) handleToolEvent(upd acpkit.RawSessionUpdate) {
 	if rawID == "" {
 		return
 	}
+	// Qwen `_meta.phase == "preparing"` 且 rawInput 为空对象的占位更新直接丢弃，不污染工具行与 Tracker。
+	if s.preset.ID == presets.EngineQwen && presets.IsQwenPreparingPlaceholder(upd) {
+		return
+	}
+	// Kiro 按 `_meta.kiro.agentSubtaskId` 分流子代理工具调用。
+	if s.preset.ID == presets.EngineKiro {
+		if subtaskID, ok := presets.ExtractKiroSubtaskID(upd); ok {
+			s.relayToolToSubagent(subtaskID, rawID, upd)
+			return
+		}
+	}
+	// Qwen 按 `_meta.parentToolCallId` 分流子代理工具调用。
+	if s.preset.ID == presets.EngineQwen {
+		if parentID, ok := presets.ExtractQwenParentToolCallID(upd); ok {
+			s.relayToolToSubagent(parentID, rawID, upd)
+			return
+		}
+	}
+	// Antigravity `<childId>:<callId>` 中继子代理工具调用分流。
 	if !antigravity.ShouldIncludeToolCall(rawID) {
 		if act, ok := antigravity.BuildRelayedToolActivity(upd); ok {
 			s.subagent.HandleActivity(act)
@@ -41,15 +62,32 @@ func (s *turnStreamState) handleToolEvent(upd acpkit.RawSessionUpdate) {
 		return
 	}
 
+	// 按连接协商版本 WireCodec 写入 acpkit.ToolCallTracker（v1 null 绝不清空既有字段），供入站审批桥获取完整合并事实。
+	if s.tracker != nil {
+		s.mu.Lock()
+		codec := s.codec
+		s.mu.Unlock()
+		s.tracker.ApplyRawUpdateWithCodec(codec, upd)
+	}
+
 	norm := antigravity.NormalizeToolUpdate(upd)
+	if imgNotes := extractToolOutputImageNotes(upd); imgNotes != "" {
+		if norm.RawOutput != "" {
+			norm.RawOutput += "\n" + imgNotes
+		} else {
+			norm.RawOutput = imgNotes
+		}
+		norm.HasOutput = true
+	}
+
 	s.mu.Lock()
 	tc := s.tools[rawID]
 	if tc == nil {
 		tc = &trackedToolCall{
-			toolName:         norm.ToolName,
-			kind:             norm.Kind,
-			rawInput:         map[string]any{},
-			willWriteEmitted: map[string]bool{},
+			toolName:       norm.ToolName,
+			kind:           norm.Kind,
+			rawInput:       map[string]any{},
+			willWriteState: map[string]pluginapi.EngineFilePreImageState{},
 		}
 		s.tools[rawID] = tc
 	}
@@ -65,7 +103,6 @@ func (s *turnStreamState) handleToolEvent(upd acpkit.RawSessionUpdate) {
 			tc.rawInput[k] = v
 		}
 	}
-	// 在合并工具名与入参之后再执行 update_steps -> todos 转换，修复后续帧省略 title 时转换被跳过的问题。
 	if tc.toolName == "todo_write" && tc.rawInput["todos"] == nil {
 		if rawSteps, ok := tc.rawInput["steps"]; ok {
 			if todos := antigravity.ConvertStepsToTodos(rawSteps); todos != nil {
@@ -77,21 +114,25 @@ func (s *turnStreamState) handleToolEvent(upd acpkit.RawSessionUpdate) {
 	var willWrites []pendingWillWrite
 	for _, d := range norm.Diffs {
 		tc.appendDiffDedup(d)
-		if p := strings.TrimSpace(d.Path); p != "" && !tc.willWriteEmitted[p] {
-			tc.willWriteEmitted[p] = true
-			willWrites = append(willWrites, pendingWillWrite{
-				path:  p,
-				state: acpkit.InferPreImageState(d),
-			})
+		if p := strings.TrimSpace(d.Path); p != "" {
+			state := acpkit.InferPreImageState(d)
+			prevState, emitted := tc.willWriteState[p]
+			// 仅当未发过，或先前仅发过 unknown 而如今拿到了确定前像时补发；绝不用 unknown 覆盖确定快照。
+			if !emitted || (prevState == pluginapi.EngineFilePreImageUnknown && state != pluginapi.EngineFilePreImageUnknown) {
+				tc.willWriteState[p] = state
+				willWrites = append(willWrites, pendingWillWrite{path: p, state: state})
+			}
 		}
 	}
 	if isMutatingFileTool(tc.toolName, tc.kind) {
-		if p := strings.TrimSpace(strField(tc.rawInput, "path")); p != "" && !tc.willWriteEmitted[p] {
-			tc.willWriteEmitted[p] = true
-			willWrites = append(willWrites, pendingWillWrite{
-				path:  p,
-				state: pluginapi.EngineFilePreImageUnknown,
-			})
+		if p := strings.TrimSpace(strField(tc.rawInput, "path")); p != "" {
+			if _, emitted := tc.willWriteState[p]; !emitted {
+				tc.willWriteState[p] = pluginapi.EngineFilePreImageUnknown
+				willWrites = append(willWrites, pendingWillWrite{
+					path:  p,
+					state: pluginapi.EngineFilePreImageUnknown,
+				})
+			}
 		}
 	}
 
@@ -112,13 +153,10 @@ func (s *turnStreamState) handleToolEvent(upd acpkit.RawSessionUpdate) {
 	if needDone {
 		tc.done = true
 	}
+
 	var delta string
 	if !isTerminal && norm.HasOutput && norm.RawOutput != "" && norm.RawOutput != tc.lastOutput {
-		if tc.lastOutput != "" && strings.HasPrefix(norm.RawOutput, tc.lastOutput) {
-			delta = norm.RawOutput[len(tc.lastOutput):]
-		} else {
-			delta = norm.RawOutput
-		}
+		delta = rollingOutputDelta(tc.lastOutput, norm.RawOutput)
 		tc.lastOutput = norm.RawOutput
 		tc.hasOutput = true
 	}
@@ -137,7 +175,6 @@ func (s *turnStreamState) handleToolEvent(upd acpkit.RawSessionUpdate) {
 		s.emit(pluginapi.EngineTurnEvent{Kind: "tool_use_start", ToolCallID: rawID, ToolName: toolName})
 		s.emit(pluginapi.EngineTurnEvent{Kind: "tool_start", ToolCallID: rawID, ToolName: toolName, ToolInput: rawIn})
 	} else if pathNewlyNamed && !needDone {
-		// 中间仅带 locations 的 tool_call_update 补全了文件路径时，立刻刷新运行中工具行的目标文件展示。
 		s.emit(pluginapi.EngineTurnEvent{Kind: "tool_start", ToolCallID: rawID, ToolName: toolName, ToolInput: rawIn})
 	}
 	for _, pw := range willWrites {
@@ -181,6 +218,91 @@ func (s *turnStreamState) handleToolEvent(upd acpkit.RawSessionUpdate) {
 		}
 		s.emit(ev)
 	}
+}
+
+func (s *turnStreamState) relayToolToSubagent(childID, toolCallID string, upd acpkit.RawSessionUpdate) {
+	norm := antigravity.NormalizeToolUpdate(upd)
+	line := norm.Title
+	if line == "" {
+		line = norm.ToolName
+	}
+	if p := strings.TrimSpace(strField(norm.RawInput, "path")); p != "" && !strings.Contains(line, p) {
+		line = strings.TrimSpace(line + " " + p)
+	}
+	if norm.Status != "" {
+		line = fmt.Sprintf("[%s] %s", norm.Status, line)
+	}
+	s.subagent.HandleActivity(acpkit.ChildActivity{
+		ChildID:     childID,
+		Line:        line,
+		ToolCallKey: toolCallID,
+		IsToolCall:  true,
+	})
+}
+
+// rollingOutputDelta 计算流式工具输出的增量差值：
+// 1. 首次输出或纯前缀增长时直接返回新增尾部；
+// 2. 滚动窗口（如终端环形缓冲）发生头部裁切时，通过最大后缀-前缀重叠求差仅发新增尾巴；
+// 3. 完全无法对齐时不整块重发，避免 UI 重复刷屏。
+func rollingOutputDelta(prev, next string) string {
+	if next == "" || next == prev {
+		return ""
+	}
+	if prev == "" {
+		return next
+	}
+	if strings.HasPrefix(next, prev) {
+		return next[len(prev):]
+	}
+	// 限制扫描窗口避免极端超长字符串退化为 O(N^2)。
+	const maxOverlapScan = 8192
+	prevTail := prev
+	if len(prevTail) > maxOverlapScan {
+		prevTail = prevTail[len(prevTail)-maxOverlapScan:]
+	}
+	maxCheck := len(prevTail)
+	if len(next) < maxCheck {
+		maxCheck = len(next)
+	}
+	const minMeaningfulOverlap = 4
+	for k := maxCheck; k >= minMeaningfulOverlap; k-- {
+		if strings.HasSuffix(prevTail, next[:k]) {
+			return next[k:]
+		}
+	}
+	// 无法对齐时不整块重发已有内容。
+	return ""
+}
+
+func extractToolOutputImageNotes(upd map[string]any) string {
+	var notes []string
+	scan := func(raw any) {
+		arr, ok := raw.([]any)
+		if !ok {
+			return
+		}
+		for _, item := range arr {
+			m, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			checkObj := func(obj map[string]any) {
+				if strings.EqualFold(strField(obj, "type"), "image") {
+					if note := processToolOutputImage(strField(obj, "mimeType", "mime"), strField(obj, "data")); note != "" {
+						notes = append(notes, note)
+					}
+				}
+			}
+			checkObj(m)
+			if sub, ok := m["content"].(map[string]any); ok {
+				checkObj(sub)
+			}
+		}
+	}
+	scan(upd["content"])
+	scan(upd["rawOutput"])
+	scan(upd["output"])
+	return strings.Join(notes, "\n")
 }
 
 func (tc *trackedToolCall) appendDiffDedup(d acpkit.FileDiff) {

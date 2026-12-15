@@ -1,4 +1,4 @@
-// client.go 实现面向单条 codex app-server stdio 管道的 JSON-RPC 2.0 客户端生命周期与请求发送。
+// client.go 实现面向单条 codex app-server 原生 stdio 管道的 JSON-RPC 2.0 客户端生命周期与请求发送。
 package protocol
 
 import (
@@ -6,11 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"sync"
 	"time"
 
 	"github.com/wJiaaa/plume-plugins/pkg/enginekit"
-	"github.com/wJiaaa/plume/pkg/pluginapi"
 )
 
 const (
@@ -22,9 +22,7 @@ const (
 
 // ClientOptions 配置 CodexJsonRpc 客户端行为与事件回调。
 type ClientOptions struct {
-	ProcessStdio            ProcessStdio
-	ProcID                  string
-	InitialEvents           []pluginapi.ProcessStdioEvent
+	Process                 enginekit.Process
 	MaxLineBytes            int
 	MaxPendingRequests      int
 	DefaultRequestTimeout   time.Duration
@@ -46,10 +44,9 @@ type pendingEntry struct {
 	ch     chan pendingReply
 }
 
-// Client 维护单条 codex app-server 连接的双向请求关联、字节级换行切帧与超限溢出保护。
+// Client 维护单条 codex app-server 原生管道连接的双向请求关联、字节级换行切帧与超限溢出保护。
 type Client struct {
-	stdio                   ProcessStdio
-	procID                  string
+	proc                    enginekit.Process
 	maxLineBytes            int
 	maxPending              int
 	defaultTimeout          time.Duration
@@ -60,15 +57,15 @@ type Client struct {
 	onTransportError        func(err error)
 	logger                  Logger
 
-	writeMu     sync.Mutex
-	unsubscribe func()
-	lifeCtx     context.Context
-	lifeCancel  context.CancelFunc
+	writeMu    sync.Mutex
+	lifeCtx    context.Context
+	lifeCancel context.CancelFunc
 
 	mu                 sync.Mutex
 	nextID             int64
 	closed             bool
 	closeErr           error
+	closedCh           chan struct{}
 	sawStdout          bool
 	pending            map[string]pendingEntry
 	lineBuf            []byte
@@ -79,7 +76,7 @@ type Client struct {
 	stderrTail         []byte
 }
 
-// NewClient 创建并订阅指定 procID 的容错 JSON-RPC 客户端，支持同步回放早期事件。
+// NewClient 基于直跑子进程原生 stdio 管道创建并启动容错 JSON-RPC 客户端。
 func NewClient(opts ClientOptions) *Client {
 	maxLine := opts.MaxLineBytes
 	if maxLine <= 0 {
@@ -91,8 +88,7 @@ func NewClient(opts ClientOptions) *Client {
 	}
 	lifeCtx, lifeCancel := context.WithCancel(context.Background())
 	c := &Client{
-		stdio:                   opts.ProcessStdio,
-		procID:                  opts.ProcID,
+		proc:                    opts.Process,
 		maxLineBytes:            maxLine,
 		maxPending:              maxPending,
 		defaultTimeout:          opts.DefaultRequestTimeout,
@@ -104,36 +100,29 @@ func NewClient(opts ClientOptions) *Client {
 		logger:                  opts.Logger,
 		lifeCtx:                 lifeCtx,
 		lifeCancel:              lifeCancel,
+		closedCh:                make(chan struct{}),
 		pending:                 make(map[string]pendingEntry),
 	}
 
-	for _, ev := range opts.InitialEvents {
-		c.IngestEvent(ev)
+	if opts.Process == nil {
+		c.finalizeClose(errors.New("Codex JSON-RPC transport requires non-nil Process"))
+		return c
 	}
-	if !c.IsClosed() {
-		unsub := opts.ProcessStdio.OnEvent(opts.ProcID, func(ev pluginapi.ProcessStdioEvent) {
-			c.handleProcessEvent(ev)
-		})
-		c.mu.Lock()
-		if c.closed {
-			c.mu.Unlock()
-			if unsub != nil {
-				unsub()
-			}
-		} else {
-			c.unsubscribe = unsub
-			c.mu.Unlock()
-		}
-	}
-	return c
-}
 
-// IngestEvent 同步注入早期事件（仅按 procID 过滤）。
-func (c *Client) IngestEvent(ev pluginapi.ProcessStdioEvent) {
-	if ev.ProcID != c.procID {
-		return
+	stdoutDone := make(chan struct{})
+	stderrDone := make(chan struct{})
+	if stdout := opts.Process.Stdout(); stdout != nil {
+		go c.readStdoutLoop(stdout, stdoutDone)
+	} else {
+		close(stdoutDone)
 	}
-	c.handleProcessEvent(ev)
+	if stderr := opts.Process.Stderr(); stderr != nil {
+		go c.readStderrLoop(stderr, stderrDone)
+	} else {
+		close(stderrDone)
+	}
+	go c.waitProcessLoop(stdoutDone, stderrDone)
+	return c
 }
 
 // IsClosed 报告客户端是否已关闭。
@@ -199,6 +188,10 @@ func (c *Client) Request(ctx context.Context, method string, params any, timeout
 	}
 	if err := c.writeFrame(ctx, frame); err != nil {
 		c.removePending(id.Key)
+		// 若写帧失败源于子进程已退出（如 EPIPE），短暂等待退出协程收敛结构化 ProcessExitError。
+		if exitErr := c.waitCloseErrBrief(200 * time.Millisecond); exitErr != nil {
+			return nil, exitErr
+		}
 		return nil, err
 	}
 
@@ -256,6 +249,28 @@ func (c *Client) removePending(key string) {
 	c.mu.Unlock()
 }
 
+func (c *Client) waitCloseErrBrief(timeout time.Duration) error {
+	select {
+	case <-c.closedCh:
+		c.mu.Lock()
+		err := c.closeErr
+		c.mu.Unlock()
+		return err
+	default:
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-c.closedCh:
+		c.mu.Lock()
+		err := c.closeErr
+		c.mu.Unlock()
+		return err
+	case <-timer.C:
+		return nil
+	}
+}
+
 func (c *Client) finalizeClose(err error) {
 	c.mu.Lock()
 	if c.closed {
@@ -264,17 +279,13 @@ func (c *Client) finalizeClose(err error) {
 	}
 	c.closed = true
 	c.closeErr = err
-	unsub := c.unsubscribe
-	c.unsubscribe = nil
+	close(c.closedCh)
 	c.resetLineStateLocked()
 	pending := c.pending
 	c.pending = make(map[string]pendingEntry)
 	c.mu.Unlock()
 
 	c.lifeCancel()
-	if unsub != nil {
-		unsub()
-	}
 	for _, entry := range pending {
 		entry.ch <- pendingReply{err: err}
 	}
@@ -288,6 +299,9 @@ func (c *Client) writeFrame(ctx context.Context, frame any) error {
 	raw = append(raw, '\n')
 	if ctx == nil {
 		ctx = c.lifeCtx
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 
 	c.writeMu.Lock()
@@ -303,21 +317,32 @@ func (c *Client) writeFrame(ctx context.Context, frame any) error {
 		}
 		return errors.New("Codex JSON-RPC transport is closed")
 	}
-
-	// 按 process.stdio 单块上限（180 KiB）自动分块顺序写入并支持 Busy/QuotaExceeded 退避重试。
-	// 若已写出部分分块后失败，必须立即关闭连接，防止半帧污染子进程 stdin。
-	chunks := (len(raw) + pluginapi.MaxStdioChunkBytes - 1) / pluginapi.MaxStdioChunkBytes
-	if chunks < 1 {
-		chunks = 1
+	if c.proc == nil || c.proc.Stdin() == nil {
+		return errors.New("Codex JSON-RPC stdin is unavailable")
 	}
-	wctx, cancel := context.WithTimeout(ctx, time.Duration(chunks)*10*time.Second)
-	defer cancel()
-	partial, werr := enginekit.WriteChunked(wctx, c.stdio, c.procID, raw, c.lifeCtx.Done(), enginekit.WriteRetryOptions{})
+
+	// 直接写入原生 stdin 管道；若已写出部分字节后失败，必须立即关闭连接以防半帧污染对端解析。
+	written, werr := writeAllBytes(c.proc.Stdin(), raw)
 	if werr != nil {
-		if partial {
+		if written > 0 {
 			c.Close(werr)
 		}
 		return werr
 	}
 	return nil
+}
+
+func writeAllBytes(w io.Writer, data []byte) (int, error) {
+	total := 0
+	for total < len(data) {
+		n, err := w.Write(data[total:])
+		total += n
+		if err != nil {
+			return total, err
+		}
+		if n == 0 {
+			return total, io.ErrShortWrite
+		}
+	}
+	return total, nil
 }

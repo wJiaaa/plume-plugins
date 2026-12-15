@@ -1,5 +1,5 @@
-// engine_catalog.go 负责将 ACP 发现的模型与斜杠命令转换为严格满足 v2.2 协议 Schema 的引擎元数据，
-// 并结合 acpkit.SanitizeTurnEvent/SanitizeTurnResult 执行载荷清洗与 256 KiB 双预算截断。
+// engine_catalog.go 负责将各 ACP 槽位发现的模型与斜杠命令转换为严格满足 v2.3 协议 Schema 的引擎元数据，
+// 按真实 engineID 标注并执行跨槽位总量上限（模型 <= 256、命令 <= 128）及 256 KiB 载荷双预算清洗。
 package app
 
 import (
@@ -13,11 +13,13 @@ import (
 	"github.com/wJiaaa/plume-plugins/pkg/acpkit"
 	"github.com/wJiaaa/plume-plugins/pkg/enginekit"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/antigravity"
+	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/presets"
 	"github.com/wJiaaa/plume/pkg/pluginapi"
 )
 
 const (
 	maxEngineModels       = 256
+	maxEngineCommands     = 128
 	maxModelNameRunes     = 128
 	maxThinkingOptions    = 16
 	maxThinkingIDRunes    = 64
@@ -27,7 +29,11 @@ const (
 	maxCommandHintRunes   = 128
 )
 
-func toEngineModels(models []antigravity.DiscoveredModel) []pluginapi.EngineModel {
+func toEngineModels(engineID string, models []antigravity.DiscoveredModel) []pluginapi.EngineModel {
+	eid := strings.ToLower(strings.TrimSpace(engineID))
+	if eid == "" {
+		eid = presets.EngineAntigravity
+	}
 	limit := len(models)
 	if limit > maxEngineModels {
 		limit = maxEngineModels
@@ -43,7 +49,7 @@ func toEngineModels(models []antigravity.DiscoveredModel) []pluginapi.EngineMode
 			name = modelID
 		}
 		em := pluginapi.EngineModel{
-			EngineID:         antigravity.EngineID,
+			EngineID:         eid,
 			ModelID:          modelID,
 			Name:             name,
 			ContextWindow:    m.ContextWindow,
@@ -78,7 +84,7 @@ func toEngineModels(models []antigravity.DiscoveredModel) []pluginapi.EngineMode
 	return out
 }
 
-func catalogFromSnapshot(snap enginekit.CatalogSnapshot) antigravity.DiscoveredCatalog {
+func catalogFromSnapshot(engineID string, snap enginekit.CatalogSnapshot) antigravity.DiscoveredCatalog {
 	models := make([]antigravity.DiscoveredModel, 0, len(snap.Models))
 	for _, m := range snap.Models {
 		thinkOpts := make([]string, 0, len(m.ThinkingOptions))
@@ -100,6 +106,7 @@ func catalogFromSnapshot(snap enginekit.CatalogSnapshot) antigravity.DiscoveredC
 	}
 	return antigravity.DiscoveredCatalog{
 		SchemaVersion: snap.SchemaVersion,
+		EngineID:      engineID,
 		Fingerprint:   snap.Fingerprint,
 		Version:       snap.Version,
 		Models:        models,
@@ -126,12 +133,22 @@ func slashCommandsFromEngine(cmds []pluginapi.EngineSlashCommand) []acpkit.Slash
 	return out
 }
 
-func toEngineSlashCommands(cmds []acpkit.SlashCommand) []pluginapi.EngineSlashCommand {
-	filtered := antigravity.FilterSlashCommands(cmds)
-	out := make([]pluginapi.EngineSlashCommand, 0, min(len(filtered), pluginapi.MaxEngineSlashCommands))
+func toEngineSlashCommands(engineID string, dialect acpkit.Dialect, cmds []acpkit.SlashCommand) []pluginapi.EngineSlashCommand {
+	eid := strings.ToLower(strings.TrimSpace(engineID))
+	if eid == "" {
+		eid = presets.EngineAntigravity
+	}
+	filtered := cmds
+	if dialect != nil {
+		filtered = dialect.FilterSlashCommands(cmds)
+	} else {
+		filtered = antigravity.FilterSlashCommands(cmds)
+	}
+	capLimit := min(len(filtered), min(maxEngineCommands, pluginapi.MaxEngineSlashCommands))
+	out := make([]pluginapi.EngineSlashCommand, 0, capLimit)
 	seen := make(map[string]struct{}, len(filtered))
 	for _, c := range filtered {
-		if len(out) >= pluginapi.MaxEngineSlashCommands {
+		if len(out) >= maxEngineCommands || len(out) >= pluginapi.MaxEngineSlashCommands {
 			break
 		}
 		name := sanitizeSlashCommandName(c.Name)
@@ -144,7 +161,7 @@ func toEngineSlashCommands(cmds []acpkit.SlashCommand) []pluginapi.EngineSlashCo
 		}
 		seen[key] = struct{}{}
 		item := pluginapi.EngineSlashCommand{
-			EngineID:    antigravity.EngineID,
+			EngineID:    eid,
 			Name:        name,
 			Description: sanitizeDisplayText(c.Description, maxCommandDescRunes),
 		}
@@ -216,9 +233,11 @@ func thinkingLabel(level string) string {
 		return "Medium"
 	case "high":
 		return "High"
+	case "xhigh", "max":
+		return "Max"
 	case "minimal":
 		return "Minimal"
-	case "off", "none":
+	case "off", "none", "disabled":
 		return "Off"
 	default:
 		return level
@@ -226,7 +245,7 @@ func thinkingLabel(level string) string {
 }
 
 const (
-	payloadTruncSuffix     = "\n[...内容超出 256 KiB 协议上限已安全截断]"
+	payloadTruncSuffix     = "\n[...truncated at 256 KiB protocol limit]"
 	maxOpaqueRefBytes      = 128
 	maxToolNameRunes       = 128
 	maxDiffPathBytes       = 4096
@@ -330,7 +349,7 @@ func sanitizeToolInputRaw(raw json.RawMessage) json.RawMessage {
 	return fallback
 }
 
-// sanitizeTurnEvent 确保所有流式事件严格满足 v2.2 DecodeEngineTurnEvent 256 KiB、前像枚举与字段合法性约束。
+// sanitizeTurnEvent 确保所有流式事件严格满足 v2.3 DecodeEngineTurnEvent 256 KiB、前像枚举与字段合法性约束。
 func sanitizeTurnEvent(ev pluginapi.EngineTurnEvent) pluginapi.EngineTurnEvent {
 	ev = acpkit.SanitizeTurnEvent(ev)
 	if ev.ToolCallID != "" {
@@ -356,7 +375,7 @@ func sanitizeTurnEvent(ev pluginapi.EngineTurnEvent) pluginapi.EngineTurnEvent {
 	return ev
 }
 
-// sanitizeTurnResult 确保终态回合结果严格满足 v2.2 DecodeEngineTurnResult 256 KiB 载荷约束。
+// sanitizeTurnResult 确保终态回合结果严格满足 v2.3 DecodeEngineTurnResult 256 KiB 载荷约束。
 func sanitizeTurnResult(res pluginapi.EngineTurnResult) pluginapi.EngineTurnResult {
 	res = acpkit.SanitizeTurnResult(res)
 	res.Text = truncatePayloadText(res.Text, safeResultSingleBudget, safePayloadJSONBudget)

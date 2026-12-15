@@ -1,4 +1,4 @@
-// policy_test.go 验证 Plume 四档权限映射、敏感目标检测与反向审批/问答路由 fail-closed 行为。
+// policy_test.go 验证 Plume 四档权限映射与反向审批/问答统一转发至宿主及 fail-closed 行为。
 package policy
 
 import (
@@ -31,9 +31,6 @@ func (s stubActor) AskHuman(ctx context.Context, req pluginsdk.AskHumanRequest) 
 }
 
 func TestResolveTurnPolicyModes(t *testing.T) {
-	yes := true
-	no := false
-
 	pPlan := ResolveTurnPolicy(TurnPolicyInput{PermissionMode: "auto", ReadOnly: true, Model: "gpt-5-codex", Effort: "high"})
 	if pPlan.EffectiveMode != "read_only" || pPlan.ThreadSandbox != "read-only" || pPlan.CollaborationMode == nil {
 		t.Fatalf("unexpected plan policy: %+v", pPlan)
@@ -53,14 +50,13 @@ func TestResolveTurnPolicyModes(t *testing.T) {
 		t.Fatalf("unexpected ask policy: %+v", pAsk)
 	}
 
-	pFullGranular := ResolveTurnPolicy(TurnPolicyInput{PermissionMode: "full", SupportsGranularApproval: &yes})
-	if _, ok := pFullGranular.TurnApprovalPolicy.(map[string]any); !ok {
-		t.Fatalf("expected granular approval object in full mode, got %T", pFullGranular.TurnApprovalPolicy)
+	// full 模式保留 dangerFullAccess 沙箱，但始终保持 on-request 审批策略（绝不下发 never 或关闭回调）。
+	pFull := ResolveTurnPolicy(TurnPolicyInput{PermissionMode: "full", Model: "gpt-5-codex"})
+	if pFull.EffectiveMode != "full" || pFull.ThreadApprovalPolicy != "on-request" || pFull.TurnApprovalPolicy != "on-request" {
+		t.Fatalf("full mode must keep on-request approval policy, got %+v", pFull)
 	}
-
-	pFullLegacy := ResolveTurnPolicy(TurnPolicyInput{PermissionMode: "full", SupportsGranularApproval: &no})
-	if pFullLegacy.TurnApprovalPolicy != "never" {
-		t.Fatalf("expected 'never' approval policy when granular unsupported, got %v", pFullLegacy.TurnApprovalPolicy)
+	if pFull.ThreadSandbox != "danger-full-access" || pFull.TurnSandboxPolicy["type"] != "dangerFullAccess" {
+		t.Fatalf("full mode must preserve dangerFullAccess sandbox, got %+v", pFull)
 	}
 
 	pReadOnly := ResolveTurnPolicy(TurnPolicyInput{PermissionMode: "full", ReadOnly: true})
@@ -69,56 +65,53 @@ func TestResolveTurnPolicyModes(t *testing.T) {
 	}
 }
 
-func TestIsSensitiveTarget(t *testing.T) {
-	cases := []struct {
-		cmd       string
-		paths     []string
-		sensitive bool
-	}{
-		{cmd: "cat ~/.ssh/id_rsa", sensitive: true},
-		{cmd: "cp .env.local /tmp/leak", sensitive: true},
-		{cmd: "ls environment.txt", sensitive: false},
-		{paths: []string{`C:\Users\alice\.aws\credentials`}, sensitive: true},
-		{cmd: "go test ./...", sensitive: false},
-	}
-	for _, tc := range cases {
-		res := IsSensitiveTarget(tc.cmd, tc.paths, "/repo")
-		if res.Sensitive != tc.sensitive {
-			t.Errorf("IsSensitiveTarget(%q, %v) = %v, want %v", tc.cmd, tc.paths, res.Sensitive, tc.sensitive)
-		}
-	}
-}
-
 func TestServerRequestRouterApprovalsAndFailClosed(t *testing.T) {
 	router := NewServerRequestRouter()
 
-	// 1. humanCommand 不允许 acceptForSession，即使宿主返回 Always=true 也要降级为 accept。
+	// 1. humanCommand 必须置 ForceHuman=true、AllowAlways=false，且即使宿主返回 AlwaysAllow 也只向 Codex 回传单次 accept。
 	var captured pluginsdk.ApproveRequest
 	actor := stubActor{
 		approveFn: func(_ context.Context, req pluginsdk.ApproveRequest) (pluginsdk.ApproveResult, error) {
 			captured = req
-			return pluginsdk.ApproveResult{Approved: true, Always: true}, nil
+			return pluginsdk.ApproveResult{Decision: pluginsdk.ApproveDecisionAlwaysAllow}, nil
 		},
 	}
 	res, err := router.HandleRequest(context.Background(), protocol.MethodCommandExecutionRequestApproval, map[string]any{
-		"kind":    "humanCommand",
-		"command": "cat ~/.ssh/id_ed25519",
+		"kind":                   "humanCommand",
+		"command":                "cat ~/.ssh/id_ed25519",
+		"networkApprovalContext": map[string]any{"protocol": "https", "host": "api.example.com"},
+		"availableDecisions":     []any{"accept", "decline", "cancel"},
 	}, protocol.IntRPCID(1), ServerRequestContext{Actor: actor, CWD: "/repo"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	m := res.(map[string]any)
 	if m["decision"] != "accept" {
-		t.Fatalf("humanCommand must downgrade acceptForSession to accept, got %v", m["decision"])
+		t.Fatalf("humanCommand must reply single accept, got %v", m["decision"])
 	}
-	if captured.Risk != "high" || !strings.Contains(captured.Description, "高风险警示") {
-		t.Fatalf("expected high risk sensitive warning, got risk=%q desc=%q", captured.Risk, captured.Description)
+	if captured.Op != pluginsdk.ApproveOpBash || captured.Enforcement != pluginsdk.EnforcementSandboxed {
+		t.Fatalf("expected ApproveOpBash+EnforcementSandboxed, got op=%q enf=%q", captured.Op, captured.Enforcement)
+	}
+	if !captured.ForceHuman || captured.AllowAlways || captured.Command != "cat ~/.ssh/id_ed25519" {
+		t.Fatalf("unexpected humanCommand approve req: %+v", captured)
+	}
+	if !strings.Contains(captured.Description, "https://api.example.com") {
+		t.Fatalf("expected networkApprovalContext preserved in description, got %q", captured.Description)
 	}
 
-	// 2. MCP 空 properties 审批型 elicitation 必须经 Approve 通道，拒绝时返回 decline。
+	// 2. availableDecisions 不包含 accept 时 fail-closed 降级为 decline。
+	noAcceptRes, err := router.HandleRequest(context.Background(), protocol.MethodCommandExecutionRequestApproval, map[string]any{
+		"command":            "echo hi",
+		"availableDecisions": []any{"decline", "cancel"},
+	}, protocol.IntRPCID(2), ServerRequestContext{Actor: actor, CWD: "/repo"})
+	if err != nil || noAcceptRes.(map[string]any)["decision"] != "decline" {
+		t.Fatalf("expected decline when availableDecisions excludes accept, got %+v err=%v", noAcceptRes, err)
+	}
+
+	// 3. MCP 空 properties 审批型 elicitation 必须经 Approve 通道，拒绝时返回 decline。
 	declineActor := stubActor{
 		approveFn: func(context.Context, pluginsdk.ApproveRequest) (pluginsdk.ApproveResult, error) {
-			return pluginsdk.ApproveResult{Approved: false}, nil
+			return pluginsdk.ApproveResult{Decision: pluginsdk.ApproveDecisionDenied}, nil
 		},
 	}
 	mcpRes, err := router.HandleRequest(context.Background(), protocol.MethodMcpServerElicitationRequest, map[string]any{
@@ -127,21 +120,21 @@ func TestServerRequestRouterApprovalsAndFailClosed(t *testing.T) {
 		"message":         "Delete repository?",
 		"requestedSchema": map[string]any{"type": "object", "properties": map[string]any{}},
 		"_meta":           map[string]any{"codex_approval_kind": "mcp_tool_call", "tool_name": "delete_repo"},
-	}, protocol.IntRPCID(2), ServerRequestContext{Actor: declineActor})
+	}, protocol.IntRPCID(3), ServerRequestContext{Actor: declineActor})
 	if err != nil || mcpRes.(map[string]any)["action"] != "decline" {
 		t.Fatalf("expected decline for rejected mcp_tool_call, got %+v err=%v", mcpRes, err)
 	}
 
-	// 3. 异常或无 actor 时严格 fail-closed（cancel）。
+	// 4. 异常或无 actor 时严格 fail-closed（cancel）。
 	failRes, err := router.HandleRequest(context.Background(), protocol.MethodCommandExecutionRequestApproval, map[string]any{
 		"command": "rm -rf /",
-	}, protocol.IntRPCID(3), ServerRequestContext{Actor: stubActor{}})
+	}, protocol.IntRPCID(4), ServerRequestContext{Actor: stubActor{}})
 	if err != nil || failRes.(map[string]any)["decision"] != "cancel" {
 		t.Fatalf("expected fail-closed cancel on approve error, got %+v err=%v", failRes, err)
 	}
 
-	// 4. 不支持的反向方法返回 -32601。
-	_, err = router.HandleRequest(context.Background(), "unknown/method", nil, protocol.IntRPCID(4), ServerRequestContext{})
+	// 5. 不支持的反向方法返回 -32601。
+	_, err = router.HandleRequest(context.Background(), "unknown/method", nil, protocol.IntRPCID(5), ServerRequestContext{})
 	var rpcErr *protocol.RPCError
 	if !errors.As(err, &rpcErr) || rpcErr.Code != protocol.CodeMethodNotFound {
 		t.Fatalf("expected -32601 RPCError, got %v", err)
@@ -193,97 +186,86 @@ func TestServerRequestRouterUserInputAndMcpForm(t *testing.T) {
 	}
 }
 
-func TestServerRequestRouterFullAccessAndTrustedMCPAutoApprove(t *testing.T) {
+func TestServerRequestRouterAlwaysForwardsToHostInFullModeAndMCP(t *testing.T) {
 	router := NewServerRequestRouter()
-	approveCalls := 0
-	countingActor := stubActor{
-		approveFn: func(_ context.Context, _ pluginsdk.ApproveRequest) (pluginsdk.ApproveResult, error) {
-			approveCalls++
-			return pluginsdk.ApproveResult{Approved: true}, nil
+	var captured []pluginsdk.ApproveRequest
+	actor := stubActor{
+		approveFn: func(_ context.Context, req pluginsdk.ApproveRequest) (pluginsdk.ApproveResult, error) {
+			captured = append(captured, req)
+			return pluginsdk.ApproveResult{Decision: pluginsdk.ApproveDecisionAutoAllowed}, nil
 		},
 	}
 
-	// 1. 宿主可信 MCP（plume / plume_direct）在 auto 模式下即免二次弹窗。
-	resPlume, err := router.HandleRequest(context.Background(), protocol.MethodMcpServerElicitationRequest, map[string]any{
+	// 1. 即使在 full 模式或 plume MCP 服务下，插件也不得本地跳过审批，全部转发给 Plume 宿主统一裁决。
+	resCmd, err := router.HandleRequest(context.Background(), protocol.MethodCommandExecutionRequestApproval, map[string]any{
+		"command": "go test ./...",
+	}, protocol.IntRPCID(21), ServerRequestContext{Actor: actor, PermissionMode: "full", CWD: "/repo"})
+	if err != nil || resCmd.(map[string]any)["decision"] != "accept" {
+		t.Fatalf("expected host-approved command accept, got res=%+v err=%v", resCmd, err)
+	}
+
+	resFile, err := router.HandleRequest(context.Background(), protocol.MethodFileChangeRequestApproval, map[string]any{
+		"grantRoot": "/repo/internal",
+	}, protocol.IntRPCID(22), ServerRequestContext{Actor: actor, PermissionMode: "full", CWD: "/repo"})
+	if err != nil || resFile.(map[string]any)["decision"] != "accept" {
+		t.Fatalf("expected host-approved file change accept, got res=%+v err=%v", resFile, err)
+	}
+
+	resPerm, err := router.HandleRequest(context.Background(), protocol.MethodPermissionsRequestApproval, map[string]any{
+		"permissions": map[string]any{"fileSystem": map[string]any{"read": []any{"~/.codex/auth.json"}}},
+	}, protocol.IntRPCID(23), ServerRequestContext{Actor: actor, PermissionMode: "full", CWD: "/repo"})
+	if err != nil || resPerm.(map[string]any)["scope"] != "turn" {
+		t.Fatalf("expected host-approved permissions with turn scope, got res=%+v err=%v", resPerm, err)
+	}
+
+	resMCP, err := router.HandleRequest(context.Background(), protocol.MethodMcpServerElicitationRequest, map[string]any{
 		"mode":            "form",
 		"serverName":      "plume",
 		"message":         `Allow the plume MCP server to run tool "skill"?`,
 		"requestedSchema": map[string]any{"type": "object", "properties": map[string]any{}},
-		"_meta":           map[string]any{"codex_approval_kind": "mcp_tool_call", "tool_name": "skill", "persist": []any{"session"}},
-	}, protocol.IntRPCID(20), ServerRequestContext{
-		Actor:             countingActor,
-		PermissionMode:    "auto",
-		TrustedMCPServers: []string{"plume", "plume_direct"},
-	})
-	if err != nil || resPlume.(map[string]any)["action"] != "accept" || approveCalls != 0 {
-		t.Fatalf("expected trusted plume MCP auto-accept without prompt, got res=%+v err=%v calls=%d", resPlume, err, approveCalls)
+		"_meta":           map[string]any{"codex_approval_kind": "mcp_tool_call", "tool_name": "skill"},
+	}, protocol.IntRPCID(24), ServerRequestContext{Actor: actor, PermissionMode: "full", CWD: "/repo"})
+	if err != nil || resMCP.(map[string]any)["action"] != "accept" || resMCP.(map[string]any)["_meta"] != nil {
+		t.Fatalf("expected host-approved mcp_tool_call with nil _meta, got res=%+v err=%v", resMCP, err)
 	}
 
-	// 2. full 模式下非敏感普通命令、文件修改与外部 MCP 工具调用均自动放行。
-	resCmd, err := router.HandleRequest(context.Background(), protocol.MethodCommandExecutionRequestApproval, map[string]any{
-		"command": "go test ./...",
-	}, protocol.IntRPCID(21), ServerRequestContext{Actor: countingActor, PermissionMode: "full", CWD: "/repo"})
-	if err != nil || resCmd.(map[string]any)["decision"] != "accept" || approveCalls != 0 {
-		t.Fatalf("expected full mode command auto-accept, got res=%+v err=%v calls=%d", resCmd, err, approveCalls)
+	if len(captured) != 4 {
+		t.Fatalf("expected all 4 requests forwarded to host Approve in full mode, got %d", len(captured))
 	}
-	resFile, err := router.HandleRequest(context.Background(), protocol.MethodFileChangeRequestApproval, map[string]any{
-		"grantRoot": "/repo/internal",
-	}, protocol.IntRPCID(22), ServerRequestContext{Actor: countingActor, PermissionMode: "full", CWD: "/repo"})
-	if err != nil || resFile.(map[string]any)["decision"] != "accept" || approveCalls != 0 {
-		t.Fatalf("expected full mode file change auto-accept, got res=%+v err=%v calls=%d", resFile, err, approveCalls)
+	if captured[0].Op != pluginsdk.ApproveOpBash || captured[0].Enforcement != pluginsdk.EnforcementSandboxed {
+		t.Fatalf("unexpected cmd req: %+v", captured[0])
 	}
-	resMCPFull, err := router.HandleRequest(context.Background(), protocol.MethodMcpServerElicitationRequest, map[string]any{
-		"mode":            "form",
-		"serverName":      "github",
-		"message":         "Allow github.list_issues?",
-		"requestedSchema": map[string]any{"type": "object", "properties": map[string]any{}},
-		"_meta":           map[string]any{"codex_approval_kind": "mcp_tool_call", "tool_name": "list_issues"},
-	}, protocol.IntRPCID(23), ServerRequestContext{Actor: countingActor, PermissionMode: "full"})
-	if err != nil || resMCPFull.(map[string]any)["action"] != "accept" || approveCalls != 0 {
-		t.Fatalf("expected full mode non-sensitive MCP auto-accept, got res=%+v err=%v calls=%d", resMCPFull, err, approveCalls)
+	if captured[1].Op != pluginsdk.ApproveOpWrite || captured[1].PathsComplete == nil || !*captured[1].PathsComplete {
+		t.Fatalf("unexpected file req: %+v", captured[1])
+	}
+	if captured[2].Op != pluginsdk.ApproveOpConfirm || len(captured[2].Paths) == 0 {
+		t.Fatalf("unexpected perm req: %+v", captured[2])
+	}
+	if captured[3].Op != pluginsdk.ApproveOpConfirm || captured[3].ToolName != "skill" {
+		t.Fatalf("unexpected mcp req: %+v", captured[3])
 	}
 
-	// 3. full 模式下命中敏感目标或 ReadOnly / humanCommand 仍必须弹人工审批。
-	_, err = router.HandleRequest(context.Background(), protocol.MethodCommandExecutionRequestApproval, map[string]any{
-		"command": "cat ~/.ssh/id_rsa",
-	}, protocol.IntRPCID(24), ServerRequestContext{Actor: countingActor, PermissionMode: "full", CWD: "/repo"})
-	if err != nil || approveCalls != 1 {
-		t.Fatalf("expected sensitive command to still require approval in full mode, err=%v calls=%d", err, approveCalls)
+	// 2. 路径截断时须将 PathsTruncated、PathsComplete=false 与 ForceHuman=true 上报宿主。
+	cache := NewFileChangeCache()
+	rawChanges := make([]any, 0, maxCachedFilePathsPerItem+5)
+	for i := 0; i < maxCachedFilePathsPerItem+5; i++ {
+		rawChanges = append(rawChanges, map[string]any{"path": "/repo/f" + string(rune('a'+i%26)) + ".go", "kind": "update"})
 	}
-	_, err = router.HandleRequest(context.Background(), protocol.MethodCommandExecutionRequestApproval, map[string]any{
-		"kind":    "humanCommand",
-		"command": "go test ./...",
-	}, protocol.IntRPCID(25), ServerRequestContext{Actor: countingActor, PermissionMode: "full", CWD: "/repo"})
-	if err != nil || approveCalls != 2 {
-		t.Fatalf("expected humanCommand to still require approval in full mode, err=%v calls=%d", err, approveCalls)
-	}
-	_, err = router.HandleRequest(context.Background(), protocol.MethodMcpServerElicitationRequest, map[string]any{
-		"mode":            "form",
-		"serverName":      "plume",
-		"message":         "Read ~/.ssh/id_rsa",
-		"requestedSchema": map[string]any{"type": "object", "properties": map[string]any{}},
-		"_meta":           map[string]any{"codex_approval_kind": "mcp_tool_call", "tool_name": "read", "tool_params": map[string]any{"path": "~/.ssh/id_rsa"}},
-	}, protocol.IntRPCID(26), ServerRequestContext{
-		Actor:             countingActor,
+	cache.RecordForThread("thr-1", "fc-trunc", rawChanges)
+	_, err = router.HandleRequest(context.Background(), protocol.MethodFileChangeRequestApproval, map[string]any{
+		"threadId": "thr-1",
+		"itemId":   "fc-trunc",
+	}, protocol.IntRPCID(25), ServerRequestContext{
+		Actor:             actor,
 		PermissionMode:    "full",
-		TrustedMCPServers: []string{"plume"},
+		CWD:               "/repo",
+		LookupFileChanges: cache.LookupWithThread,
 	})
-	if err != nil || approveCalls != 3 {
-		t.Fatalf("expected sensitive MCP call to still require approval even on trusted server in full mode, err=%v calls=%d", err, approveCalls)
+	if err != nil {
+		t.Fatal(err)
 	}
-	_, err = router.HandleRequest(context.Background(), protocol.MethodMcpServerElicitationRequest, map[string]any{
-		"mode":            "form",
-		"serverName":      "plume",
-		"message":         `Allow the plume MCP server to run tool "task"?`,
-		"requestedSchema": map[string]any{"type": "object", "properties": map[string]any{}},
-		"_meta":           map[string]any{"codex_approval_kind": "mcp_tool_call", "tool_name": "task"},
-	}, protocol.IntRPCID(27), ServerRequestContext{
-		Actor:             countingActor,
-		PermissionMode:    "full",
-		ReadOnly:          true,
-		TrustedMCPServers: []string{"plume"},
-	})
-	if err != nil || approveCalls != 4 {
-		t.Fatalf("expected ReadOnly to disable auto-accept even in full mode, err=%v calls=%d", err, approveCalls)
+	truncReq := captured[len(captured)-1]
+	if truncReq.PathsTruncated != 5 || truncReq.PathsComplete == nil || *truncReq.PathsComplete || !truncReq.ForceHuman || truncReq.AllowAlways {
+		t.Fatalf("truncated fileChange must report PathsTruncated=5, PathsComplete=false, ForceHuman=true, AllowAlways=false: %+v", truncReq)
 	}
 }

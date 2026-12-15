@@ -3,6 +3,7 @@ package policy
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -104,7 +105,7 @@ func TestFileChangeCachePatchUpdatedHydratesApproval(t *testing.T) {
 		Actor: stubActor{
 			approveFn: func(_ context.Context, req pluginsdk.ApproveRequest) (pluginsdk.ApproveResult, error) {
 				captured = req
-				return pluginsdk.ApproveResult{Approved: false}, nil
+				return pluginsdk.ApproveResult{Decision: pluginsdk.ApproveDecisionDenied}, nil
 			},
 		},
 		CWD:               "/repo",
@@ -113,8 +114,9 @@ func TestFileChangeCachePatchUpdatedHydratesApproval(t *testing.T) {
 	if err != nil || res.(map[string]any)["decision"] != "decline" {
 		t.Fatalf("unexpected approval result: %+v err=%v", res, err)
 	}
-	if captured.Risk != "high" || !strings.Contains(captured.Description, "/Users/alice/.ssh/config") || !strings.Contains(captured.Description, "变更预览") {
-		t.Fatalf("expected hydrated sensitive path and diff preview, got risk=%q desc=%q", captured.Risk, captured.Description)
+	if captured.Op != pluginsdk.ApproveOpWrite || captured.Enforcement != pluginsdk.EnforcementSandboxed ||
+		!slices.Contains(captured.Paths, "/Users/alice/.ssh/config") || !strings.Contains(captured.Description, "变更预览") {
+		t.Fatalf("expected hydrated sensitive path and diff preview, got op=%q paths=%v desc=%q", captured.Op, captured.Paths, captured.Description)
 	}
 }
 
@@ -143,17 +145,17 @@ func TestFileChangeCacheMovePathMultiFileAndPathCleanSecurity(t *testing.T) {
 		Actor: stubActor{
 			approveFn: func(_ context.Context, req pluginsdk.ApproveRequest) (pluginsdk.ApproveResult, error) {
 				moveReq = req
-				return pluginsdk.ApproveResult{Approved: false}, nil
+				return pluginsdk.ApproveResult{Decision: pluginsdk.ApproveDecisionDenied}, nil
 			},
 		},
 		CWD:               "/repo",
 		LookupFileChanges: cache.LookupWithThread,
 	})
-	if moveReq.Risk != "high" || !strings.Contains(moveReq.Description, "/repo/.env") {
-		t.Fatalf("move_path targeting .env must trigger high risk, got risk=%q desc=%q", moveReq.Risk, moveReq.Description)
+	if moveReq.Op != pluginsdk.ApproveOpWrite || !slices.Contains(moveReq.Paths, "/repo/.env") {
+		t.Fatalf("move_path targeting .env must be forwarded in ApproveRequest.Paths, got paths=%v desc=%q", moveReq.Paths, moveReq.Description)
 	}
 
-	// 2. 40 个文件变更，第 40 个是敏感文件 /Users/alice/.codex/./auth.json（同时测超 32 文件与 ./ 规范化）。
+	// 2. 40 个文件变更，第 40 个是敏感文件 /Users/alice/.codex/./auth.json（验证全部 40 条路径均完整上报宿主）。
 	many := make([]any, 0, 40)
 	for i := 0; i < 39; i++ {
 		many = append(many, map[string]any{"path": "/repo/src/f" + string(rune('a'+i%26)) + ".go", "kind": "update"})
@@ -168,17 +170,17 @@ func TestFileChangeCacheMovePathMultiFileAndPathCleanSecurity(t *testing.T) {
 		Actor: stubActor{
 			approveFn: func(_ context.Context, req pluginsdk.ApproveRequest) (pluginsdk.ApproveResult, error) {
 				manyReq = req
-				return pluginsdk.ApproveResult{Approved: false}, nil
+				return pluginsdk.ApproveResult{Decision: pluginsdk.ApproveDecisionDenied}, nil
 			},
 		},
 		CWD:               "/repo",
 		LookupFileChanges: cache.LookupWithThread,
 	})
-	if manyReq.Risk != "high" {
-		t.Fatalf("40th file targeting .codex/./auth.json must trigger high risk, got risk=%q desc=%q", manyReq.Risk, manyReq.Description)
+	if !slices.Contains(manyReq.Paths, "/Users/alice/.codex/./auth.json") {
+		t.Fatalf("40th file targeting .codex/./auth.json must be forwarded in Paths, got %v", manyReq.Paths)
 	}
 
-	// 3. 缓存未命中且无 grantRoot/paths 时保守升为高风险警示。
+	// 3. 缓存未命中且无 grantRoot/paths 时保守设置 PathsComplete=false 与 ForceHuman=true。
 	var unknownReq pluginsdk.ApproveRequest
 	_, _ = router.HandleRequest(context.Background(), protocol.MethodFileChangeRequestApproval, map[string]any{
 		"threadId": "thr-main",
@@ -187,13 +189,13 @@ func TestFileChangeCacheMovePathMultiFileAndPathCleanSecurity(t *testing.T) {
 		Actor: stubActor{
 			approveFn: func(_ context.Context, req pluginsdk.ApproveRequest) (pluginsdk.ApproveResult, error) {
 				unknownReq = req
-				return pluginsdk.ApproveResult{Approved: false}, nil
+				return pluginsdk.ApproveResult{Decision: pluginsdk.ApproveDecisionDenied}, nil
 			},
 		},
 		CWD:               "/repo",
 		LookupFileChanges: cache.LookupWithThread,
 	})
-	if unknownReq.Risk != "high" || !strings.Contains(unknownReq.Description, "未能获取") {
-		t.Fatalf("unknown file change target must escalate to high risk, got risk=%q desc=%q", unknownReq.Risk, unknownReq.Description)
+	if !unknownReq.ForceHuman || unknownReq.PathsComplete == nil || *unknownReq.PathsComplete || !strings.Contains(unknownReq.Description, "未能获取") {
+		t.Fatalf("unknown file change target must set ForceHuman=true and PathsComplete=false, got %+v", unknownReq)
 	}
 }

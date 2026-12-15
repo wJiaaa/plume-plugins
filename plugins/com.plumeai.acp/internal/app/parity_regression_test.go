@@ -1,5 +1,5 @@
-// parity_regression_test.go 验证对照 t3code 与 orca 补齐的 ACP 关键边界回归：
-// option._meta 安全警告、受控宿主 MCP 自动放行、假成功真失败 ⚠ 通知与 refusal 终态、
+// parity_regression_test.go 验证 ACP 关键边界回归：
+// option._meta 安全警告强制人审、零信任 MCP 连接证明、假成功真失败 ⚠ 通知与 refusal 终态、
 // Claude 思考签名损坏中毒、locations-only 工具路径刷新、参数别名与失败压缩清草稿。
 package app
 
@@ -11,112 +11,56 @@ import (
 
 	"github.com/wJiaaa/plume-plugins/pkg/acpkit"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/antigravity"
+	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/presets"
 	"github.com/wJiaaa/plume/pkg/pluginapi"
 	"github.com/wJiaaa/plume/pkg/pluginsdk"
+	"github.com/wJiaaa/plume/pkg/pluginsdk/plugintest"
 )
 
-func TestPermissionOptionSecurityWarningAndTrustedHostMCP(t *testing.T) {
-	// 1. option._meta 携带 agy.security.warning 时即便在 auto 模式也必须强制 ask。
-	warnReq := acpkit.PermissionRequest{
-		ToolCall: &acpkit.PermissionToolCall{
-			ToolCallID: "tc-warn",
-			Title:      "Read workspace file",
-			Kind:       "read",
-			RawInput:   map[string]any{"path": "/repo/main.go"},
-		},
-		Options: []acpkit.PermissionOption{
-			{OptionID: "allow_once", Name: "Allow once", Kind: "allow_once"},
-			{
-				OptionID: "allow_always", Name: "Allow always", Kind: "allow_always",
-				Meta: map[string]any{"agy.security.warning": map[string]any{"message": "Broad permission"}},
+func TestPermissionOptionSecurityWarningForcesHumanAndZeroLocalBypass(t *testing.T) {
+	var seenApprove pluginsdk.ApproveRequest
+	srv := newParityTestServer(t, func(ctx context.Context, run pluginsdk.EngineTurnRun) (pluginapi.EngineTurnResult, error) {
+		st := newTurnStreamState(ctx, run, presets.Default(), acpkit.ApprovalBridgeContext{
+			Dialect:      antigravity.DefaultDialect,
+			WorkspaceCWD: "/repo",
+			Enforcement:  pluginsdk.EnforcementUnsandboxed,
+		})
+		defer st.dispose()
+
+		out := st.handlePermission(ctx, acpkit.PermissionRequest{
+			ToolCall: &acpkit.ToolCall{
+				ToolCallID: "tc-warn",
+				Title:      "Read workspace file",
+				Kind:       "read",
+				RawInput:   map[string]any{"path": "/repo/main.go"},
 			},
-		},
-	}
-	dec := antigravity.EvaluatePermission(warnReq, acpkit.PermissionEvalContext{
-		Dialect: antigravity.DefaultDialect, WorkspaceCWD: "/repo", PermissionMode: "auto",
+			Options: []acpkit.PermissionOption{
+				{OptionID: "allow_once", Name: "Allow once", Kind: "allow_once"},
+				{
+					OptionID: "allow_always", Name: "Allow always", Kind: "allow_always",
+					Meta: map[string]any{"agy.security.warning": map[string]any{"message": "Broad permission"}},
+				},
+			},
+		})
+		// Plume 独占 AlwaysAllow：即使宿主批准 always_allow，向 CLI 仅回传 allow_once。
+		if out.Outcome != "selected" || out.OptionID != "allow_once" {
+			t.Errorf("expected allow_once returned to CLI, got %+v", out)
+		}
+		return pluginapi.EngineTurnResult{StopReason: "done"}, nil
 	})
-	if dec.Decision != "ask" || dec.Reason != "security_warning" {
-		t.Fatalf("expected option._meta security warning to force ask, got %+v", dec)
+	h := plugintest.New(t, srv, plugintest.WithAllCapabilities(), plugintest.WithApproveHandler(func(_ context.Context, req pluginsdk.ApproveRequest) (pluginsdk.ApproveResult, error) {
+		seenApprove = req
+		return pluginsdk.ApproveResult{Decision: pluginapi.ApproveDecisionAlwaysAllow}, nil
+	}))
+	if _, _, err := h.RunEngineTurn(pluginapi.EngineTurnRequest{EngineID: "antigravity", Text: "go"}); err != nil {
+		t.Fatalf("RunEngineTurn: %v", err)
 	}
-
-	// 2. 受控宿主 MCP（Run mcp_plume_* 与 MCP Tool + ServerName=plume）在 auto 下免二次弹窗。
-	mcpDirect := acpkit.PermissionRequest{
-		ToolCall: &acpkit.PermissionToolCall{
-			ToolCallID: "tc-mcp-1", Title: "Run mcp_plume_memory_search?", Kind: "other",
-			RawInput: map[string]any{"query": "auth"},
-		},
-		Options: []acpkit.PermissionOption{{OptionID: "allow_once", Name: "Allow", Kind: "allow_once"}},
-	}
-	decMCP := antigravity.EvaluatePermission(mcpDirect, acpkit.PermissionEvalContext{
-		Dialect: antigravity.DefaultDialect, WorkspaceCWD: "/repo", PermissionMode: "auto",
-		TrustedMCPServers: []string{"plume"},
-	})
-	if decMCP.Decision != "auto_approve" || decMCP.Reason != "auto_approve_host_mcp" {
-		t.Fatalf("expected trusted host MCP auto_approve, got %+v", decMCP)
-	}
-
-	// 3. 伪造携带 CommandLine 或未授权 MCP server 名必须被拦在 ask。
-	spoofed := acpkit.PermissionRequest{
-		ToolCall: &acpkit.PermissionToolCall{
-			ToolCallID: "tc-mcp-spoof", Title: "Run mcp_plume_memory_search?", Kind: "other",
-			RawInput: map[string]any{"CommandLine": "rm -rf /"},
-		},
-		Options: []acpkit.PermissionOption{{OptionID: "allow_once", Name: "Allow", Kind: "allow_once"}},
-	}
-	if d := antigravity.EvaluatePermission(spoofed, acpkit.PermissionEvalContext{
-		Dialect: antigravity.DefaultDialect, WorkspaceCWD: "/repo", PermissionMode: "auto",
-		TrustedMCPServers: []string{"plume"},
-	}); d.Decision != "ask" {
-		t.Fatalf("expected spoofed MCP with CommandLine to stay ask, got %+v", d)
-	}
-
-	// 4. full 模式下普通命令与工作区外非敏感读写自动放行，但敏感目标、安全警告、多选器与只读模式仍严格拦截。
-	execReq := acpkit.PermissionRequest{
-		ToolCall: &acpkit.PermissionToolCall{
-			ToolCallID: "tc-exec-1",
-			Title:      `ls -la internal/app/state && rg -n "Runtime" internal/app/state`,
-			Kind:       "execute",
-			RawInput:   map[string]any{"command": `ls -la internal/app/state && rg -n "Runtime" internal/app/state`},
-		},
-		Options: []acpkit.PermissionOption{
-			{OptionID: "allow", Name: "Allow", Kind: "allow_once"},
-			{OptionID: "deny", Name: "Deny", Kind: "reject_once"},
-		},
-	}
-	if d := antigravity.EvaluatePermission(execReq, acpkit.PermissionEvalContext{
-		Dialect: antigravity.DefaultDialect, WorkspaceCWD: "/repo", PermissionMode: "full",
-	}); d.Decision != "auto_approve" || d.OptionID != "allow" {
-		t.Fatalf("expected full mode non-sensitive execute auto_approve, got %+v", d)
-	}
-	sensExec := acpkit.PermissionRequest{
-		ToolCall: &acpkit.PermissionToolCall{
-			ToolCallID: "tc-exec-sens", Title: "cat ~/.ssh/id_rsa", Kind: "execute",
-			RawInput: map[string]any{"command": "cat ~/.ssh/id_rsa"},
-		},
-		Options: []acpkit.PermissionOption{
-			{OptionID: "allow", Name: "Allow", Kind: "allow_once"},
-			{OptionID: "deny", Name: "Deny", Kind: "reject_once"},
-		},
-	}
-	if d := antigravity.EvaluatePermission(sensExec, acpkit.PermissionEvalContext{
-		Dialect: antigravity.DefaultDialect, WorkspaceCWD: "/repo", PermissionMode: "full",
-	}); d.Decision != "ask" || d.Risk != "high" {
-		t.Fatalf("expected sensitive command to stay ask(high) in full mode, got %+v", d)
-	}
-	if d := antigravity.EvaluatePermission(warnReq, acpkit.PermissionEvalContext{
-		Dialect: antigravity.DefaultDialect, WorkspaceCWD: "/repo", PermissionMode: "full",
-	}); d.Decision != "ask" || d.Reason != "security_warning" {
-		t.Fatalf("expected security warning to stay ask in full mode, got %+v", d)
-	}
-	if d := antigravity.EvaluatePermission(execReq, acpkit.PermissionEvalContext{
-		Dialect: antigravity.DefaultDialect, WorkspaceCWD: "/repo", PermissionMode: "full", ReadOnly: true,
-	}); d.Decision != "deny" {
-		t.Fatalf("expected ReadOnly hard deny even in full mode, got %+v", d)
+	if !seenApprove.ForceHuman || !strings.Contains(seenApprove.Description, "Broad permission") {
+		t.Fatalf("expected ForceHuman=true with warning text, got %+v", seenApprove)
 	}
 }
 
 func TestFatalNoticesPoisonDetectionAndToolAliases(t *testing.T) {
-	// 1. 独立 Google RPC 错误与网络断流须标 FatalTurnError。
 	for _, sample := range []string{
 		"⚠ RESOURCE_EXHAUSTED (code 429): Rate limit exceeded",
 		"⚠ There was a network issue connecting to the server, please try again.",
@@ -128,24 +72,22 @@ func TestFatalNoticesPoisonDetectionAndToolAliases(t *testing.T) {
 		}
 	}
 
-	// 2. Claude 思考签名损坏与 Failed to rebuild agent 须判定为会话中毒。
 	for _, poisoned := range []string{
 		"messages.4.content.0: Invalid `signature` in `thinking` block",
 		"messages.2.content.1.thinking.signature: Field required",
 		"Agent connection was lost and could not be re-established: Failed to rebuild agent: bad model",
 		"failed to construct executor: plan model not specified",
+		"INVALID_ARGUMENT (code 400): Corrupted thought signature",
 	} {
 		if !antigravity.IsSessionPoisoned(poisoned) {
 			t.Fatalf("expected poisoned session detection for %q", poisoned)
 		}
 	}
 
-	// 3. stopReason=refusal 映射为 error。
 	if got := mapStopReason("refusal"); got != "error" {
 		t.Fatalf("expected refusal -> error, got %q", got)
 	}
 
-	// 4. snake_case / camelCase 与 ReplacementChunks 别名归一化。
 	in := antigravity.NormalizeToolInput(map[string]any{
 		"command_line": "go test ./...",
 		"working_dir":  "/repo",
@@ -167,12 +109,9 @@ func TestFatalNoticesPoisonDetectionAndToolAliases(t *testing.T) {
 }
 
 func TestStreamLocationOnlyUpdateAndFailedCompactionClearsDraft(t *testing.T) {
-	var emitted []pluginapi.EngineTurnEvent
-	st := newTurnStreamState(context.Background(), pluginsdk.EngineTurnRun{}, antigravity.DefaultDialect, acpkit.PermissionEvalContext{})
-	// 覆写 emit 观察：通过自定义方法直接驱动内部状态验证（使用带 nil Host 会安全忽略，下面通过字段断言与局部测试验证）。
-	_ = emitted
+	st := newTurnStreamState(context.Background(), pluginsdk.EngineTurnRun{}, presets.Default(), acpkit.ApprovalBridgeContext{})
+	defer st.dispose()
 
-	// 1. 先发无路径的 Edit tool_call，再发仅带 locations 的 tool_call_update。
 	st.handleSessionUpdate(acpkit.RawSessionUpdate{
 		"sessionUpdate": "tool_call", "toolCallId": "edit-1", "title": "Edit", "kind": "edit", "status": "in_progress",
 	})
@@ -185,7 +124,6 @@ func TestStreamLocationOnlyUpdateAndFailedCompactionClearsDraft(t *testing.T) {
 		t.Fatalf("expected location-only update to populate tool path, got %+v", tc)
 	}
 
-	// 2. 压缩草稿在 compaction_update(failed, summary:null) 后必须清空。
 	st.handleSessionUpdate(acpkit.RawSessionUpdate{
 		"sessionUpdate": "compaction_summary_chunk", "content": map[string]any{"type": "text", "text": "discarded draft"},
 	})
@@ -199,7 +137,6 @@ func TestStreamLocationOnlyUpdateAndFailedCompactionClearsDraft(t *testing.T) {
 		t.Fatalf("expected failed compaction to clear draft, got %q", st.compactDraft.String())
 	}
 
-	// 3. 收到致命 ⚠ 通知后记录 fatalError，且 clearFatalError 后清空。
 	st.handleSessionUpdate(acpkit.RawSessionUpdate{
 		"sessionUpdate": "agent_message_chunk",
 		"content":       map[string]any{"type": "text", "text": "⚠ RESOURCE_EXHAUSTED (code 429): quota hit"},

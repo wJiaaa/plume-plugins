@@ -1,13 +1,18 @@
-// client_frames.go 实现字节级 0x0A 切帧、超限流式溢出缓冲与进程事件接入。
+// client_frames.go 实现原生管道读取循环、字节级 0x0A 切帧、超限流式溢出缓冲与进程退出收敛。
 package protocol
 
 import (
 	"bytes"
 	"errors"
+	"io"
+	"os/exec"
+	"strings"
+	"time"
 
 	"github.com/wJiaaa/plume-plugins/pkg/enginekit"
-	"github.com/wJiaaa/plume/pkg/pluginapi"
 )
+
+const pipeDrainTimeout = 2 * time.Second
 
 type flushedLineRaw struct {
 	normal    string
@@ -17,40 +22,85 @@ type flushedLineRaw struct {
 	total     int
 }
 
-func (c *Client) handleProcessEvent(ev pluginapi.ProcessStdioEvent) {
-	switch ev.Kind {
-	case "stdout":
-		chunk := enginekit.DecodeStdioChunk(ev, true)
-		if len(chunk) == 0 {
+func (c *Client) readStdoutLoop(r io.ReadCloser, done chan<- struct{}) {
+	defer func() {
+		_ = r.Close()
+		close(done)
+	}()
+	buf := make([]byte, 32*1024)
+	for {
+		n, err := r.Read(buf)
+		if n > 0 {
+			c.feedStdoutBytes(buf[:n])
+		}
+		if err != nil {
+			c.flushPendingStdoutTail()
 			return
 		}
-		c.feedStdoutBytes(chunk)
-	case "stderr":
-		chunk := enginekit.DecodeStdioChunk(ev, false)
-		if len(chunk) == 0 {
-			return
-		}
-		c.mu.Lock()
-		if !c.closed {
-			c.stderrTail = enginekit.AppendValidUTF8Tail(c.stderrTail, chunk, maxStderrTailBytes)
-		}
-		c.mu.Unlock()
-	case "error":
-		c.handleTransportErrorEvent(ev)
-	case "exit":
-		c.handleExitEvent(ev)
 	}
 }
 
-func (c *Client) handleTransportErrorEvent(ev pluginapi.ProcessStdioEvent) {
-	msg := ev.Message
-	if msg == "" {
-		msg = "Codex process stdio transport error"
+func (c *Client) readStderrLoop(r io.ReadCloser, done chan<- struct{}) {
+	defer func() {
+		_ = r.Close()
+		close(done)
+	}()
+	buf := make([]byte, 8*1024)
+	for {
+		n, err := r.Read(buf)
+		if n > 0 {
+			c.mu.Lock()
+			if !c.closed {
+				c.stderrTail = enginekit.AppendValidUTF8Tail(c.stderrTail, buf[:n], maxStderrTailBytes)
+			}
+			c.mu.Unlock()
+		}
+		if err != nil {
+			return
+		}
 	}
-	err := errors.New(msg)
-	if c.logger != nil {
-		c.logger.Warn("Codex stdio transport error", "procId", c.procID, "message", msg)
+}
+
+func (c *Client) waitProcessLoop(stdoutDone, stderrDone <-chan struct{}) {
+	waitErr := c.proc.Wait()
+	// 等待管道读协程排干已缓冲的末尾 stdout/stderr 字节，防止 sqlite 诊断信息或末尾响应被截断。
+	waitPipeDrain(stdoutDone, pipeDrainTimeout)
+	waitPipeDrain(stderrDone, pipeDrainTimeout)
+	c.handleProcessExit(waitErr)
+}
+
+func waitPipeDrain(done <-chan struct{}, timeout time.Duration) {
+	if done == nil {
+		return
 	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+	}
+}
+
+func (c *Client) flushPendingStdoutTail() {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return
+	}
+	tail, hasTail := c.flushCurrentLineLocked()
+	c.mu.Unlock()
+	if !hasTail {
+		return
+	}
+	if tail.oversized {
+		c.handleOversizedLine(tail.head, tail.tail, tail.total)
+	} else if tail.normal != "" {
+		c.processDecodedLine(tail.normal)
+	}
+}
+
+func (c *Client) handleProcessExit(waitErr error) {
+	c.flushPendingStdoutTail()
 
 	c.mu.Lock()
 	if c.closed {
@@ -61,51 +111,13 @@ func (c *Client) handleTransportErrorEvent(ev pluginapi.ProcessStdioEvent) {
 	sawStdout := c.sawStdout
 	c.mu.Unlock()
 
-	exitErr := NewProcessExitError(-1, false, "", stderr, sawStdout)
-	if exitErr.Reason == ExitReasonOther {
-		exitErr.Message = msg
-	}
-	c.finalizeClose(exitErr)
-	if c.onExit != nil {
-		c.onExit(exitErr)
-	}
-	if c.onTransportError != nil {
-		c.onTransportError(err)
-	}
-}
-
-func (c *Client) handleExitEvent(ev pluginapi.ProcessStdioEvent) {
-	var (
-		tail    flushedLineRaw
-		hasTail bool
-	)
-	c.mu.Lock()
-	if c.closed {
-		c.mu.Unlock()
-		return
-	}
-	tail, hasTail = c.flushCurrentLineLocked()
-	c.mu.Unlock()
-
-	if hasTail {
-		if tail.oversized {
-			c.handleOversizedLine(tail.head, tail.tail, tail.total)
-		} else if tail.normal != "" {
-			c.processDecodedLine(tail.normal)
+	exitCode, hasExitCode, signal := extractProcessExitInfo(waitErr)
+	exitErr := NewProcessExitError(exitCode, hasExitCode, signal, stderr, sawStdout)
+	if exitErr.Reason == ExitReasonOther && !hasExitCode && signal == "" && waitErr != nil {
+		if msg := strings.TrimSpace(waitErr.Error()); msg != "" {
+			exitErr.Message = msg
 		}
 	}
-
-	c.mu.Lock()
-	if c.closed {
-		c.mu.Unlock()
-		return
-	}
-	stderr := string(c.stderrTail)
-	sawStdout := c.sawStdout
-	c.mu.Unlock()
-
-	hasExitCode := ev.Signal == "" && ev.ExitCode >= 0
-	exitErr := NewProcessExitError(ev.ExitCode, hasExitCode, ev.Signal, stderr, sawStdout)
 	c.finalizeClose(exitErr)
 	if c.onExit != nil {
 		c.onExit(exitErr)
@@ -113,6 +125,29 @@ func (c *Client) handleExitEvent(ev pluginapi.ProcessStdioEvent) {
 	if c.onTransportError != nil {
 		c.onTransportError(exitErr)
 	}
+}
+
+func extractProcessExitInfo(waitErr error) (exitCode int, hasExitCode bool, signal string) {
+	if waitErr == nil {
+		return 0, true, ""
+	}
+	var status ProcessExitStatus
+	if errors.As(waitErr, &status) {
+		sig := strings.TrimSpace(status.Signal())
+		code := status.ExitCode()
+		return code, sig == "" && code >= 0, sig
+	}
+	var execExit *exec.ExitError
+	if errors.As(waitErr, &execExit) {
+		if code := execExit.ExitCode(); code >= 0 {
+			return code, true, ""
+		}
+		if msg := strings.TrimSpace(execExit.Error()); strings.HasPrefix(msg, "signal: ") {
+			return -1, false, strings.TrimSpace(strings.TrimPrefix(msg, "signal: "))
+		}
+		return -1, false, ""
+	}
+	return -1, false, ""
 }
 
 func (c *Client) feedStdoutBytes(chunk []byte) {

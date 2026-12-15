@@ -12,7 +12,7 @@ import (
 	"github.com/wJiaaa/plume-plugins/pkg/acpkit"
 )
 
-const promptTruncationSuffix = "\n\n[...内容超出 176 KiB 预算已安全截断]"
+const promptTruncationSuffix = "\n\n[...truncated to fit 176 KiB budget]"
 
 var (
 	relayedSubagentToolRe  = regexp.MustCompile(`(?i)^[0-9a-f]{8,}(?:-[0-9a-f]{4,})*:.+$`)
@@ -88,7 +88,7 @@ func DefuseSlashMentions(text string, knownCommands []acpkit.SlashCommand) strin
 
 func isSlashRestDelim(c byte) bool {
 	switch c {
-	case ' ', '\t', '\r', ':', ';', ',', '.', '!', '?', ')':
+	case ' ', '\t', '\r', ';', ',', '.', '!', '?', ')':
 		return true
 	default:
 		return false
@@ -179,7 +179,7 @@ func MayStartNoticeChunk(chunk string) bool {
 		return true
 	}
 	for _, pref := range nonWarningNoticePrefixes {
-		if strings.HasPrefix(lower, pref) || (len(lower) < len(pref) && strings.HasPrefix(pref, lower)) {
+		if strings.HasPrefix(lower, pref) || (len(lower) >= 6 && len(lower) < len(pref) && strings.HasPrefix(pref, lower)) {
 			return true
 		}
 	}

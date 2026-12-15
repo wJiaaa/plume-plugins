@@ -12,7 +12,6 @@ import (
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.codex/internal/protocol"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.codex/internal/translator"
 	"github.com/wJiaaa/plume/pkg/pluginapi"
-	"github.com/wJiaaa/plume/pkg/pluginsdk"
 )
 
 const (
@@ -37,11 +36,12 @@ type DiscoveryHost interface {
 
 // DiscoveryOptions 配置 DiscoveryService 所需依赖。
 type DiscoveryOptions struct {
-	ProcessStdio protocol.ProcessStdio
-	Host         DiscoveryHost
-	Store        KVStore
-	GetSettings  func(ctx context.Context) (protocol.PluginSettings, error)
-	Logger       protocol.Logger
+	ResolveBinary func(ctx context.Context, spec enginekit.ResolveBinarySpec) (enginekit.ResolveResult, error)
+	SpawnProcess  func(ctx context.Context, spec enginekit.ProcessSpec) (enginekit.Process, error)
+	Host          DiscoveryHost
+	Store         KVStore
+	GetSettings   func(ctx context.Context) (protocol.PluginSettings, error)
+	Logger        protocol.Logger
 }
 
 // ListModelsResult 封装模型目录发现结果与缓存来源标记。
@@ -63,16 +63,16 @@ type RateLimitsResult struct {
 
 // DiscoveryService 负责 CLI 探测、基于 enginekit.ModelCatalogCache 的模型目录缓存与手动账号配额查询。
 type DiscoveryService struct {
-	stdio        protocol.ProcessStdio
-	host         DiscoveryHost
-	store        KVStore
-	catalogCache *enginekit.ModelCatalogCache
-	getSettings  func(ctx context.Context) (protocol.PluginSettings, error)
-	logger       protocol.Logger
+	resolveBinary func(ctx context.Context, spec enginekit.ResolveBinarySpec) (enginekit.ResolveResult, error)
+	spawnProcess  func(ctx context.Context, spec enginekit.ProcessSpec) (enginekit.Process, error)
+	host          DiscoveryHost
+	store         KVStore
+	catalogCache  *enginekit.ModelCatalogCache
+	getSettings   func(ctx context.Context) (protocol.PluginSettings, error)
+	logger        protocol.Logger
 
 	mu                 sync.Mutex
 	versionByFP        map[string]string
-	protectedDirs      []string
 	modelMetaByID      map[string]CachedModelMeta
 	observedWindows    map[string]int
 	metaHydrated       bool
@@ -87,10 +87,19 @@ type DiscoveryService struct {
 
 // NewDiscoveryService 创建新的 Codex 环境探测与发现服务。
 func NewDiscoveryService(opts DiscoveryOptions) *DiscoveryService {
+	resolveFn := opts.ResolveBinary
+	if resolveFn == nil {
+		resolveFn = enginekit.ResolveBinary
+	}
+	spawnFn := opts.SpawnProcess
+	if spawnFn == nil {
+		spawnFn = enginekit.SpawnDirectProcess
+	}
 	return &DiscoveryService{
-		stdio: opts.ProcessStdio,
-		host:  opts.Host,
-		store: opts.Store,
+		resolveBinary: resolveFn,
+		spawnProcess:  spawnFn,
+		host:          opts.Host,
+		store:         opts.Store,
 		catalogCache: enginekit.NewModelCatalogCache(enginekit.ModelCatalogCacheOptions{
 			Store:    opts.Store,
 			StoreKey: ModelCacheStoreKey,
@@ -101,16 +110,6 @@ func NewDiscoveryService(opts DiscoveryOptions) *DiscoveryService {
 		modelMetaByID:   make(map[string]CachedModelMeta),
 		observedWindows: make(map[string]int),
 	}
-}
-
-// ProtectedDirs 返回最近一次 process.stdio/resolve 下发的受保护目录列表副本。
-func (d *DiscoveryService) ProtectedDirs() []string {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if len(d.protectedDirs) == 0 {
-		return nil
-	}
-	return append([]string(nil), d.protectedDirs...)
 }
 
 // PeekCachedCatalog 返回模型目录缓存器当前内存快照（不触发 IO 或探测）。
@@ -141,7 +140,7 @@ func (d *DiscoveryService) InvalidateModelCache(ctx context.Context) {
 	d.mu.Unlock()
 }
 
-// ProbeCLI 探测本机 codex 二进制位置、指纹、受保护目录与版本；非强制模式复用同指纹版本缓存。
+// ProbeCLI 探测本机 codex 二进制位置、指纹与版本；非强制模式复用同指纹版本缓存。
 func (d *DiscoveryService) ProbeCLI(ctx context.Context, force bool) (CLIInfo, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -152,21 +151,16 @@ func (d *DiscoveryService) ProbeCLI(ctx context.Context, force bool) (CLIInfo, e
 			overridePath = strings.TrimSpace(st.OverridePath)
 		}
 	}
-	res, err := d.stdio.Resolve(ctx, pluginsdk.ProcessResolveRequest{
+	res, err := d.resolveBinary(ctx, enginekit.ResolveBinarySpec{
 		Binary:       "codex",
 		OverridePath: overridePath,
+		SearchHints:  protocol.CodexBinarySearchHints(),
 	})
 	if err != nil {
 		return CLIInfo{}, err
 	}
-	protected := enginekit.MergeBlockedRoots(res.ProtectedDirs)
-	if len(protected) > 0 {
-		d.mu.Lock()
-		d.protectedDirs = protected
-		d.mu.Unlock()
-	}
 	if !res.Found {
-		return CLIInfo{Found: false, ProtectedDirs: protected, Error: cliNotFoundError}, nil
+		return CLIInfo{Found: false, Error: cliNotFoundError}, nil
 	}
 
 	if !force && res.Fingerprint != "" {
@@ -175,29 +169,27 @@ func (d *DiscoveryService) ProbeCLI(ctx context.Context, force bool) (CLIInfo, e
 		d.mu.Unlock()
 		if ok {
 			return CLIInfo{
-				Found:         true,
-				Path:          res.Path,
-				Version:       strPtrOrNil(cachedVer),
-				Fingerprint:   res.Fingerprint,
-				Platform:      res.Platform,
-				ProtectedDirs: protected,
+				Found:       true,
+				Path:        res.Path,
+				Version:     strPtrOrNil(cachedVer),
+				Fingerprint: res.Fingerprint,
+				Platform:    res.Platform,
 			}, nil
 		}
 	}
 
-	ver := d.readCLIVersion(ctx, overridePath)
+	ver := d.readCLIVersion(ctx, res.Path, overridePath)
 	if res.Fingerprint != "" && ver != "" {
 		d.mu.Lock()
 		d.versionByFP[res.Fingerprint] = ver
 		d.mu.Unlock()
 	}
 	return CLIInfo{
-		Found:         true,
-		Path:          res.Path,
-		Version:       strPtrOrNil(ver),
-		Fingerprint:   res.Fingerprint,
-		Platform:      res.Platform,
-		ProtectedDirs: protected,
+		Found:       true,
+		Path:        res.Path,
+		Version:     strPtrOrNil(ver),
+		Fingerprint: res.Fingerprint,
+		Platform:    res.Platform,
 	}, nil
 }
 

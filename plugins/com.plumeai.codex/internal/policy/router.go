@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"sync/atomic"
 
@@ -25,13 +26,7 @@ type ServerRequestContext struct {
 	PermissionMode    string
 	ReadOnly          bool
 	CWD               string
-	ProtectedDirs     []string
-	TrustedMCPServers []string
 	LookupFileChanges func(threadID, itemID string) FileChangeLookupResult
-}
-
-func isFullAccessAutoApprove(rc ServerRequestContext, sensitive bool) bool {
-	return !rc.ReadOnly && !sensitive && strings.EqualFold(strings.TrimSpace(rc.PermissionMode), "full")
 }
 
 var supportedServerRequestMethods = map[string]bool{
@@ -90,15 +85,15 @@ func (r *ServerRequestRouter) HandleRequest(
 
 	switch method {
 	case protocol.MethodCommandExecutionRequestApproval:
-		return r.handleCommandExecutionApproval(reqCtx, params, rc), nil
+		return r.handleCommandExecutionApproval(reqCtx, reqID, params, rc), nil
 	case protocol.MethodFileChangeRequestApproval:
-		return r.handleFileChangeApproval(reqCtx, params, rc), nil
+		return r.handleFileChangeApproval(reqCtx, reqID, params, rc), nil
 	case protocol.MethodPermissionsRequestApproval:
-		return r.handlePermissionsApproval(reqCtx, params, rc), nil
+		return r.handlePermissionsApproval(reqCtx, reqID, params, rc), nil
 	case protocol.MethodToolRequestUserInput, protocol.MethodLegacyToolRequestUserInput:
 		return r.handleToolRequestUserInput(reqCtx, params, rc), nil
 	case protocol.MethodMcpServerElicitationRequest:
-		return r.handleMcpElicitation(reqCtx, params, rc), nil
+		return r.handleMcpElicitation(reqCtx, reqID, params, rc), nil
 	default:
 		return nil, &protocol.RPCError{
 			Code:    protocol.CodeMethodNotFound,
@@ -122,30 +117,20 @@ func (r *ServerRequestRouter) AbortAll() {
 	r.tracker.CancelAll()
 }
 
-func (r *ServerRequestRouter) handleCommandExecutionApproval(ctx context.Context, params map[string]any, rc ServerRequestContext) map[string]any {
+func (r *ServerRequestRouter) handleCommandExecutionApproval(ctx context.Context, reqID protocol.RPCID, params map[string]any, rc ServerRequestContext) map[string]any {
 	if ctx.Err() != nil {
 		return map[string]any{"decision": "cancel"}
 	}
 	kind := normalizeCommandApprovalKind(params["kind"])
-	allowSession := kind != "humanCommand" && allowsAcceptForSession(params["availableDecisions"])
+	availableDecisions := extractAvailableDecisions(params["availableDecisions"])
 	commandText := extractCommandText(params["command"])
 	cwd := nonEmptyStr(params["cwd"])
 	if cwd == "" {
 		cwd = strings.TrimSpace(rc.CWD)
 	}
 	reason := nonEmptyStr(params["reason"])
-	sens := IsSensitiveTargetWithProtected(commandText, nil, cwd, rc.ProtectedDirs)
-	if sens.Sensitive {
-		allowSession = false
-	}
-	if kind != "humanCommand" && isFullAccessAutoApprove(rc, sens.Sensitive) {
-		return map[string]any{"decision": "accept"}
-	}
 
 	var lines []string
-	if sens.Sensitive {
-		lines = append(lines, fmt.Sprintf("⚠️ 高风险警示：该命令涉及敏感目标（%s），请确认不会泄露或破坏凭据后再批准。", strings.Join(sens.Reasons, "、")))
-	}
 	switch kind {
 	case "humanCommand":
 		lines = append(lines, "操作类型：需要人工单次确认的受管检查点（仅支持单次批准，不记录会话级授权）。")
@@ -155,7 +140,7 @@ func (r *ServerRequestRouter) handleCommandExecutionApproval(ctx context.Context
 	if rc.ReadOnly {
 		lines = append(lines, "当前处于只读模式（read-only），请谨慎确认是否允许执行。")
 	}
-	if commandText != "" {
+	if strings.TrimSpace(commandText) != "" {
 		lines = append(lines, "命令："+commandText)
 	}
 	if cwd != "" {
@@ -164,7 +149,9 @@ func (r *ServerRequestRouter) handleCommandExecutionApproval(ctx context.Context
 	if reason != "" {
 		lines = append(lines, "原因："+reason)
 	}
+	var netCtxMap map[string]any
 	if netCtx, ok := params["networkApprovalContext"].(map[string]any); ok {
+		netCtxMap = netCtx
 		if host := nonEmptyStr(netCtx["host"]); host != "" {
 			proto := nonEmptyStr(netCtx["protocol"])
 			if proto != "" {
@@ -178,21 +165,9 @@ func (r *ServerRequestRouter) handleCommandExecutionApproval(ctx context.Context
 	title := "命令执行审批"
 	switch kind {
 	case "writeStdin":
-		if sens.Sensitive {
-			title = "高风险终端输入审批（涉及敏感目标）"
-		} else {
-			title = "终端输入审批"
-		}
+		title = "终端输入审批"
 	case "humanCommand":
-		if sens.Sensitive {
-			title = "高风险人工确认命令审批（涉及敏感目标）"
-		} else {
-			title = "人工确认命令执行审批"
-		}
-	default:
-		if sens.Sensitive {
-			title = "高风险命令执行审批（涉及敏感目标）"
-		}
+		title = "人工确认命令执行审批"
 	}
 
 	desc := strings.Join(lines, "\n")
@@ -203,39 +178,46 @@ func (r *ServerRequestRouter) handleCommandExecutionApproval(ctx context.Context
 	if kind == "writeStdin" {
 		action = "command_write_stdin"
 	}
-	risk := "medium"
-	if sens.Sensitive || kind == "humanCommand" {
-		risk = "high"
+	detailPayload := map[string]any{
+		"method":  protocol.MethodCommandExecutionRequestApproval,
+		"kind":    kind,
+		"command": commandText,
+		"cwd":     cwd,
+		"reason":  reason,
 	}
-	details, _ := json.Marshal(map[string]any{
-		"method":           protocol.MethodCommandExecutionRequestApproval,
-		"kind":             kind,
-		"command":          commandText,
-		"cwd":              cwd,
-		"reason":           reason,
-		"sensitive":        sens.Sensitive,
-		"sensitiveReasons": sens.Reasons,
-	})
+	if netCtxMap != nil {
+		detailPayload["networkApprovalContext"] = netCtxMap
+	}
+	if len(availableDecisions) > 0 {
+		detailPayload["availableDecisions"] = availableDecisions
+	}
+	details, _ := json.Marshal(detailPayload)
 
-	subject := buildApprovalSubject(action, firstNonEmpty(commandText, cwd))
-	reasonText := buildApprovalReason(sens, reason, "Codex 请求执行终端命令")
+	forceHuman := kind == "humanCommand"
+	subject := buildApprovalSubject(action, firstNonEmpty(strings.TrimSpace(commandText), cwd))
 	decision := requestApprovalDecision(ctx, rc.Actor, pluginsdk.ApproveRequest{
+		Op:          pluginsdk.ApproveOpBash,
+		Enforcement: pluginsdk.EnforcementSandboxed,
+		RequestID:   reqID.String(),
+		Command:     commandText,
+		CWD:         cwd,
+		ForceHuman:  forceHuman,
 		Title:       title,
 		Description: desc,
-		Reason:      reasonText,
+		Reason:      buildApprovalReason(reason, "Codex 请求执行终端命令"),
 		Action:      action,
-		Risk:        risk,
-		AllowAlways: allowSession,
+		ToolName:    action,
+		AllowAlways: !forceHuman,
 		Subject:     subject,
 		Details:     details,
 	})
-	if decision == "acceptForSession" && !allowSession {
-		decision = "accept"
+	if decision == "accept" && len(availableDecisions) > 0 && !slices.Contains(availableDecisions, "accept") {
+		decision = "decline"
 	}
 	return map[string]any{"decision": decision}
 }
 
-func (r *ServerRequestRouter) handleFileChangeApproval(ctx context.Context, params map[string]any, rc ServerRequestContext) map[string]any {
+func (r *ServerRequestRouter) handleFileChangeApproval(ctx context.Context, reqID protocol.RPCID, params map[string]any, rc ServerRequestContext) map[string]any {
 	if ctx.Err() != nil {
 		return map[string]any{"decision": "cancel"}
 	}
@@ -243,26 +225,21 @@ func (r *ServerRequestRouter) handleFileChangeApproval(ctx context.Context, para
 	itemID := nonEmptyStr(params["itemId"])
 	grantRoot := nonEmptyStr(params["grantRoot"])
 	reason := nonEmptyStr(params["reason"])
+	availableDecisions := extractAvailableDecisions(params["availableDecisions"])
 	var lookup FileChangeLookupResult
 	if rc.LookupFileChanges != nil && itemID != "" {
 		lookup = rc.LookupFileChanges(threadID, itemID)
 	}
 	candidates, extraPaths, diffPreview := extractFileChangeApprovalCandidates(params, grantRoot, lookup.Items)
+	for _, p := range candidates {
+		if strings.ContainsRune(p, '\x00') {
+			return map[string]any{"decision": "decline"}
+		}
+	}
 
-	audit := enginekit.CheckApprovalPaths(rc.CWD, candidates, enginekit.MergeBlockedRoots(rc.ProtectedDirs))
-	if len(audit.InvalidPaths) > 0 {
-		// 非法审批路径（含 NUL 或不受支持 URL scheme）严格按 fail-closed 硬拒绝。
-		return map[string]any{"decision": "decline"}
-	}
-	sens := IsSensitiveTargetWithProtected("", candidates, rc.CWD, rc.ProtectedDirs)
 	unknownTargets := len(candidates) == 0 && grantRoot == ""
-	if !unknownTargets && lookup.Truncated == 0 && isFullAccessAutoApprove(rc, sens.Sensitive) {
-		return map[string]any{"decision": "accept"}
-	}
+	pathsComplete := !unknownTargets && lookup.Truncated == 0
 	var lines []string
-	if sens.Sensitive {
-		lines = append(lines, fmt.Sprintf("⚠️ 高风险警示：该文件变更涉及敏感目录或文件（%s），请仔细核实。", strings.Join(sens.Reasons, "、")))
-	}
 	if lookup.Truncated > 0 {
 		lines = append(lines, fmt.Sprintf("⚠️ 高风险警示：本次变更超出展示上限，另有 %d 个文件路径未展示，请谨慎确认。", lookup.Truncated))
 	}
@@ -290,29 +267,26 @@ func (r *ServerRequestRouter) handleFileChangeApproval(ctx context.Context, para
 	}
 
 	title := "文件修改审批"
-	risk := "medium"
-	if sens.Sensitive {
-		title = "高风险文件修改审批（涉及敏感路径）"
-		risk = "high"
-	} else if lookup.Truncated > 0 || unknownTargets {
+	if !pathsComplete {
 		title = "高风险文件修改审批（路径不完整）"
-		risk = "high"
 	}
 	desc := strings.Join(lines, "\n")
 	if desc == "" {
 		desc = "Codex 请求修改工作区文件。"
 	}
-	details, _ := json.Marshal(map[string]any{
-		"method":           protocol.MethodFileChangeRequestApproval,
-		"itemId":           itemID,
-		"grantRoot":        grantRoot,
-		"paths":            extraPaths,
-		"reason":           reason,
-		"sensitive":        sens.Sensitive,
-		"sensitiveReasons": sens.Reasons,
-	})
+	detailPayload := map[string]any{
+		"method":         protocol.MethodFileChangeRequestApproval,
+		"itemId":         itemID,
+		"grantRoot":      grantRoot,
+		"paths":          extraPaths,
+		"pathsTruncated": lookup.Truncated,
+		"reason":         reason,
+	}
+	if len(availableDecisions) > 0 {
+		detailPayload["availableDecisions"] = availableDecisions
+	}
+	details, _ := json.Marshal(detailPayload)
 
-	allowSession := allowsAcceptForSession(params["availableDecisions"]) && !sens.Sensitive && !unknownTargets && lookup.Truncated == 0
 	primaryTarget := firstNonEmpty(grantRoot, strings.Join(extraPaths, ","), rc.CWD, "workspace")
 	diffPath := ""
 	if len(extraPaths) > 0 {
@@ -321,25 +295,33 @@ func (r *ServerRequestRouter) handleFileChangeApproval(ctx context.Context, para
 		diffPath = grantRoot
 	}
 	decision := requestApprovalDecision(ctx, rc.Actor, pluginsdk.ApproveRequest{
-		Title:       title,
-		Description: desc,
-		Reason:      buildApprovalReason(sens, reason, "Codex 请求修改工作区文件"),
-		Action:      "file_change",
-		Risk:        risk,
-		AllowAlways: allowSession,
-		Subject:     buildApprovalSubject("file_change", primaryTarget),
-		DiffPath:    diffPath,
-		Details:     details,
+		Op:             pluginsdk.ApproveOpWrite,
+		Enforcement:    pluginsdk.EnforcementSandboxed,
+		RequestID:      reqID.String(),
+		Paths:          candidates,
+		PathsTruncated: lookup.Truncated,
+		PathsComplete:  &pathsComplete,
+		CWD:            rc.CWD,
+		ForceHuman:     !pathsComplete,
+		Title:          title,
+		Description:    desc,
+		Reason:         buildApprovalReason(reason, "Codex 请求修改工作区文件"),
+		Action:         "file_change",
+		ToolName:       "edit",
+		AllowAlways:    pathsComplete,
+		Subject:        buildApprovalSubject("file_change", primaryTarget),
+		DiffPath:       diffPath,
+		Details:        details,
 	})
-	if decision == "acceptForSession" && !allowSession {
-		decision = "accept"
+	if decision == "accept" && len(availableDecisions) > 0 && !slices.Contains(availableDecisions, "accept") {
+		decision = "decline"
 	}
 	return map[string]any{"decision": decision}
 }
 
-func (r *ServerRequestRouter) handlePermissionsApproval(ctx context.Context, params map[string]any, rc ServerRequestContext) map[string]any {
+func (r *ServerRequestRouter) handlePermissionsApproval(ctx context.Context, reqID protocol.RPCID, params map[string]any, rc ServerRequestContext) map[string]any {
 	deny := map[string]any{"permissions": map[string]any{}, "scope": "turn"}
-	if ctx.Err() != nil {
+	if ctx.Err() != nil || rc.Actor == nil {
 		return deny
 	}
 	reqPerms, _ := params["permissions"].(map[string]any)
@@ -353,50 +335,37 @@ func (r *ServerRequestRouter) handlePermissionsApproval(ctx context.Context, par
 		cwd = rc.CWD
 	}
 
-	sens := IsSensitiveTargetWithProtected("", collectStringLeaves(granted, 4), cwd, rc.ProtectedDirs)
-	if isFullAccessAutoApprove(rc, sens.Sensitive) {
-		return map[string]any{"permissions": granted, "scope": "turn"}
-	}
 	var lines []string
-	if sens.Sensitive {
-		lines = append(lines, fmt.Sprintf("⚠️ 高风险警示：请求的额外权限涉及敏感路径（%s）。", strings.Join(sens.Reasons, "、")))
-	}
 	if reason != "" {
 		lines = append(lines, "原因："+reason)
 	}
 	lines = append(lines, "请求权限：\n"+safeJSONSummary(granted, 2000))
 
-	title := "扩展权限审批"
-	risk := "medium"
-	if sens.Sensitive {
-		title = "高风险扩展权限审批（涉及敏感路径）"
-		risk = "high"
-	}
 	details, _ := json.Marshal(map[string]any{
-		"method":           protocol.MethodPermissionsRequestApproval,
-		"permissions":      granted,
-		"reason":           reason,
-		"sensitive":        sens.Sensitive,
-		"sensitiveReasons": sens.Reasons,
+		"method":      protocol.MethodPermissionsRequestApproval,
+		"permissions": granted,
+		"reason":      reason,
 	})
-	allowSession := allowsScopeSession(params) && !sens.Sensitive
+	allowAlways := allowsScopeSession(params)
 	permKeys := strings.Join(sortedMapKeys(granted), ",")
 	res, err := rc.Actor.Approve(ctx, pluginsdk.ApproveRequest{
-		Title:       title,
+		Op:          pluginsdk.ApproveOpConfirm,
+		Enforcement: pluginsdk.EnforcementSandboxed,
+		RequestID:   reqID.String(),
+		Paths:       collectStringLeaves(granted, 4),
+		CWD:         cwd,
+		Title:       "扩展权限审批",
 		Description: strings.Join(lines, "\n"),
-		Reason:      buildApprovalReason(sens, reason, "Codex 请求扩展会话权限"),
+		Reason:      buildApprovalReason(reason, "Codex 请求扩展会话权限"),
 		Action:      "permissions_request",
-		Risk:        risk,
-		AllowAlways: allowSession,
+		ToolName:    "permissions_request",
+		AllowAlways: allowAlways,
 		Subject:     buildApprovalSubject("permissions_request", firstNonEmpty(permKeys, cwd, "session")),
 		Details:     details,
 	})
-	if err != nil || ctx.Err() != nil || !res.Approved {
+	if err != nil || ctx.Err() != nil || !res.IsApproved() {
 		return deny
 	}
-	scope := "turn"
-	if res.Always && allowSession {
-		scope = "session"
-	}
-	return map[string]any{"permissions": granted, "scope": scope}
+	// Plume 独占永久授权，扩展权限仅按单回合授予 Codex，避免 CLI 侧残留不可撤销的会话级授权。
+	return map[string]any{"permissions": granted, "scope": "turn"}
 }

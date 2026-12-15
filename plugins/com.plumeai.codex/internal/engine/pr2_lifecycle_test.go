@@ -22,10 +22,7 @@ func TestPR2RateLimitThirdPartyVsLocalProxyAndDeterministicCodex(t *testing.T) {
 		}
 		return json.RawMessage(`{}`), nil
 	}
-	disc1 := NewDiscoveryService(DiscoveryOptions{
-		ProcessStdio: &stubDiscoveryStdio{found: true, path: "/usr/bin/codex", fp: "fp-b", ver: "0.174.0"},
-		Host:         shBedrock,
-	})
+	disc1 := newTestDiscovery(&stubDiscoveryRuntime{found: true, path: "/usr/bin/codex", fp: "fp-b", ver: "0.174.0"}, shBedrock, nil)
 	res1 := disc1.ReadRateLimits(context.Background())
 	if !res1.IsThirdParty || res1.AuthRequired || res1.Error != "" {
 		t.Fatalf("bedrock provider should be IsThirdParty=true without error: %+v", res1)
@@ -42,10 +39,7 @@ func TestPR2RateLimitThirdPartyVsLocalProxyAndDeterministicCodex(t *testing.T) {
 		}
 		return json.RawMessage(`{}`), nil
 	}
-	disc2 := NewDiscoveryService(DiscoveryOptions{
-		ProcessStdio: &stubDiscoveryStdio{found: true, path: "/usr/bin/codex", fp: "fp-p", ver: "0.174.0"},
-		Host:         shProxy,
-	})
+	disc2 := newTestDiscovery(&stubDiscoveryRuntime{found: true, path: "/usr/bin/codex", fp: "fp-p", ver: "0.174.0"}, shProxy, nil)
 	for i := 0; i < 20; i++ {
 		res2 := disc2.ReadRateLimits(context.Background())
 		if res2.IsThirdParty || res2.Snapshot == nil || res2.Snapshot.Primary == nil || res2.Snapshot.Primary.UsedPercent != 12 {
@@ -115,10 +109,7 @@ func TestPR2ServerOverloadedAutoContinuationAndTitleNameSync(t *testing.T) {
 		return json.RawMessage(`{}`), nil
 	}
 
-	disc := NewDiscoveryService(DiscoveryOptions{
-		ProcessStdio: &stubDiscoveryStdio{found: true, path: "/usr/bin/codex", fp: "fp-ov", ver: "0.174.0"},
-		Host:         sh,
-	})
+	disc := newTestDiscovery(&stubDiscoveryRuntime{found: true, path: "/usr/bin/codex", fp: "fp-ov", ver: "0.174.0"}, sh, nil)
 	coord := NewSessionCoordinator(SessionOptions{
 		Host:                   sh,
 		Discovery:              disc,
@@ -224,10 +215,7 @@ func TestPR2CancelTerminatesBackgroundTerminalsAndSkillsInvalidate(t *testing.T)
 		return json.RawMessage(`{}`), nil
 	}
 
-	disc := NewDiscoveryService(DiscoveryOptions{
-		ProcessStdio: &stubDiscoveryStdio{found: true, path: "/usr/bin/codex", fp: "fp-bg", ver: "0.174.0"},
-		Host:         sh,
-	})
+	disc := newTestDiscovery(&stubDiscoveryRuntime{found: true, path: "/usr/bin/codex", fp: "fp-bg", ver: "0.174.0"}, sh, nil)
 	_ = disc.ListCommands(context.Background())
 	disc.InvalidateCommandsCache()
 	_ = disc.ListCommands(context.Background())

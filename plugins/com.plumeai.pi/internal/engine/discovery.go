@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"sort"
 	"strconv"
 	"strings"
@@ -16,7 +17,6 @@ import (
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.pi/internal/host"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.pi/internal/protocol"
 	"github.com/wJiaaa/plume/pkg/pluginapi"
-	"github.com/wJiaaa/plume/pkg/pluginsdk"
 )
 
 const (
@@ -29,14 +29,13 @@ const (
 	maxDiscoveredCommands   = pluginapi.MaxEngineSlashCommands
 )
 
-// CLIInfo 描述本机 Pi CLI 的探测状态、路径、版本号、二进制指纹与宿主受保护目录。
+// CLIInfo 描述本机 Pi CLI 的探测状态、路径、版本号与二进制指纹。
 type CLIInfo struct {
-	Found         bool     `json:"found"`
-	Path          string   `json:"path,omitempty"`
-	Version       *string  `json:"version,omitempty"`
-	Fingerprint   string   `json:"fingerprint,omitempty"`
-	ProtectedDirs []string `json:"protectedDirs,omitempty"`
-	Error         string   `json:"error,omitempty"`
+	Found       bool    `json:"found"`
+	Path        string  `json:"path,omitempty"`
+	Version     *string `json:"version,omitempty"`
+	Fingerprint string  `json:"fingerprint,omitempty"`
+	Error       string  `json:"error,omitempty"`
 }
 
 // ListModelsResult 汇总模型发现结果、CLI 信息、缓存来源标志与错误信息。
@@ -48,14 +47,15 @@ type ListModelsResult struct {
 	Error     string
 }
 
-// DiscoveryOptions 配置 DiscoveryService 依赖的受控 stdio、进程池、持久化存储与设置读取器。
+// DiscoveryOptions 配置 DiscoveryService 依赖的二进制解析器、直跑启动器、进程池、持久化存储与设置读取器。
 type DiscoveryOptions struct {
-	ProcessStdio protocol.ProcessStdio
-	Pool         *host.PiPool
-	Store        enginekit.KVStore
-	GetSettings  func(ctx context.Context) (protocol.PluginSettings, error)
-	Logger       protocol.Logger
-	Now          func() time.Time
+	ResolveBinary func(context.Context, enginekit.ResolveBinarySpec) (enginekit.ResolveResult, error)
+	Spawn         func(context.Context, enginekit.ProcessSpec) (enginekit.Process, error)
+	Pool          *host.PiPool
+	Store         enginekit.KVStore
+	GetSettings   func(ctx context.Context) (protocol.PluginSettings, error)
+	Logger        protocol.Logger
+	Now           func() time.Time
 }
 
 type cachedCWDCommands struct {
@@ -65,12 +65,13 @@ type cachedCWDCommands struct {
 
 // DiscoveryService 管理 Pi CLI 探活、模型目录两级缓存及按项目目录发现的斜杠命令缓存。
 type DiscoveryService struct {
-	stdio       protocol.ProcessStdio
-	pool        *host.PiPool
-	getSettings func(ctx context.Context) (protocol.PluginSettings, error)
-	logger      protocol.Logger
-	now         func() time.Time
-	catalog     *enginekit.ModelCatalogCache
+	resolveBinary func(context.Context, enginekit.ResolveBinarySpec) (enginekit.ResolveResult, error)
+	spawn         func(context.Context, enginekit.ProcessSpec) (enginekit.Process, error)
+	pool          *host.PiPool
+	getSettings   func(ctx context.Context) (protocol.PluginSettings, error)
+	logger        protocol.Logger
+	now           func() time.Time
+	catalog       *enginekit.ModelCatalogCache
 
 	mu          sync.Mutex
 	lastCLI     *CLIInfo
@@ -78,18 +79,27 @@ type DiscoveryService struct {
 	cwdCommands map[string]cachedCWDCommands
 }
 
-// NewDiscoveryService 构造 Pi 模型与命令发现服务。
+// NewDiscoveryService 构造 Pi 模型与命令发现服务；未注入 ResolveBinary/Spawn 时默认使用 enginekit 直跑实现。
 func NewDiscoveryService(opts DiscoveryOptions) *DiscoveryService {
+	resolveFn := opts.ResolveBinary
+	if resolveFn == nil {
+		resolveFn = enginekit.ResolveBinary
+	}
+	spawnFn := opts.Spawn
+	if spawnFn == nil {
+		spawnFn = enginekit.SpawnDirectProcess
+	}
 	nowFn := opts.Now
 	if nowFn == nil {
 		nowFn = time.Now
 	}
 	return &DiscoveryService{
-		stdio:       opts.ProcessStdio,
-		pool:        opts.Pool,
-		getSettings: opts.GetSettings,
-		logger:      opts.Logger,
-		now:         nowFn,
+		resolveBinary: resolveFn,
+		spawn:         spawnFn,
+		pool:          opts.Pool,
+		getSettings:   opts.GetSettings,
+		logger:        opts.Logger,
+		now:           nowFn,
 		catalog: enginekit.NewModelCatalogCache(enginekit.ModelCatalogCacheOptions{
 			Store:    opts.Store,
 			StoreKey: ModelCacheStoreKey,
@@ -109,9 +119,9 @@ func (d *DiscoveryService) readSettings(ctx context.Context) protocol.PluginSett
 	return protocol.DefaultPluginSettings()
 }
 
-// ProbeCLI 探测本机 `pi` 可执行文件、指纹、宿主受保护目录与语义版本。
+// ProbeCLI 探测本机 `pi` 可执行文件、指纹与语义版本。
 func (d *DiscoveryService) ProbeCLI(ctx context.Context, force bool) (CLIInfo, error) {
-	if d == nil || d.stdio == nil {
+	if d == nil || d.resolveBinary == nil {
 		return CLIInfo{Found: false, Error: cliNotFoundError}, errors.New(cliNotFoundError)
 	}
 	if !force {
@@ -125,9 +135,10 @@ func (d *DiscoveryService) ProbeCLI(ctx context.Context, force bool) (CLIInfo, e
 	}
 
 	settings := d.readSettings(ctx)
-	res, err := d.stdio.Resolve(ctx, pluginsdk.ProcessResolveRequest{
+	res, err := d.resolveBinary(ctx, enginekit.ResolveBinarySpec{
 		Binary:       host.BinaryName,
 		OverridePath: strings.TrimSpace(settings.OverridePath),
+		SearchHints:  host.PiBinarySearchHints,
 	})
 	if err != nil {
 		info := CLIInfo{Found: false, Error: err.Error()}
@@ -136,19 +147,17 @@ func (d *DiscoveryService) ProbeCLI(ctx context.Context, force bool) (CLIInfo, e
 	}
 	if !res.Found {
 		info := CLIInfo{
-			Found:         false,
-			ProtectedDirs: append([]string(nil), res.ProtectedDirs...),
-			Error:         cliNotFoundError,
+			Found: false,
+			Error: cliNotFoundError,
 		}
 		d.saveCLI(info)
 		return info, nil
 	}
 
 	info := CLIInfo{
-		Found:         true,
-		Path:          strings.TrimSpace(res.Path),
-		Fingerprint:   strings.TrimSpace(res.Fingerprint),
-		ProtectedDirs: append([]string(nil), res.ProtectedDirs...),
+		Found:       true,
+		Path:        strings.TrimSpace(res.Path),
+		Fingerprint: strings.TrimSpace(res.Fingerprint),
 	}
 	if ver, verr := d.probeVersion(ctx, settings); verr == nil && ver != "" {
 		info.Version = &ver
@@ -165,74 +174,80 @@ func (d *DiscoveryService) saveCLI(info CLIInfo) {
 	d.mu.Unlock()
 }
 
-// ProtectedDirs 返回最新一次探测得到的宿主受保护目录列表。
-func (d *DiscoveryService) ProtectedDirs(ctx context.Context) []string {
-	d.mu.Lock()
-	if d.lastCLI != nil && len(d.lastCLI.ProtectedDirs) > 0 {
-		out := append([]string(nil), d.lastCLI.ProtectedDirs...)
-		d.mu.Unlock()
-		return out
-	}
-	d.mu.Unlock()
-	info, err := d.ProbeCLI(ctx, false)
-	if err != nil {
-		return nil
-	}
-	return info.ProtectedDirs
-}
-
 func (d *DiscoveryService) probeVersion(ctx context.Context, settings protocol.PluginSettings) (string, error) {
+	if d == nil || d.spawn == nil {
+		return "", errors.New("pi direct process launcher is unavailable")
+	}
 	pctx, cancel := context.WithTimeout(ctx, defaultVersionTimeout)
 	defer cancel()
 
-	sandboxMode := host.NormalizeSandboxMode(settings.SandboxMode)
-	if sandboxMode != "none" {
-		sandboxMode = "read-only"
-	}
-	spawnRes, err := d.stdio.Spawn(pctx, pluginsdk.ProcessSpawnRequest{
+	// 空 CWD 由 enginekit.SpawnDirectProcess 自动分配并清理隔离空目录。
+	proc, err := d.spawn(pctx, enginekit.ProcessSpec{
 		Binary:       host.BinaryName,
 		OverridePath: strings.TrimSpace(settings.OverridePath),
+		SearchHints:  host.PiBinarySearchHints,
 		Args:         []string{"--version"},
-		CWDMode:      "isolated-empty",
 		StripEnv:     append([]string(nil), host.StripEnvPatterns...),
-		SandboxMode:  sandboxMode,
 	})
 	if err != nil {
 		return "", err
 	}
+	_ = proc.CloseStdin()
 
-	var outBuf strings.Builder
-	doneCh := make(chan struct{})
-	var once sync.Once
-	finish := func() { once.Do(func() { close(doneCh) }) }
-	unsub := d.stdio.OnEvent(spawnRes.ProcID, func(ev pluginapi.ProcessStdioEvent) {
-		switch ev.Kind {
-		case "stdout", "stderr":
-			raw := enginekit.DecodeStdioChunk(ev, ev.Kind == "stdout")
-			if len(raw) > 0 && outBuf.Len() < 4096 {
-				outBuf.Write(raw)
-			}
-		case "exit", "error":
-			finish()
-		}
-	})
-	defer func() {
-		unsub()
-		kctx, kcancel := context.WithTimeout(context.Background(), 2*time.Second)
-		_, _ = d.stdio.Kill(kctx, spawnRes.ProcID, true)
-		kcancel()
+	var (
+		stdoutBytes []byte
+		stderrBytes []byte
+		readWG      sync.WaitGroup
+	)
+	if out := proc.Stdout(); out != nil {
+		readWG.Add(1)
+		go func() {
+			defer readWG.Done()
+			stdoutBytes = readBoundedAndDrain(out, 4096)
+		}()
+	}
+	if errStream := proc.Stderr(); errStream != nil {
+		readWG.Add(1)
+		go func() {
+			defer readWG.Done()
+			stderrBytes = readBoundedAndDrain(errStream, 4096)
+		}()
+	}
+
+	waitDone := make(chan struct{})
+	go func() {
+		defer close(waitDone)
+		_ = proc.Wait()
 	}()
 
 	select {
-	case <-doneCh:
+	case <-waitDone:
 	case <-pctx.Done():
+		_ = proc.Kill()
+		<-waitDone
+		readWG.Wait()
 		return "", pctx.Err()
 	}
-	if _, ver, ok := host.ParseSemverTuple(outBuf.String()); ok {
+	readWG.Wait()
+
+	combined := string(stdoutBytes)
+	if len(stderrBytes) > 0 {
+		if combined != "" {
+			combined += "\n"
+		}
+		combined += string(stderrBytes)
+	}
+	if _, ver, ok := host.ParseSemverTuple(combined); ok {
 		return ver, nil
 	}
-	firstLine := strings.TrimSpace(strings.SplitN(strings.TrimSpace(outBuf.String()), "\n", 2)[0])
+	firstLine := strings.TrimSpace(strings.SplitN(strings.TrimSpace(combined), "\n", 2)[0])
 	return firstLine, nil
+}
+
+func readBoundedAndDrain(r io.Reader, maxBytes int64) []byte {
+	data, _ := io.ReadAll(io.LimitReader(r, maxBytes))
+	_, _ = io.Copy(io.Discard, r)
+	return data
 }
 
 // ListModels 查询可用模型与全局斜杠命令（通过 enginekit.ModelCatalogCache 缓存，force=true 强制刷新）。
@@ -360,13 +375,8 @@ func (d *DiscoveryService) fetchCatalogLive(ctx context.Context, cwd string, set
 	defer cancel()
 
 	args := host.BuildDiscoveryLaunchArgs(settings.ProjectTrust, !settings.LoadUserExtensions, settings.ExtraArgs)
-	cwdMode := "isolated-empty"
-	if strings.TrimSpace(cwd) != "" {
-		cwdMode = "workspace"
-	}
-	// Pi CLI 读取 ~/.pi/agent/settings.json 与 auth.json 时会通过 proper-lockfile 创建 .lock 目录，
-	// read-only 沙箱会触发 EPERM 并静默返回空模型列表；因此放行 ~/.pi/agent 同时以 --no-tools + isolated-empty 保护工作区。
-	eph, err := d.pool.SpawnEphemeral(fctx, cwd, cwdMode, args, true)
+	// 空 cwd 由 enginekit.SpawnDirectProcess 自动分配隔离空目录，配合 --no-tools 避免探测触碰工作区。
+	eph, err := d.pool.SpawnEphemeral(fctx, cwd, args)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -390,8 +400,8 @@ func (d *DiscoveryService) fetchCommandsLive(ctx context.Context, cwd string, se
 		return nil, errors.New("pi process pool is unavailable")
 	}
 	args := host.BuildDiscoveryLaunchArgs(settings.ProjectTrust, !settings.LoadUserExtensions, settings.ExtraArgs)
-	// 同 fetchCatalogLive：允许 Pi 在 ~/.pi/agent 创建设置文件锁目录，命令本身带 --no-tools。
-	eph, err := d.pool.SpawnEphemeral(ctx, cwd, "workspace", args, true)
+	// 命令发现固定携带 --no-tools，仅读取当前工作区斜杠命令列表。
+	eph, err := d.pool.SpawnEphemeral(ctx, cwd, args)
 	if err != nil {
 		return nil, err
 	}
@@ -476,9 +486,6 @@ func cloneCLIInfo(in CLIInfo) CLIInfo {
 	if in.Version != nil {
 		v := *in.Version
 		out.Version = &v
-	}
-	if len(in.ProtectedDirs) > 0 {
-		out.ProtectedDirs = append([]string(nil), in.ProtectedDirs...)
 	}
 	return out
 }

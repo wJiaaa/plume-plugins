@@ -2,16 +2,16 @@ package quota
 
 import (
 	"context"
-	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"io"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/wJiaaa/plume-plugins/pkg/enginekit"
-	"github.com/wJiaaa/plume/pkg/pluginapi"
-	"github.com/wJiaaa/plume/pkg/pluginsdk"
 )
 
 type memQuotaStore struct {
@@ -37,44 +37,63 @@ func (s *memQuotaStore) Set(_ context.Context, key string, val any) error {
 	return nil
 }
 
-type fakeUsageBridge struct {
-	mu         sync.Mutex
-	onSub      func(procID string, fn func(pluginapi.ProcessStdioEvent))
-	spawnCount int
-	lastArgs   []string
-	killed     int
+type fakeUsageProcess struct {
+	stdinR, stdinW   *io.PipeReader
+	stdinPW          *io.PipeWriter
+	stdoutR, stdoutW *io.PipeReader
+	stdoutPW         *io.PipeWriter
+	stderrR, stderrW *io.PipeReader
+	stderrPW         *io.PipeWriter
+	waitCh           chan error
+	waitOnce         sync.Once
+	killed           atomic.Int32
 }
 
-func (b *fakeUsageBridge) Resolve(_ context.Context, _ pluginsdk.ProcessResolveRequest) (enginekit.ResolveResult, error) {
-	return enginekit.ResolveResult{Found: true, Path: "/bin/agy"}, nil
-}
-
-func (b *fakeUsageBridge) Spawn(_ context.Context, req pluginsdk.ProcessSpawnRequest) (pluginsdk.ProcessSpawnResult, error) {
-	b.mu.Lock()
-	b.spawnCount++
-	b.lastArgs = append([]string(nil), req.Args...)
-	b.mu.Unlock()
-	return pluginsdk.ProcessSpawnResult{ProcID: "usage-1", PID: 1, ResolvedCWD: "/tmp/iso"}, nil
-}
-
-func (b *fakeUsageBridge) Write(_ context.Context, _ string, data []byte) (pluginsdk.ProcessWriteResult, error) {
-	return pluginsdk.ProcessWriteResult{BytesWritten: len(data)}, nil
-}
-
-func (b *fakeUsageBridge) CloseStdin(_ context.Context, _ string) error { return nil }
-
-func (b *fakeUsageBridge) Kill(_ context.Context, _ string, _ bool) (pluginsdk.ProcessKillResult, error) {
-	b.mu.Lock()
-	b.killed++
-	b.mu.Unlock()
-	return pluginsdk.ProcessKillResult{OK: true, Exited: true}, nil
-}
-
-func (b *fakeUsageBridge) OnEvent(procID string, fn func(pluginapi.ProcessStdioEvent)) func() {
-	if b.onSub != nil {
-		go b.onSub(procID, fn)
+func newFakeUsageProcess(run func(stdout, stderr io.Writer, done <-chan struct{}) error) *fakeUsageProcess {
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	errR, errW := io.Pipe()
+	p := &fakeUsageProcess{
+		stdinR:   inR,
+		stdinPW:  inW,
+		stdoutR:  outR,
+		stdoutPW: outW,
+		stderrR:  errR,
+		stderrPW: errW,
+		waitCh:   make(chan error, 1),
 	}
-	return func() {}
+	stopCh := make(chan struct{})
+	go func() {
+		err := run(outW, errW, stopCh)
+		_ = outW.Close()
+		_ = errW.Close()
+		p.finish(err)
+	}()
+	return p
+}
+
+func (p *fakeUsageProcess) finish(err error) {
+	p.waitOnce.Do(func() {
+		p.waitCh <- err
+		close(p.waitCh)
+	})
+}
+
+func (p *fakeUsageProcess) Stdin() io.WriteCloser         { return p.stdinPW }
+func (p *fakeUsageProcess) Stdout() io.ReadCloser         { return p.stdoutR }
+func (p *fakeUsageProcess) Stderr() io.ReadCloser         { return p.stderrR }
+func (p *fakeUsageProcess) PID() int                      { return 42 }
+func (p *fakeUsageProcess) ResolvedCWD() string           { return "/tmp/iso" }
+func (p *fakeUsageProcess) TempDir() string               { return "/tmp/iso" }
+func (p *fakeUsageProcess) CloseStdin() error             { return p.stdinPW.Close() }
+func (p *fakeUsageProcess) Wait() error                   { return <-p.waitCh }
+func (p *fakeUsageProcess) Terminate(time.Duration) error { return p.Kill() }
+func (p *fakeUsageProcess) Kill() error {
+	p.killed.Add(1)
+	_ = p.stdoutPW.Close()
+	_ = p.stderrPW.Close()
+	p.finish(errors.New("killed"))
+	return nil
 }
 
 func TestParseUsageOutputStructuredAndEpochZeroReset(t *testing.T) {
@@ -108,26 +127,24 @@ func TestParseUsageOutputStructuredAndEpochZeroReset(t *testing.T) {
 
 func TestQueryUsageManualCircuitBreakerAndZeroStderrLeak(t *testing.T) {
 	store := &memQuotaStore{m: make(map[string]json.RawMessage)}
-	br := &fakeUsageBridge{
-		onSub: func(procID string, fn func(pluginapi.ProcessStdioEvent)) {
-			fn(pluginapi.ProcessStdioEvent{
-				ProcID:     procID,
-				Kind:       "stderr",
-				DataBase64: base64.StdEncoding.EncodeToString([]byte("SUPER_SECRET_STDERR_TOKEN")),
-			})
-			fn(pluginapi.ProcessStdioEvent{
-				ProcID:     procID,
-				Kind:       "stdout",
-				DataBase64: base64.StdEncoding.EncodeToString([]byte(`{"num_turns":1,"conversation_id":"conv-bad"}`)),
-			})
-			fn(pluginapi.ProcessStdioEvent{ProcID: procID, Kind: "exit", ExitCode: 0})
-		},
+	var (
+		spawns   atomic.Int32
+		lastArgs []string
+	)
+	spawn := func(_ context.Context, spec enginekit.ProcessSpec) (enginekit.Process, error) {
+		spawns.Add(1)
+		lastArgs = append([]string(nil), spec.Args...)
+		return newFakeUsageProcess(func(stdout, stderr io.Writer, _ <-chan struct{}) error {
+			_, _ = stderr.Write([]byte("SUPER_SECRET_STDERR_TOKEN"))
+			_, _ = stdout.Write([]byte(`{"num_turns":1,"conversation_id":"conv-bad"}`))
+			return nil
+		}), nil
 	}
 
 	res := QueryUsageManual(context.Background(), QueryUsageOptions{
-		Bridge:  br,
 		Store:   store,
 		Timeout: 2 * time.Second,
+		Spawn:   spawn,
 	})
 	if !res.CircuitBroken {
 		t.Fatalf("expected circuit breaker tripped, got %+v", res)
@@ -135,59 +152,54 @@ func TestQueryUsageManualCircuitBreakerAndZeroStderrLeak(t *testing.T) {
 	if strings.Contains(res.Error, "SUPER_SECRET_STDERR_TOKEN") || strings.Contains(res.CircuitReason, "SUPER_SECRET_STDERR_TOKEN") {
 		t.Fatalf("stderr leaked into usage result: %+v", res)
 	}
-	// 验证不传 --disable-slash-commands。
-	for _, a := range br.lastArgs {
+	for _, a := range lastArgs {
 		if a == "--disable-slash-commands" {
-			t.Fatalf("forbidden flag --disable-slash-commands present: %v", br.lastArgs)
+			t.Fatalf("forbidden flag --disable-slash-commands present: %v", lastArgs)
 		}
 	}
 
 	// 熔断后再次调用必须直接短路，不再 spawn。
-	res2 := QueryUsageManual(context.Background(), QueryUsageOptions{Bridge: br, Store: store})
-	if !res2.CircuitBroken || br.spawnCount != 1 {
-		t.Fatalf("expected circuit short-circuit with spawnCount=1, got %+v spawns=%d", res2, br.spawnCount)
+	res2 := QueryUsageManual(context.Background(), QueryUsageOptions{Store: store, Spawn: spawn})
+	if !res2.CircuitBroken || spawns.Load() != 1 {
+		t.Fatalf("expected circuit short-circuit with spawnCount=1, got %+v spawns=%d", res2, spawns.Load())
 	}
 }
 
 func TestQueryUsageManualStdoutCapForceKill(t *testing.T) {
-	br := &fakeUsageBridge{
-		onSub: func(procID string, fn func(pluginapi.ProcessStdioEvent)) {
-			fn(pluginapi.ProcessStdioEvent{
-				ProcID:     procID,
-				Kind:       "stdout",
-				DataBase64: base64.StdEncoding.EncodeToString([]byte(strings.Repeat("x", MaxUsageStdoutBytes+10))),
-			})
-		},
+	var proc *fakeUsageProcess
+	spawn := func(_ context.Context, _ enginekit.ProcessSpec) (enginekit.Process, error) {
+		proc = newFakeUsageProcess(func(stdout, _ io.Writer, _ <-chan struct{}) error {
+			_, _ = stdout.Write([]byte(strings.Repeat("x", MaxUsageStdoutBytes+10)))
+			return nil
+		})
+		return proc, nil
 	}
-	res := QueryUsageManual(context.Background(), QueryUsageOptions{Bridge: br, Timeout: 2 * time.Second})
-	if res.OK || !strings.Contains(res.Error, "64 KiB") || br.killed == 0 {
-		t.Fatalf("expected 64 KiB cap error and force kill, got res=%+v killed=%d", res, br.killed)
+	res := QueryUsageManual(context.Background(), QueryUsageOptions{Timeout: 2 * time.Second, Spawn: spawn})
+	if res.OK || !strings.Contains(res.Error, "64 KiB") || proc.killed.Load() == 0 {
+		t.Fatalf("expected 64 KiB cap error and terminate, got res=%+v killed=%d", res, proc.killed.Load())
 	}
 }
 
 func TestQueryUsageManualUsesUsageSubcommand(t *testing.T) {
 	realPayload := "checking quota...\n" + `{"conversation_id":"","status":"SUCCESS","num_turns":0,"command":{"data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":0.65,"reset_time":"2026-12-13T03:50:13Z"},{"id":"gemini-5h","name":"Five Hour Limit Remaining","window":"5h","remaining_fraction":0.98,"reset_time":"2026-12-07T11:09:49Z"}]},{"name":"Claude and GPT models","buckets":[{"id":"3p-weekly","name":"Quota","window":"weekly","remaining_fraction":1,"reset_time":"1970-01-01T00:00:00Z"}]}]}}}`
-
-	br := &fakeUsageBridge{
-		onSub: func(procID string, fn func(pluginapi.ProcessStdioEvent)) {
-			fn(pluginapi.ProcessStdioEvent{
-				ProcID:     procID,
-				Kind:       "stdout",
-				DataBase64: base64.StdEncoding.EncodeToString([]byte(realPayload)),
-			})
-			fn(pluginapi.ProcessStdioEvent{ProcID: procID, Kind: "exit", ExitCode: 0})
-		},
+	var lastArgs []string
+	spawn := func(_ context.Context, spec enginekit.ProcessSpec) (enginekit.Process, error) {
+		lastArgs = append([]string(nil), spec.Args...)
+		return newFakeUsageProcess(func(stdout, _ io.Writer, _ <-chan struct{}) error {
+			_, _ = stdout.Write([]byte(realPayload))
+			return nil
+		}), nil
 	}
 	res := QueryUsageManual(context.Background(), QueryUsageOptions{
-		Bridge:     br,
 		CLIVersion: "1.5.22",
 		Timeout:    2 * time.Second,
+		Spawn:      spawn,
 	})
 	if !res.OK || len(res.Windows) != 3 {
 		t.Fatalf("expected OK with 3 windows, got %+v", res)
 	}
-	if strings.Join(br.lastArgs, " ") != "usage --json" {
-		t.Fatalf("got args %v, want [usage --json]", br.lastArgs)
+	if strings.Join(lastArgs, " ") != "usage --json" {
+		t.Fatalf("got args %v, want [usage --json]", lastArgs)
 	}
 	if res.Windows[0].WindowHours != 168 || res.Windows[1].WindowHours != 5 {
 		t.Fatalf("unexpected window hours: %+v", res.Windows)
@@ -206,19 +218,17 @@ func TestParseUsageOutputRejectsNonSuccessStatus(t *testing.T) {
 
 func TestQueryUsageClassifiesSignInHoldRateLimitAndInteractiveTimeout(t *testing.T) {
 	// 1. 交互登录导致超时时必须触发 SignInHold 且不泄露 URL/stderr。
-	brTimeout := &fakeUsageBridge{
-		onSub: func(procID string, fn func(pluginapi.ProcessStdioEvent)) {
-			fn(pluginapi.ProcessStdioEvent{
-				ProcID:     procID,
-				Kind:       "stderr",
-				DataBase64: base64.StdEncoding.EncodeToString([]byte("Authentication required. Please visit the URL https://accounts.google.com/secret_state_xyz")),
-			})
-		},
+	spawnTimeout := func(_ context.Context, _ enginekit.ProcessSpec) (enginekit.Process, error) {
+		return newFakeUsageProcess(func(_, stderr io.Writer, _ <-chan struct{}) error {
+			_, _ = stderr.Write([]byte("Authentication required. Please visit the URL https://accounts.google.com/secret_state_xyz"))
+			time.Sleep(500 * time.Millisecond)
+			return nil
+		}), nil
 	}
 	resTimeout := QueryUsageManual(context.Background(), QueryUsageOptions{
-		Bridge:     brTimeout,
 		CLIVersion: "1.5.25",
-		Timeout:    80 * time.Millisecond,
+		Timeout:    100 * time.Millisecond,
+		Spawn:      spawnTimeout,
 	})
 	if resTimeout.OK || !resTimeout.SignInHold || resTimeout.FailureKind != FailureKindMissingCredentials {
 		t.Fatalf("expected SignInHold on interactive sign-in timeout, got %+v", resTimeout)
@@ -228,40 +238,32 @@ func TestQueryUsageClassifiesSignInHoldRateLimitAndInteractiveTimeout(t *testing
 	}
 
 	// 2. AGY_ERROR 429 限流识别并提取 Retry-After 秒数。
-	brRate := &fakeUsageBridge{
-		onSub: func(procID string, fn func(pluginapi.ProcessStdioEvent)) {
-			fn(pluginapi.ProcessStdioEvent{
-				ProcID:     procID,
-				Kind:       "stderr",
-				DataBase64: base64.StdEncoding.EncodeToString([]byte("AGY_ERROR: {\"status\":\"RESOURCE_EXHAUSTED\",\"error_code\":429}\nRetry-After: 120")),
-			})
-			fn(pluginapi.ProcessStdioEvent{ProcID: procID, Kind: "exit", ExitCode: 1})
-		},
+	spawnRate := func(_ context.Context, _ enginekit.ProcessSpec) (enginekit.Process, error) {
+		return newFakeUsageProcess(func(_, stderr io.Writer, _ <-chan struct{}) error {
+			_, _ = stderr.Write([]byte("AGY_ERROR: {\"status\":\"RESOURCE_EXHAUSTED\",\"error_code\":429}\nRetry-After: 120"))
+			return errors.New("exit 1")
+		}), nil
 	}
 	resRate := QueryUsageManual(context.Background(), QueryUsageOptions{
-		Bridge:     brRate,
 		CLIVersion: "1.5.25",
 		Timeout:    2 * time.Second,
+		Spawn:      spawnRate,
 	})
 	if resRate.OK || resRate.SignInHold || resRate.FailureKind != FailureKindRateLimited || resRate.RetryAfterSec != 120 {
 		t.Fatalf("expected rate-limited failure with RetryAfterSec=120, got %+v", resRate)
 	}
 
-	// 3. AGY_ERROR 403 无订阅权限同样置 SignInHold 避免后台反复轮询。
-	brNoSub := &fakeUsageBridge{
-		onSub: func(procID string, fn func(pluginapi.ProcessStdioEvent)) {
-			fn(pluginapi.ProcessStdioEvent{
-				ProcID:     procID,
-				Kind:       "stderr",
-				DataBase64: base64.StdEncoding.EncodeToString([]byte(`AGY_ERROR: {"status":"PERMISSION_DENIED","error_code":403}`)),
-			})
-			fn(pluginapi.ProcessStdioEvent{ProcID: procID, Kind: "exit", ExitCode: 1})
-		},
+	// 3. AGY_ERROR 403 无订阅权限同样置 SignInHold。
+	spawnNoSub := func(_ context.Context, _ enginekit.ProcessSpec) (enginekit.Process, error) {
+		return newFakeUsageProcess(func(_, stderr io.Writer, _ <-chan struct{}) error {
+			_, _ = stderr.Write([]byte(`AGY_ERROR: {"status":"PERMISSION_DENIED","error_code":403}`))
+			return errors.New("exit 1")
+		}), nil
 	}
 	resNoSub := QueryUsageManual(context.Background(), QueryUsageOptions{
-		Bridge:     brNoSub,
 		CLIVersion: "1.5.25",
 		Timeout:    2 * time.Second,
+		Spawn:      spawnNoSub,
 	})
 	if resNoSub.OK || !resNoSub.SignInHold || resNoSub.FailureKind != FailureKindNoSubscription {
 		t.Fatalf("expected no-subscription SignInHold, got %+v", resNoSub)

@@ -1,43 +1,45 @@
-// engine_session.go 封装宿主 KV 适配、基于 acpkit 的会话建联（resume -> load -> new）、
-// 模式与有序配置项下发以及基于 enginekit.SessionBindingStore 的会话绑定读写。
+// engine_session.go 封装宿主 KV 适配、基于 acpkit 的多引擎会话建联（含 PreRegisterSession 回放防污染）、
+// 模式/Autopilot/模型/思考配置有序下发（模型被拒保留既有 NativeSessionID）与按 engineID 隔离的会话绑定读写。
 package app
 
 import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
 	"github.com/wJiaaa/plume-plugins/pkg/acpkit"
-	"github.com/wJiaaa/plume-plugins/pkg/enginekit"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/antigravity"
+	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/presets"
+	"github.com/wJiaaa/plume/pkg/pluginapi"
 	"github.com/wJiaaa/plume/pkg/pluginsdk"
 )
 
-// bridgeKVStore 将动态绑定的 HostStdioBridge 适配为 enginekit.KVStore，供 ModelCatalogCache 持久化模型目录。
-type bridgeKVStore struct {
-	bridge *enginekit.HostStdioBridge
+// pluginKVStore 将动态绑定的宿主 Store 适配为 enginekit.KVStore，供各引擎 ModelCatalogCache 持久化目录。
+type pluginKVStore struct {
+	plugin *Plugin
 }
 
-func (s *bridgeKVStore) Get(ctx context.Context, key string) (json.RawMessage, bool, error) {
-	h := s.bridge.Host()
+func (s *pluginKVStore) Get(ctx context.Context, key string) (json.RawMessage, bool, error) {
+	h := s.plugin.boundHost()
 	if h == nil {
 		return nil, false, errors.New("host is not bound")
 	}
 	return h.Store().Get(ctx, key)
 }
 
-func (s *bridgeKVStore) Set(ctx context.Context, key string, val any) error {
-	h := s.bridge.Host()
+func (s *pluginKVStore) Set(ctx context.Context, key string, val any) error {
+	h := s.plugin.boundHost()
 	if h == nil {
 		return errors.New("host is not bound")
 	}
 	return h.Store().Set(ctx, key, val)
 }
 
-func (s *bridgeKVStore) Delete(ctx context.Context, key string) error {
-	h := s.bridge.Host()
+func (s *pluginKVStore) Delete(ctx context.Context, key string) error {
+	h := s.plugin.boundHost()
 	if h == nil {
 		return errors.New("host is not bound")
 	}
@@ -66,136 +68,313 @@ func (s *hostStoreAdapter) Set(ctx context.Context, key string, val any) error {
 	return s.host.Store().Set(ctx, key, val)
 }
 
-func canReuseMCPServers(persisted *acpkit.PersistedSessionState, currentKeys []string, currentFP string) bool {
-	if persisted == nil {
+// ModelRejectedError 表示远端仅因目标 modelId 被拒绝而失败，调用方须保留既有 NativeSessionID 且不得标 Poisoned。
+type ModelRejectedError struct {
+	ModelID string
+	Err     error
+}
+
+func (e *ModelRejectedError) Error() string {
+	return fmt.Sprintf("model %q not found or rejected by ACP agent: %v", e.ModelID, e.Err)
+}
+
+func (e *ModelRejectedError) Unwrap() error { return e.Err }
+
+func isModelRejectedErr(err error) bool {
+	if err == nil {
 		return false
 	}
-	return acpkit.CanReuseMCPServers(persisted.MCPServerKeys, persisted.MCPFingerprint, currentKeys, currentFP)
+	var mr *ModelRejectedError
+	if errors.As(err, &mr) {
+		return true
+	}
+	lower := strings.ToLower(err.Error())
+	return antigravity.IsUnknownModelError(err.Error()) ||
+		(strings.Contains(lower, "model") && (strings.Contains(lower, "not found") || strings.Contains(lower, "invalid") || strings.Contains(lower, "unsupported") || strings.Contains(lower, "unavailable")))
 }
 
-func establishSession(
-	ctx context.Context,
-	conn *acpkit.Connection,
-	persisted *acpkit.PersistedSessionState,
-	sessCWD string,
-	_ string,
-	mcpServers []acpkit.HTTPMCPServer,
-	mcpKeys []string,
-	mcpFP string,
-	sysDelivery acpkit.SystemPromptDelivery,
-	resetSession bool,
-) (acpkit.SessionNewResult, bool, error) {
-	est, err := acpkit.EstablishSession(ctx, conn, acpkit.EstablishSessionInput{
-		CWD:            sessCWD,
-		MCPServers:     mcpServers,
-		MCPServerKeys:  mcpKeys,
-		MCPFingerprint: mcpFP,
-		SystemPrompt:   sysDelivery.V2Param,
-		Meta:           sysDelivery.SessionMeta,
-		PrevState:      persisted,
-		ResetSession:   resetSession,
-		Timeout:        20 * time.Second,
-		IsFatalAuthErr: func(e error) bool { return antigravity.IsUnauthorizedError(e) },
+type establishSessionParams struct {
+	Preset       presets.Preset
+	Pool         *acpkit.SharedServerPool
+	ProfileKey   string
+	Conn         *acpkit.Connection
+	Handlers     acpkit.SessionHandlers
+	LaunchFP     string
+	Persisted    *acpkit.PersistedSessionState
+	SessionCWD   string
+	ExtraRoots   []string
+	HostMCP      []pluginapi.EngineMCPServer
+	SelfExec     string
+	SysDelivery  acpkit.SystemPromptDelivery
+	ResetSession bool
+}
+
+type establishSessionOutcome struct {
+	Result        acpkit.EstablishSessionResult
+	Unregister    func()
+	PreRegistered bool
+}
+
+func establishSessionForPreset(ctx context.Context, in establishSessionParams) (establishSessionOutcome, error) {
+	mcpKeys := acpkit.CollectMCPServerKeys(in.HostMCP)
+	mcpFP := acpkit.ComputeMCPFingerprint(in.HostMCP)
+
+	var (
+		preUnreg   func()
+		preRegSess string
+	)
+	onBeforeRecovery := func(nativeID string) func() {
+		if in.Pool == nil || strings.TrimSpace(nativeID) == "" {
+			return func() {}
+		}
+		unreg, setPhase, err := in.Pool.PreRegisterSession(in.ProfileKey, nativeID, in.Handlers, acpkit.SessionPhaseReplaying)
+		if err != nil {
+			return func() {}
+		}
+		preUnreg = unreg
+		preRegSess = nativeID
+		return func() {
+			if setPhase != nil {
+				setPhase(acpkit.SessionPhaseLive)
+			}
+		}
+	}
+
+	est, err := acpkit.EstablishSession(ctx, in.Conn, acpkit.EstablishSessionInput{
+		EngineID:                in.Preset.ID,
+		LaunchConfigFingerprint: in.LaunchFP,
+		CWD:                     in.SessionCWD,
+		AdditionalDirectories:   in.ExtraRoots,
+		HostMCPServers:          in.HostMCP,
+		SelfExecutable:          in.SelfExec,
+		MCPServerKeys:           mcpKeys,
+		MCPFingerprint:          mcpFP,
+		SystemPrompt:            in.SysDelivery.V2Param,
+		Meta:                    in.SysDelivery.SessionMeta,
+		PrevState:               in.Persisted,
+		ResetSession:            in.ResetSession,
+		Dialect:                 in.Preset.Dialect,
+		Timeout:                 20 * time.Second,
+		DisableAutoAuthenticate: in.Preset.DisableAutoAuthenticate,
+		IsFatalAuthErr: func(e error) bool {
+			if acpkit.IsDirectoryNotTrustedError(e) {
+				return true
+			}
+			cat := acpkit.ClassifyErrorWithDialect(e, 0, in.Preset.Dialect)
+			if cat == acpkit.ErrCatAuthRequired {
+				return true
+			}
+			if in.Preset.ID == presets.EngineAntigravity && antigravity.IsUnauthorizedError(e) {
+				return true
+			}
+			return false
+		},
+		OnBeforeRecovery: onBeforeRecovery,
 	})
 	if err != nil {
-		return acpkit.SessionNewResult{}, false, err
+		if preUnreg != nil {
+			preUnreg()
+		}
+		return establishSessionOutcome{}, err
 	}
-	return est.Session, est.Action == "created", nil
+	if preUnreg != nil && preRegSess != est.Session.SessionID {
+		// 恢复失败回落 session/new 产生了新原生会话，先注销旧预注册句柄。
+		preUnreg()
+		preUnreg = nil
+		preRegSess = ""
+	}
+	if preUnreg != nil {
+		return establishSessionOutcome{
+			Result:        est,
+			Unregister:    preUnreg,
+			PreRegistered: true,
+		}, nil
+	}
+	return establishSessionOutcome{Result: est}, nil
 }
 
-type orderedConfigUpdate struct {
-	ConfigID string
-	Value    string
-	Category string
+type applyOptionsInput struct {
+	Preset           presets.Preset
+	Conn             *acpkit.Connection
+	SessionRes       *acpkit.SessionNewResult
+	LatestConfigOpts []acpkit.ConfigOption
+	LatestModeID     string
+	PreferredDefMode string
+	PermissionMode   string
+	ReadOnly         bool
+	ModelID          string
+	ThinkingEffort   string
 }
 
-func applySessionOptions(
-	ctx context.Context,
-	conn *acpkit.Connection,
-	sessRes *acpkit.SessionNewResult,
-	readOnly bool,
-	modelID string,
-	thinkingEffort string,
-) error {
-	desiredMode := acpkit.ResolveDesiredACPMode(sessRes, readOnly)
-	if desiredMode == "plan" || (sessRes.Modes != nil && sessRes.Modes.CurrentModeID != "" && sessRes.Modes.CurrentModeID != desiredMode) {
-		if err := conn.SessionSetMode(ctx, sessRes.SessionID, desiredMode, 10*time.Second); err != nil {
-			// 仅当目标为 plan 且 configOptions 中的 mode 项包含 plan 兜底时容忍 set_mode 不支持；default 模式失败不得吞错。
-			if !(desiredMode == "plan" && hasModeConfigOption(sessRes.ConfigOptions, "plan")) {
-				return err
+type applyOptionsOutcome struct {
+	ModeResult       acpkit.DesiredModeResult
+	EffectiveModelID string
+}
+
+// applySessionOptionsForPreset 按方言规则下发模式/Autopilot、模型与思考档位：
+// - Kiro 严禁调 ResolveDesiredACPMode/set_mode，改为显式下发 autopilot: on|off；
+// - Qwen 严禁调 session/set_model，固定走 set_config_option("model")，且 ask 档必显式发 "default"；
+// - 思考档位兼容 thought_level/thinking/effort/effortLevel/reasoning_effort，且空值绝不盲发 "off"；
+// - 仅因目标 modelId 被拒时返回 *ModelRejectedError，便于调用方保留既有 NativeSessionID。
+func applySessionOptionsForPreset(ctx context.Context, in applyOptionsInput) (applyOptionsOutcome, error) {
+	cfgOpts := acpkit.MergeConfigOptions(in.SessionRes.ConfigOptions, in.LatestConfigOpts)
+	if in.Conn != nil {
+		cfgOpts = in.Conn.MergeSessionConfigSnapshot(in.SessionRes.SessionID, cfgOpts)
+	}
+	if modeID := strings.TrimSpace(in.LatestModeID); modeID != "" {
+		cfgOpts = acpkit.ApplyModeUpdateToConfigOptions(cfgOpts, modeID)
+	}
+
+	var (
+		modeRes    acpkit.DesiredModeResult
+		preUpdates []acpkit.ConfigOptionSetValue
+	)
+
+	if in.Preset.DisableSetMode {
+		// Kiro：mode 是 Agent 选单且切 mode 会重置模型，改走显式 autopilot 配置项。
+		preUpdates = append(preUpdates, presets.KiroAutopilotConfigOption(in.PermissionMode))
+	} else {
+		hasModeSurface := (in.SessionRes != nil && in.SessionRes.Modes != nil &&
+			(len(in.SessionRes.Modes.AvailableModes) > 0 || strings.TrimSpace(in.SessionRes.Modes.CurrentModeID) != "")) ||
+			findConfigOptionID(cfgOpts, "mode") != ""
+		if hasModeSurface {
+			modeRes = acpkit.ResolveDesiredACPMode(in.SessionRes, acpkit.ResolveModeOptions{
+				Dialect:                in.Preset.Dialect,
+				PreferredDefaultModeID: in.PreferredDefMode,
+				PermissionMode:         in.PermissionMode,
+				ReadOnly:               in.ReadOnly,
+			})
+		}
+		permLower := strings.ToLower(strings.TrimSpace(in.PermissionMode))
+		forceDefaultOnAsk := in.Preset.ForceExplicitDefaultOnAsk && !in.ReadOnly && (permLower == "" || permLower == "ask")
+		if forceDefaultOnAsk && modeRes.ModeID == "" {
+			modeRes.ModeID = "default"
+			modeRes.Changed = true
+		}
+		if modeRes.ModeID != "" && (modeRes.Changed || forceDefaultOnAsk) {
+			if modeRes.ConfigID != "" {
+				if forceDefaultOnAsk {
+					// Qwen ask/空权限模式须跳过 PlanOrderedConfigUpdates 去重，显式直发一次 default 防止 CLI 沿用本地默认放行态。
+					next, err := in.Conn.SessionSetConfigOption(ctx, in.SessionRes.SessionID, acpkit.NewSelectConfigValue(modeRes.ConfigID, modeRes.ModeID), 15*time.Second)
+					if err != nil {
+						return applyOptionsOutcome{ModeResult: modeRes}, err
+					}
+					if len(next) > 0 {
+						cfgOpts = acpkit.MergeConfigOptions(cfgOpts, next)
+					}
+				} else {
+					preUpdates = append(preUpdates, acpkit.NewSelectConfigValue(modeRes.ConfigID, modeRes.ModeID))
+				}
+			} else if err := in.Conn.SessionSetMode(ctx, in.SessionRes.SessionID, modeRes.ModeID, 10*time.Second); err != nil {
+				if !(modeRes.PlanActive && hasModeConfigOption(cfgOpts, modeRes.ModeID)) {
+					return applyOptionsOutcome{ModeResult: modeRes}, err
+				}
+				if modeOptID := findConfigOptionID(cfgOpts, "mode"); modeOptID != "" {
+					preUpdates = append(preUpdates, acpkit.NewSelectConfigValue(modeOptID, modeRes.ModeID))
+				}
 			}
 		}
 	}
-	updates := buildOrderedConfigUpdates(sessRes.ConfigOptions, desiredMode, modelID, thinkingEffort)
-	if len(updates) == 0 && len(sessRes.ConfigOptions) == 0 {
-		if m := strings.TrimSpace(modelID); m != "" {
-			updates = append(updates, orderedConfigUpdate{ConfigID: "model", Value: m, Category: "model"})
-		}
-		if t := strings.TrimSpace(thinkingEffort); t != "" {
-			updates = append(updates, orderedConfigUpdate{ConfigID: "thought_level", Value: t, Category: "thought_level"})
-		}
-	}
-	if len(updates) == 0 {
-		return nil
-	}
 
-	var preUpdates, thinkUpdates []acpkit.ConfigOptionUpdate
-	for _, u := range updates {
-		cu := acpkit.ConfigOptionUpdate{ConfigID: u.ConfigID, Value: u.Value}
-		if u.Category == "thought_level" {
-			thinkUpdates = append(thinkUpdates, cu)
-		} else {
-			preUpdates = append(preUpdates, cu)
-		}
-	}
-	latest := sessRes.ConfigOptions
+	latest := cfgOpts
 	if len(preUpdates) > 0 {
-		next, err := conn.ApplyConfigOptionsOrdered(ctx, sessRes.SessionID, preUpdates, latest, 15*time.Second)
+		next, err := in.Conn.ApplyConfigOptionsOrdered(ctx, in.SessionRes.SessionID, preUpdates, latest, 15*time.Second)
 		if err != nil {
-			return err
+			return applyOptionsOutcome{ModeResult: modeRes}, err
 		}
-		latest = next
+		if len(next) > 0 {
+			latest = next
+		}
 	}
-	if len(thinkUpdates) > 0 {
-		filtered := filterApplicableThinkingUpdates(thinkUpdates, latest)
-		if len(filtered) > 0 {
-			if _, err := conn.ApplyConfigOptionsOrdered(ctx, sessRes.SessionID, filtered, latest, 15*time.Second); err != nil {
-				return err
+
+	wantModel := strings.TrimSpace(in.ModelID)
+	// gemini / qwen 等 keepsEverySession 槽位使用合成 "default" 占位模型时，归一为 "" 走 CLI 默认模型，绝不发 set_model/set_config_option。
+	if strings.EqualFold(wantModel, "default") && in.Preset.KeepsEverySession {
+		wantModel = ""
+	}
+	effectiveModel := wantModel
+	if wantModel != "" {
+		modelOptID, curModel, hasModelOpt := findModelConfigOption(latest)
+		needModelSet := !hasModelOpt || curModel != wantModel
+		if needModelSet {
+			if hasModelOpt {
+				next, err := in.Conn.SessionSetConfigOption(ctx, in.SessionRes.SessionID, acpkit.NewSelectConfigValue(modelOptID, wantModel), 15*time.Second)
+				if err != nil {
+					if !in.Preset.DisableLegacySetModel && in.Preset.Dialect.SupportsLegacySetModel(in.Conn.InitResult()) {
+						if lerr := in.Conn.SessionSetModel(ctx, in.SessionRes.SessionID, wantModel, 10*time.Second); lerr != nil {
+							return applyOptionsOutcome{ModeResult: modeRes}, &ModelRejectedError{ModelID: wantModel, Err: err}
+						}
+					} else {
+						return applyOptionsOutcome{ModeResult: modeRes}, &ModelRejectedError{ModelID: wantModel, Err: err}
+					}
+				} else if len(next) > 0 {
+					latest = next
+				}
+			} else {
+				// 远端尚未下发 model configOption（例如部分 CLI 默认用 "model" ID 或延迟推送）。
+				next, err := in.Conn.SessionSetConfigOption(ctx, in.SessionRes.SessionID, acpkit.NewSelectConfigValue("model", wantModel), 15*time.Second)
+				if err != nil {
+					if !in.Preset.DisableLegacySetModel && in.Preset.Dialect.SupportsLegacySetModel(in.Conn.InitResult()) {
+						if lerr := in.Conn.SessionSetModel(ctx, in.SessionRes.SessionID, wantModel, 10*time.Second); lerr != nil {
+							return applyOptionsOutcome{ModeResult: modeRes}, &ModelRejectedError{ModelID: wantModel, Err: err}
+						}
+					} else {
+						return applyOptionsOutcome{ModeResult: modeRes}, &ModelRejectedError{ModelID: wantModel, Err: err}
+					}
+				} else if len(next) > 0 {
+					latest = next
+				}
 			}
 		}
 	}
-	return nil
+
+	// 切模型后与连接侧最新异步 config_option_update 合并，再经 ReconcileThinkingUpdateAfterModelChange 重算思考档位（off 绝不误升 low）。
+	if in.Conn != nil {
+		latest = in.Conn.MergeSessionConfigSnapshot(in.SessionRes.SessionID, latest)
+	}
+	wantThink := strings.TrimSpace(in.ThinkingEffort)
+	if wantThink != "" && len(latest) > 0 {
+		if thinkOpt := findThinkingConfigOption(latest); thinkOpt != nil {
+			reconciled, ok := acpkit.ReconcileThinkingUpdateAfterModelChange(latest, acpkit.NewSelectConfigValue(thinkOpt.ConfigID, wantThink))
+			if ok && !thinkingOptionMatchesCurrent(*thinkOpt, reconciled) {
+				if _, err := in.Conn.SessionSetConfigOption(ctx, in.SessionRes.SessionID, reconciled, 15*time.Second); err != nil {
+					return applyOptionsOutcome{ModeResult: modeRes, EffectiveModelID: effectiveModel}, err
+				}
+			}
+		}
+	}
+
+	return applyOptionsOutcome{
+		ModeResult:       modeRes,
+		EffectiveModelID: effectiveModel,
+	}, nil
 }
 
-func filterApplicableThinkingUpdates(updates []acpkit.ConfigOptionUpdate, latest []acpkit.ConfigOption) []acpkit.ConfigOptionUpdate {
-	if len(latest) == 0 {
-		return updates
-	}
-	var thinkOpt *acpkit.ConfigOption
-	for i := range latest {
-		idLower := strings.ToLower(strings.TrimSpace(latest[i].ID))
-		catLower := strings.ToLower(strings.TrimSpace(latest[i].Category))
-		if idLower == "thought_level" || catLower == "thought_level" || idLower == "thinking" || catLower == "thinking" {
-			thinkOpt = &latest[i]
-			break
+func findModelConfigOption(opts []acpkit.ConfigOption) (configID, currentValue string, found bool) {
+	for _, opt := range opts {
+		idLower := strings.ToLower(strings.TrimSpace(opt.ConfigID))
+		catLower := strings.ToLower(strings.TrimSpace(opt.Category))
+		if idLower == "model" || catLower == "model" {
+			return opt.ConfigID, strings.TrimSpace(opt.CurrentValue), true
 		}
 	}
-	if thinkOpt == nil {
-		return updates
-	}
-	out := make([]acpkit.ConfigOptionUpdate, 0, len(updates))
-	for _, u := range updates {
-		if hasConfigOptionValue(thinkOpt.Options, u.Value) {
-			u.ConfigID = thinkOpt.ID
-			out = append(out, u)
+	return "", "", false
+}
+
+func findConfigOptionID(opts []acpkit.ConfigOption, target string) string {
+	for _, opt := range opts {
+		idLower := strings.ToLower(strings.TrimSpace(opt.ConfigID))
+		catLower := strings.ToLower(strings.TrimSpace(opt.Category))
+		if idLower == target || catLower == target {
+			return opt.ConfigID
 		}
 	}
-	return out
+	return ""
 }
 
 func hasModeConfigOption(opts []acpkit.ConfigOption, value string) bool {
 	for _, opt := range opts {
-		idLower := strings.ToLower(strings.TrimSpace(opt.ID))
+		idLower := strings.ToLower(strings.TrimSpace(opt.ConfigID))
 		catLower := strings.ToLower(strings.TrimSpace(opt.Category))
 		if idLower == "mode" || catLower == "mode" {
 			return hasConfigOptionValue(opt.Options, value)
@@ -204,41 +383,31 @@ func hasModeConfigOption(opts []acpkit.ConfigOption, value string) bool {
 	return false
 }
 
-func buildOrderedConfigUpdates(opts []acpkit.ConfigOption, desiredMode, modelID, thinkingEffort string) []orderedConfigUpdate {
-	if len(opts) == 0 {
-		return nil
-	}
-	var out []orderedConfigUpdate
-	wantModel := strings.TrimSpace(modelID)
-	wantThink := strings.TrimSpace(thinkingEffort)
-	modelChanging := false
-	thinkAdded := false
-	thinkConfigID := "thought_level"
-	for _, opt := range opts {
-		idLower := strings.ToLower(strings.TrimSpace(opt.ID))
-		catLower := strings.ToLower(strings.TrimSpace(opt.Category))
+func findThinkingConfigOption(opts []acpkit.ConfigOption) *acpkit.ConfigOption {
+	for i := range opts {
+		idLower := strings.ToLower(strings.TrimSpace(opts[i].ConfigID))
+		catLower := strings.ToLower(strings.TrimSpace(opts[i].Category))
 		switch {
-		case idLower == "mode" || catLower == "mode":
-			if desiredMode != "" && opt.CurrentValue != desiredMode && hasConfigOptionValue(opt.Options, desiredMode) {
-				out = append(out, orderedConfigUpdate{ConfigID: opt.ID, Value: desiredMode, Category: "mode"})
-			}
-		case idLower == "model" || catLower == "model":
-			if wantModel != "" && opt.CurrentValue != wantModel {
-				modelChanging = true
-				out = append(out, orderedConfigUpdate{ConfigID: opt.ID, Value: wantModel, Category: "model"})
-			}
-		case idLower == "thought_level" || catLower == "thought_level" || idLower == "thinking" || catLower == "thinking":
-			thinkConfigID = opt.ID
-			if wantThink != "" && opt.CurrentValue != wantThink {
-				thinkAdded = true
-				out = append(out, orderedConfigUpdate{ConfigID: opt.ID, Value: wantThink, Category: "thought_level"})
-			}
+		case idLower == "thought_level", catLower == "thought_level",
+			idLower == "thinking", catLower == "thinking",
+			idLower == "effort", catLower == "effort",
+			idLower == "effortlevel", idLower == "effort_level", catLower == "effort_level",
+			idLower == "reasoning_effort", catLower == "reasoning_effort":
+			return &opts[i]
 		}
 	}
-	if modelChanging && wantThink != "" && !thinkAdded {
-		out = append(out, orderedConfigUpdate{ConfigID: thinkConfigID, Value: wantThink, Category: "thought_level"})
+	return nil
+}
+
+func thinkingOptionMatchesCurrent(opt acpkit.ConfigOption, upd acpkit.ConfigOptionSetValue) bool {
+	if opt.IsBoolean() && upd.BoolValue != nil {
+		if opt.CurrentBool != nil {
+			return *opt.CurrentBool == *upd.BoolValue
+		}
+		cur := strings.ToLower(strings.TrimSpace(opt.CurrentValue))
+		return (cur == "true" || cur == "1") == *upd.BoolValue
 	}
-	return out
+	return strings.TrimSpace(opt.CurrentValue) == strings.TrimSpace(upd.Value)
 }
 
 func hasConfigOptionValue(opts []acpkit.ConfigOptionValue, val string) bool {
@@ -253,25 +422,51 @@ func hasConfigOptionValue(opts []acpkit.ConfigOptionValue, val string) bool {
 	return false
 }
 
-func (p *Plugin) loadSessionState(ctx context.Context, sessionID string, ss *pluginsdk.SessionKVClient) *acpkit.PersistedSessionState {
+func (p *Plugin) loadSessionState(ctx context.Context, engineID, sessionID string, ss *pluginsdk.SessionKVClient) *acpkit.PersistedSessionState {
 	if ss == nil {
 		return nil
 	}
-	st, ok, err := p.sessionStore.Load(ctx, sessionID, ss)
+	store := p.sessionStoreFor(engineID)
+	st, ok, err := store.Load(ctx, sessionID, ss)
 	if err != nil || !ok || st.NativeSessionID == "" {
+		return nil
+	}
+	// 防止跨引擎复用旧会话：旧版空 EngineID 仅归属 antigravity。
+	eid := strings.ToLower(strings.TrimSpace(engineID))
+	if eid == "" {
+		eid = presets.EngineAntigravity
+	}
+	savedEngine := strings.ToLower(strings.TrimSpace(st.EngineID))
+	if savedEngine == "" {
+		savedEngine = presets.EngineAntigravity
+	}
+	if savedEngine != eid {
 		return nil
 	}
 	return &st
 }
 
-func (p *Plugin) saveSessionState(sessionID string, ss *pluginsdk.SessionKVClient, st acpkit.PersistedSessionState) {
+func (p *Plugin) saveSessionState(engineID, sessionID string, ss *pluginsdk.SessionKVClient, st acpkit.PersistedSessionState) {
 	if ss == nil || st.NativeSessionID == "" {
 		return
+	}
+	if st.EngineID == "" {
+		st.EngineID = engineID
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	// 回合收尾持久化会话绑定，失败不影响已完成的回合输出。
-	_ = p.sessionStore.Save(ctx, sessionID, ss, st)
+	_ = p.sessionStoreFor(engineID).Save(ctx, sessionID, ss, st)
+}
+
+func (p *Plugin) rememberSessionProfile(engineID, sessionID, profileKey string) {
+	if strings.TrimSpace(sessionID) == "" || strings.TrimSpace(profileKey) == "" {
+		return
+	}
+	p.mu.Lock()
+	es := p.engineState(engineID)
+	es.sessionProfile[sessionID] = profileKey
+	p.mu.Unlock()
 }
 
 func (p *Plugin) registerActiveTurn(rec *activeTurnRecord) {
@@ -290,15 +485,6 @@ func (r *activeTurnRecord) wasCancelled() bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.cancelRequested
-}
-
-func containsExact(list []string, target string) bool {
-	for _, item := range list {
-		if item == target {
-			return true
-		}
-	}
-	return false
 }
 
 func leadingSlashCommandName(text string) string {

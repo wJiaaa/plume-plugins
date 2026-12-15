@@ -1,5 +1,6 @@
 // engine_stream.go 实现单回合内的纯协议流式事件桥接：
-// 思考/正文增量、工具归一化与标准前像文件事件、acpkit 子代理聚合、被动标题/压缩检测、审批与表单征询。
+// 思考/正文增量（含 Antigravity 唤醒段落分隔）、acpkit v2 计划/通知/终端流/会话元信息解码、
+// OpenCode 子会话路由与 compaction/retry、Kiro 真实窗口折算与子任务分流、Qwen 父子工具路由与审批桥接。
 package app
 
 import (
@@ -13,6 +14,7 @@ import (
 
 	"github.com/wJiaaa/plume-plugins/pkg/acpkit"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/antigravity"
+	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/presets"
 	"github.com/wJiaaa/plume/pkg/pluginapi"
 	"github.com/wJiaaa/plume/pkg/pluginsdk"
 )
@@ -23,41 +25,64 @@ type turnStreamState struct {
 	ctx              context.Context
 	interactCtx      context.Context
 	nativeSessionID  string
+	profileKey       string
+	pool             *acpkit.SharedServerPool
 	cancelCheck      func() bool
 	onCommandsUpdate func([]acpkit.SlashCommand)
 	run              pluginsdk.EngineTurnRun
-	dialect          antigravity.Dialect
-	evalCtx          acpkit.PermissionEvalContext
+	preset           presets.Preset
+	approvalCtx      acpkit.ApprovalBridgeContext
+	codec            acpkit.WireCodec
+	tracker          *acpkit.ToolCallTracker
+	terminal         *acpkit.TerminalStreamDecoder
 	subagent         *acpkit.SubagentTranslator
 
-	mu                sync.Mutex
-	textBuf           strings.Builder
-	thinkingBuf       strings.Builder
-	compactDraft      strings.Builder
-	noticeBuf         strings.Builder
-	tools             map[string]*trackedToolCall
-	planSeq           int
-	currentMode       string
-	peakContextTokens int
-	compacted         bool
-	poisoned          bool
-	fatalNoticeErr    string
-	verificationReq   bool
-	verificationURL   string
-	verNoticeOffset   int
-	hasVerOffset      bool
+	mu                 sync.Mutex
+	textBuf            strings.Builder
+	thinkingBuf        strings.Builder
+	compactDraft       strings.Builder
+	noticeBuf          strings.Builder
+	tools              map[string]*trackedToolCall
+	oversizedToolCalls map[string]bool
+	latestCfgOpts      []acpkit.ConfigOption
+	planSeq            int
+	currentMode        string
+	lastSessionTitle   string
+	knownContextWindow int
+	peakContextTokens  int
+	sawUsageAfterText  bool
+	compacted          bool
+	poisoned           bool
+	fatalNoticeErr     string
+	verificationReq    bool
+	verificationURL    string
+	verNoticeOffset    int
+	hasVerOffset       bool
 }
 
-func newTurnStreamState(ctx context.Context, run pluginsdk.EngineTurnRun, dialect antigravity.Dialect, evalCtx acpkit.PermissionEvalContext) *turnStreamState {
-	st := &turnStreamState{
-		ctx:         ctx,
-		interactCtx: ctx,
-		run:         run,
-		dialect:     dialect,
-		evalCtx:     evalCtx,
-		tools:       make(map[string]*trackedToolCall),
+func newTurnStreamState(
+	ctx context.Context,
+	run pluginsdk.EngineTurnRun,
+	preset presets.Preset,
+	approvalCtx acpkit.ApprovalBridgeContext,
+) *turnStreamState {
+	if preset.ID == "" {
+		preset = presets.Default()
 	}
-	st.subagent = acpkit.NewSubagentTranslator(antigravity.EngineID, acpkit.DefaultSubagentCoalesce, acpkit.SubagentEmitter{
+	v1Codec := acpkit.NewWireCodecForVersion(acpkit.ProtocolVersionV1)
+	st := &turnStreamState{
+		ctx:                ctx,
+		interactCtx:        ctx,
+		run:                run,
+		preset:             preset,
+		approvalCtx:        approvalCtx,
+		codec:              v1Codec,
+		tracker:            acpkit.NewToolCallTrackerForCodec(v1Codec),
+		terminal:           acpkit.NewTerminalStreamDecoder(),
+		tools:              make(map[string]*trackedToolCall),
+		oversizedToolCalls: make(map[string]bool),
+	}
+	st.subagent = acpkit.NewSubagentTranslator(preset.ID, acpkit.DefaultSubagentCoalesce, acpkit.SubagentEmitter{
 		OnStart: func(toolCallID, toolName string, toolInput map[string]any) {
 			rawIn, _ := json.Marshal(toolInput)
 			st.emit(pluginapi.EngineTurnEvent{Kind: "tool_use_start", ToolCallID: toolCallID, ToolName: toolName})
@@ -75,6 +100,62 @@ func newTurnStreamState(ctx context.Context, run pluginsdk.EngineTurnRun, dialec
 		},
 	})
 	return st
+}
+
+func (s *turnStreamState) setCodec(codec acpkit.WireCodec) {
+	s.mu.Lock()
+	s.codec = codec
+	s.mu.Unlock()
+	if s.tracker != nil {
+		s.tracker.SetCodec(codec)
+	}
+}
+
+func (s *turnStreamState) latestModeID() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.currentMode
+}
+
+func (s *turnStreamState) setNativeAutoActive(active bool) {
+	s.mu.Lock()
+	s.approvalCtx.NativeAutoActive = active
+	if active {
+		s.approvalCtx.Enforcement = pluginsdk.EnforcementNativeAutoEscalated
+	}
+	s.mu.Unlock()
+}
+
+func (s *turnStreamState) markOversizedToolCall(toolCallID string) {
+	if id := strings.TrimSpace(toolCallID); id != "" {
+		s.mu.Lock()
+		s.oversizedToolCalls[id] = true
+		s.mu.Unlock()
+	}
+}
+
+func (s *turnStreamState) isOversizedToolCall(toolCallID string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.oversizedToolCalls[strings.TrimSpace(toolCallID)]
+}
+
+func (s *turnStreamState) latestConfigOptions() []acpkit.ConfigOption {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.latestCfgOpts) == 0 {
+		return nil
+	}
+	return append([]acpkit.ConfigOption(nil), s.latestCfgOpts...)
+}
+
+func (s *turnStreamState) seedContextWindow(window int) {
+	if window <= 0 {
+		return
+	}
+	s.mu.Lock()
+	s.knownContextWindow = window
+	s.mu.Unlock()
 }
 
 func (s *turnStreamState) emit(ev pluginapi.EngineTurnEvent) {
@@ -109,7 +190,10 @@ func (s *turnStreamState) finishAll() {
 	s.subagent.FinishAll(false, "")
 }
 
-func (s *turnStreamState) dispose() { s.subagent.Dispose() }
+func (s *turnStreamState) dispose() {
+	s.subagent.Dispose()
+	s.terminal.Reset()
+}
 
 // insertSteerBoundary 在原 prompt 让出并晋升并发引导 prompt 时插入可见段落分隔，防止两段正文黏连。
 func (s *turnStreamState) insertSteerBoundary() {
@@ -118,6 +202,7 @@ func (s *turnStreamState) insertSteerBoundary() {
 	if needSep {
 		appendBounded(&s.textBuf, "\n\n")
 	}
+	s.sawUsageAfterText = false
 	s.mu.Unlock()
 	if needSep {
 		s.emit(pluginapi.EngineTurnEvent{Kind: "text", Text: "\n\n"})
@@ -140,6 +225,12 @@ func (s *turnStreamState) peakTokens() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.peakContextTokens
+}
+
+func (s *turnStreamState) cachedSessionTitle() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.lastSessionTitle
 }
 
 func (s *turnStreamState) fatalError() string {
@@ -173,7 +264,10 @@ func (s *turnStreamState) isPoisoned(err error) bool {
 	if p {
 		return true
 	}
-	return err != nil && (antigravity.IsSessionPoisoned(err.Error()) || antigravity.IsSessionLostError(err.Error()))
+	if err == nil || isModelRejectedErr(err) {
+		return false
+	}
+	return antigravity.IsSessionPoisoned(err.Error()) || antigravity.IsSessionLostError(err.Error())
 }
 
 func (s *turnStreamState) pendingReinject(wasPending, consumed bool) bool {
@@ -209,20 +303,57 @@ func (s *turnStreamState) verificationChallenge(err error) (string, bool) {
 	return url, req
 }
 
+func (s *turnStreamState) handleChildSessionUpdate(childSessionID, label string, upd acpkit.RawSessionUpdate) {
+	if s.preset.ID == presets.EngineOpenCode && label != "" {
+		// 剥离 OpenCode 子会话消息中的 "${title}: " 重复前缀。
+		if c, ok := upd["content"].(map[string]any); ok {
+			if t, ok2 := c["text"].(string); ok2 && strings.HasPrefix(t, label+": ") {
+				cp := make(map[string]any, len(c))
+				for k, v := range c {
+					cp[k] = v
+				}
+				cp["text"] = presets.StripOpenCodeChildTitlePrefix(label, t)
+				updCopy := make(acpkit.RawSessionUpdate, len(upd))
+				for k, v := range upd {
+					updCopy[k] = v
+				}
+				updCopy["content"] = cp
+				upd = updCopy
+			}
+		}
+	}
+	s.subagent.HandleChildSessionUpdate(childSessionID, label, upd)
+}
+
 func (s *turnStreamState) handleNotification(method string, params json.RawMessage) {
-	// 配合 acpkit 池级单播做纵深归属校验：明确绑定原生会话时拒绝无归属或跨会话通知。
+	// 配合 acpkit 池级单播前置纵深归属校验：明确绑定原生会话时先拒绝跨会话通知，防错注册子会话。
 	if s.nativeSessionID != "" {
 		var payload map[string]any
 		if len(params) == 0 || json.Unmarshal(params, &payload) != nil {
 			return
 		}
 		owner := strings.TrimSpace(strField(payload, "rootSessionId", "parentSessionId", "sessionId"))
-		if owner == "" || owner != s.nativeSessionID {
+		if owner != "" && owner != s.nativeSessionID {
+			return
+		}
+		if owner == "" && s.preset.ID == presets.EngineAntigravity {
 			return
 		}
 	}
-	if act, ok := s.dialect.ParseChildUpdate(method, params); ok {
-		s.subagent.HandleActivity(act)
+	if s.preset.ID == presets.EngineOpenCode {
+		if childID, title, isReplay, ok := presets.OpenCodeChildMeta(method, params); ok {
+			if isReplay {
+				return
+			}
+			if s.pool != nil && s.profileKey != "" && s.nativeSessionID != "" && childID != "" {
+				s.pool.RegisterChildSession(s.profileKey, s.nativeSessionID, childID, title)
+			}
+		}
+	}
+	if s.preset.Dialect != nil {
+		if act, ok := s.preset.Dialect.ParseChildUpdate(method, params); ok {
+			s.subagent.HandleActivity(act)
+		}
 	}
 }
 
@@ -239,29 +370,71 @@ func (s *turnStreamState) handleSessionUpdate(upd acpkit.RawSessionUpdate) {
 	case "agent_message_chunk":
 		s.handleMessageChunk(extractChunkText(upd))
 	case "tool_call", "tool_call_update":
+		s.mu.Lock()
+		s.sawUsageAfterText = false
+		s.mu.Unlock()
 		s.handleToolEvent(upd)
 	case "plan", "plan_update":
 		s.handlePlanUpdate(upd, false)
 	case "plan_removed":
 		s.handlePlanUpdate(upd, true)
+	case "notice":
+		if notice, ok := acpkit.ExtractNoticeUpdate(upd); ok {
+			text := strings.TrimSpace(notice.Title)
+			if desc := strings.TrimSpace(notice.Description); desc != "" {
+				if text != "" {
+					text += ": " + desc
+				} else {
+					text = desc
+				}
+			}
+			if text != "" {
+				s.emit(pluginapi.EngineTurnEvent{
+					Kind: "warning",
+					Text: antigravity.RedactVerificationTokens(text),
+				})
+			}
+		}
+	case "terminal_update", "terminal_output_chunk":
+		if res, ok, err := s.terminal.ConsumeRaw(upd); err == nil && ok && res.Delta != "" {
+			callID := res.TerminalID
+			if callID == "" {
+				callID = "terminal"
+			}
+			s.emit(pluginapi.EngineTurnEvent{
+				Kind:       "tool_output_delta",
+				ToolCallID: callID,
+				ToolName:   "bash",
+				ToolOutput: res.Delta,
+			})
+		}
 	case "available_commands_update":
 		if s.onCommandsUpdate != nil {
-			s.onCommandsUpdate(antigravity.FilterSlashCommands(antigravity.ParseSlashCommands(upd["availableCommands"])))
+			parsed := antigravity.ParseSlashCommands(upd["availableCommands"])
+			if s.preset.Dialect != nil {
+				parsed = s.preset.Dialect.FilterSlashCommands(parsed)
+			}
+			s.onCommandsUpdate(parsed)
 		}
 	case "current_mode_update":
 		if mode := strings.TrimSpace(strField(upd, "currentModeId", "modeId", "mode")); mode != "" {
 			s.mu.Lock()
 			s.currentMode = mode
+			s.latestCfgOpts = acpkit.ApplyModeUpdateToConfigOptions(s.latestCfgOpts, mode)
 			s.mu.Unlock()
 		}
 	case "config_option_update":
-		// 服务端广播配置变更（如自动切档），当前无需回发宿主。
-	case "session_info_update":
-		if rawTitle := strings.TrimSpace(strField(upd, "title")); rawTitle != "" {
-			if title := antigravity.CleanSessionTitle(rawTitle); title != "" {
-				s.emit(pluginapi.EngineTurnEvent{Kind: "session_title", Text: title})
+		if rawOpts, ok := upd["configOptions"]; ok {
+			if b, err := json.Marshal(rawOpts); err == nil {
+				if parsed, derr := acpkit.DecodeConfigOptions(b); derr == nil && len(parsed) > 0 {
+					s.mu.Lock()
+					s.latestCfgOpts = acpkit.MergeConfigOptions(s.latestCfgOpts, parsed)
+					s.mu.Unlock()
+				}
 			}
 		}
+	case "session_info_update":
+		s.handleSessionInfoUpdate(upd)
 	case "usage_update":
 		s.handleUsageUpdate(upd)
 	case "compaction_summary_chunk":
@@ -275,11 +448,90 @@ func (s *turnStreamState) handleSessionUpdate(upd acpkit.RawSessionUpdate) {
 	}
 }
 
+func (s *turnStreamState) handleSessionInfoUpdate(upd acpkit.RawSessionUpdate) {
+	info, ok := acpkit.ExtractSessionInfoUpdate(upd)
+	if !ok {
+		return
+	}
+	if info.HasTitle {
+		if info.Title == nil {
+			// 显式 title: null 语义：清空已缓存标题。
+			s.mu.Lock()
+			s.lastSessionTitle = ""
+			s.mu.Unlock()
+		} else if title := antigravity.CleanSessionTitle(*info.Title); title != "" {
+			s.mu.Lock()
+			s.lastSessionTitle = title
+			s.mu.Unlock()
+			s.emit(pluginapi.EngineTurnEvent{Kind: "session_title", Text: title})
+		}
+	}
+
+	if s.preset.ID == presets.EngineOpenCode {
+		if ocEv, matched := presets.ParseOpenCodeSessionInfoMeta(info.Meta); matched {
+			if ocEv.RetryMessage != "" {
+				s.emit(pluginapi.EngineTurnEvent{
+					Kind:    "retry",
+					Text:    antigravity.RedactVerificationTokens(ocEv.RetryMessage),
+					Attempt: ocEv.RetryAttempt,
+				})
+			}
+			if ocEv.CompactionStatus != "" || ocEv.CompactionSummary != "" {
+				statusLower := strings.ToLower(ocEv.CompactionStatus)
+				if statusLower == "failed" || statusLower == "error" {
+					s.emit(pluginapi.EngineTurnEvent{Kind: "compaction", IsError: true, Text: ocEv.CompactionSummary})
+				} else if statusLower == "completed" || statusLower == "done" || ocEv.CompactionSummary != "" {
+					s.mu.Lock()
+					s.compacted = true
+					s.peakContextTokens = 0
+					s.mu.Unlock()
+					s.emit(pluginapi.EngineTurnEvent{Kind: "compaction", Text: ocEv.CompactionSummary})
+				}
+			}
+		}
+	}
+
+	if s.preset.ID == presets.EngineKiro {
+		if pct, hasPct := presets.ExtractKiroUsagePercentage(info.Meta); hasPct {
+			s.mu.Lock()
+			knownWindow := s.knownContextWindow
+			s.mu.Unlock()
+			// 仅当已知真实 ContextWindow > 0 时折算 context_estimate，严禁伪造 WindowTokens: 100！
+			if used, win, valid := presets.ComputeKiroContextEstimate(pct, knownWindow); valid {
+				s.mu.Lock()
+				if used > s.peakContextTokens {
+					s.peakContextTokens = used
+				}
+				s.mu.Unlock()
+				s.emit(pluginapi.EngineTurnEvent{
+					Kind:         "context_estimate",
+					UsedTokens:   used,
+					WindowTokens: win,
+				})
+			}
+		}
+	}
+}
+
 func (s *turnStreamState) handleMessageChunk(txt string) {
 	if txt == "" {
 		return
 	}
+	// Antigravity 多步唤醒段落分隔：usage_update 结束前一段正文后，若无中间工具事件再收到新正文，自动前置 "\n\n"。
 	s.mu.Lock()
+	if s.sawUsageAfterText && s.preset.ID == presets.EngineAntigravity {
+		s.sawUsageAfterText = false
+		if s.textBuf.Len() > 0 && !strings.HasSuffix(s.textBuf.String(), "\n\n") && !strings.HasPrefix(txt, "\n") {
+			sep := "\n\n"
+			if strings.HasSuffix(s.textBuf.String(), "\n") {
+				sep = "\n"
+			}
+			appendBounded(&s.textBuf, sep)
+			s.mu.Unlock()
+			s.emit(pluginapi.EngineTurnEvent{Kind: "text", Text: sep})
+			s.mu.Lock()
+		}
+	}
 	buffering := s.noticeBuf.Len() > 0
 	if !buffering && !antigravity.MayStartNoticeChunk(txt) {
 		appendBounded(&s.textBuf, txt)
@@ -366,6 +618,12 @@ func (s *turnStreamState) handleUsageUpdate(upd acpkit.RawSessionUpdate) {
 		return
 	}
 	s.mu.Lock()
+	if size > 0 {
+		s.knownContextWindow = size
+	}
+	if s.textBuf.Len() > 0 && s.preset.ID == presets.EngineAntigravity {
+		s.sawUsageAfterText = true
+	}
 	if s.peakContextTokens > 0 && used > 0 && used*2 < s.peakContextTokens {
 		s.compacted = true
 		s.peakContextTokens = used

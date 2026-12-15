@@ -1,7 +1,9 @@
-// dialect_tools_ext.go 实现基于 acpkit.FileDiff 的 AGY 结构化 Diff 提取（含 5 态前像枚举）、合并截断及 Shell 外壳解包。
+// dialect_tools_ext.go 实现基于 acpkit.FileDiff 的结构化 Diff 合并截断、Todo 5 态稳定转换及 Shell 外壳解包。
 package antigravity
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"regexp"
 	"strings"
@@ -58,7 +60,7 @@ func MergeToolDiffs(diffs []NormalizedToolDiff) (*NormalizedToolDiff, string) {
 		return &primary, ""
 	}
 	var b strings.Builder
-	b.WriteString("\n[其他修改文件 Diff]\n")
+	b.WriteString("\n[Additional modified file diffs]\n")
 	for _, d := range otherPath {
 		b.WriteString("File: ")
 		b.WriteString(d.Path)
@@ -86,14 +88,16 @@ func TruncateDiffText(text string, maxBytes, maxJSONBytes int) string {
 	return acpkit.TruncateDiffText(text, limit)
 }
 
-// ConvertStepsToTodos 将 update_steps / ACP plan 条目转换为 Plume Todo 卡片所需的 todos 结构。
+// ConvertStepsToTodos 将 update_steps / ACP plan 条目转换为 Plume Todo 卡片所需的 todos 结构：
+// 未提供显式 ID 时基于内容指纹 + 同文案序号生成稳定 ID，并严格映射至 Plume 5 态（绝不输出 "cancelled"）。
 func ConvertStepsToTodos(raw any) []map[string]any {
 	arr, ok := raw.([]any)
 	if !ok {
 		return nil
 	}
+	occByFingerprint := make(map[string]int, len(arr))
 	out := make([]map[string]any, 0, len(arr))
-	for i, item := range arr {
+	for _, item := range arr {
 		m, ok := item.(map[string]any)
 		if !ok {
 			continue
@@ -104,23 +108,65 @@ func ConvertStepsToTodos(raw any) []map[string]any {
 		}
 		id := strings.TrimSpace(firstString(m, "id"))
 		if id == "" {
-			id = fmt.Sprintf("step-%d", i+1)
+			id = stableTodoID(content, occByFingerprint)
 		}
 		out = append(out, map[string]any{
 			"id":      id,
 			"content": content,
-			"status":  mapStepStatusToTodo(firstString(m, "status", "state")),
+			"status":  MapStepStatusToTodo(firstString(m, "status", "state")),
 		})
 	}
 	return out
 }
 
-func mapStepStatusToTodo(raw string) string {
+// ConvertPlanEntriesToTodos 将标准 acpkit.PlanEntry 列表转换为 Plume Todo 卡片所需的稳定 5 态 todos 结构。
+func ConvertPlanEntriesToTodos(entries []acpkit.PlanEntry) []map[string]any {
+	if len(entries) == 0 {
+		return nil
+	}
+	occByFingerprint := make(map[string]int, len(entries))
+	out := make([]map[string]any, 0, len(entries))
+	for _, entry := range entries {
+		content := strings.TrimSpace(entry.Content)
+		if content == "" {
+			continue
+		}
+		id := ""
+		if len(entry.Meta) > 0 {
+			id = strings.TrimSpace(firstString(entry.Meta, "id"))
+		}
+		if id == "" {
+			id = stableTodoID(content, occByFingerprint)
+		}
+		out = append(out, map[string]any{
+			"id":      id,
+			"content": content,
+			"status":  MapStepStatusToTodo(entry.Status),
+		})
+	}
+	return out
+}
+
+func stableTodoID(content string, occ map[string]int) string {
+	norm := strings.ToLower(strings.Join(strings.Fields(content), " "))
+	sum := sha256.Sum256([]byte(norm))
+	fp := hex.EncodeToString(sum[:4])
+	occ[fp]++
+	return fmt.Sprintf("plan-%s-%d", fp, occ[fp])
+}
+
+// MapStepStatusToTodo 将各类 ACP/方言步骤状态严格映射为 Plume 合法 5 态：
+// pending / in_progress / completed / failed / skipped（绝不输出 "cancelled"）。
+func MapStepStatusToTodo(raw string) string {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "done", "completed", "finished":
+	case "done", "completed", "finished", "success", "succeeded":
 		return "completed"
-	case "in_progress", "in-progress", "running", "active":
+	case "in_progress", "in-progress", "running", "active", "working":
 		return "in_progress"
+	case "failed", "failure", "error", "errored":
+		return "failed"
+	case "skipped", "skip", "cancelled", "canceled", "aborted", "omitted":
+		return "skipped"
 	default:
 		return "pending"
 	}

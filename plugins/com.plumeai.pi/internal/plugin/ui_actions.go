@@ -18,7 +18,7 @@ import (
 )
 
 func (p *Plugin) handleUIMount(ctx context.Context, req pluginapi.UIMountRequest, h *pluginsdk.Host) error {
-	p.bridge.bind(h)
+	p.host.bind(h)
 	p.hydrateCacheFromStore(ctx, h)
 
 	if string(req.Kind) == string(uischema.SlotNativeSettings) || req.SlotID == NativeSettingsID || req.SurfaceID == NativeSettingsID {
@@ -66,7 +66,7 @@ func (p *Plugin) handleUIUnmount(_ context.Context, body pluginapi.UIUnmountBody
 }
 
 func (p *Plugin) handleLocaleChanged(ctx context.Context, _ string, h *pluginsdk.Host) error {
-	p.bridge.bind(h)
+	p.host.bind(h)
 	p.mu.Lock()
 	mounted := p.settingsMounted
 	p.mu.Unlock()
@@ -77,7 +77,7 @@ func (p *Plugin) handleLocaleChanged(ctx context.Context, _ string, h *pluginsdk
 }
 
 func (p *Plugin) handleUIAction(ctx context.Context, req pluginapi.UIActionRequest, h *pluginsdk.Host) error {
-	p.bridge.bind(h)
+	p.host.bind(h)
 	actionID := req.ActionID
 	var values map[string]json.RawMessage
 	if len(req.Payload) > 0 {
@@ -126,7 +126,6 @@ func (p *Plugin) performSaveSettings(ctx context.Context, h *pluginsdk.Host, val
 	m := messagesFor(hostLocale(h))
 	draft := p.extractDraftFromValues(ctx, values)
 	draft.DefaultThinkingErr = ""
-	draft.SandboxModeErr = ""
 	draft.ProjectTrustErr = ""
 	draft.OverridePathErr = ""
 	draft.ExtraArgsErr = ""
@@ -134,10 +133,6 @@ func (p *Plugin) performSaveSettings(ctx context.Context, h *pluginsdk.Host, val
 	normThink, thinkErr := engine.ValidateDefaultThinking(draft.DefaultThinking)
 	if thinkErr != nil {
 		draft.DefaultThinkingErr = thinkErr.Error()
-	}
-	normSandbox, sbErr := engine.ValidateSandboxMode(draft.SandboxMode)
-	if sbErr != nil {
-		draft.SandboxModeErr = sbErr.Error()
 	}
 	normTrust, trustErr := engine.ValidateProjectTrust(draft.ProjectTrust)
 	if trustErr != nil {
@@ -159,7 +154,7 @@ func (p *Plugin) performSaveSettings(ctx context.Context, h *pluginsdk.Host, val
 		}
 	}
 
-	if draft.DefaultThinkingErr != "" || draft.SandboxModeErr != "" || draft.ProjectTrustErr != "" || draft.OverridePathErr != "" || draft.ExtraArgsErr != "" {
+	if draft.DefaultThinkingErr != "" || draft.ProjectTrustErr != "" || draft.OverridePathErr != "" || draft.ExtraArgsErr != "" {
 		draft.FeedbackTone = uischema.ToneDanger
 		draft.FeedbackMessage = m.msgValidationFailed
 		p.mu.Lock()
@@ -176,9 +171,7 @@ func (p *Plugin) performSaveSettings(ctx context.Context, h *pluginsdk.Host, val
 		val any
 	}{
 		{engine.SettingsKeyDefaultThinking, normThink},
-		{engine.SettingsKeySandboxMode, normSandbox},
 		{engine.SettingsKeyProjectTrust, normTrust},
-		{engine.SettingsKeyEnableBridge, draft.EnableBridge},
 		{engine.SettingsKeyLoadUserExtensions, draft.LoadUserExtensions},
 		{engine.SettingsKeyOverridePath, normPath},
 		{engine.SettingsKeyExtraArgs, normArgs},
@@ -197,16 +190,12 @@ func (p *Plugin) performSaveSettings(ctx context.Context, h *pluginsdk.Host, val
 	next := protocol.PluginSettings{
 		OverridePath:       normPath,
 		DefaultThinking:    normThink,
-		SandboxMode:        normSandbox,
 		ProjectTrust:       normTrust,
-		EnableBridge:       draft.EnableBridge,
 		LoadUserExtensions: draft.LoadUserExtensions,
 		ExtraArgs:          normArgs,
 	}
 	needRestart := prev.OverridePath != next.OverridePath ||
-		prev.SandboxMode != next.SandboxMode ||
 		prev.ProjectTrust != next.ProjectTrust ||
-		prev.EnableBridge != next.EnableBridge ||
 		prev.LoadUserExtensions != next.LoadUserExtensions ||
 		!equalStringSlices(prev.ExtraArgs, next.ExtraArgs)
 
@@ -345,22 +334,10 @@ func (p *Plugin) extractDraftFromValues(ctx context.Context, values map[string]j
 			draft.DefaultThinking = strings.TrimSpace(s)
 		}
 	}
-	if raw, ok := values[ControlSandboxMode]; ok {
-		var s string
-		if json.Unmarshal(raw, &s) == nil && strings.TrimSpace(s) != "" {
-			draft.SandboxMode = strings.TrimSpace(s)
-		}
-	}
 	if raw, ok := values[ControlProjectTrust]; ok {
 		var s string
 		if json.Unmarshal(raw, &s) == nil && strings.TrimSpace(s) != "" {
 			draft.ProjectTrust = strings.TrimSpace(s)
-		}
-	}
-	if raw, ok := values[ControlEnableBridge]; ok {
-		var b bool
-		if json.Unmarshal(raw, &b) == nil {
-			draft.EnableBridge = b
 		}
 	}
 	if raw, ok := values[ControlLoadUserExtensions]; ok {
@@ -435,7 +412,7 @@ func (p *Plugin) publishNativeSettings(ctx context.Context, h *pluginsdk.Host) {
 
 func (p *Plugin) readSettings(ctx context.Context) (protocol.PluginSettings, error) {
 	out := protocol.DefaultPluginSettings()
-	h := p.bridge.currentHost()
+	h := p.host.currentHost()
 	if h == nil {
 		return out, nil
 	}
@@ -452,9 +429,7 @@ func (p *Plugin) readSettings(ctx context.Context) (protocol.PluginSettings, err
 		for _, k := range []string{
 			engine.SettingsKeyOverridePath,
 			engine.SettingsKeyDefaultThinking,
-			engine.SettingsKeySandboxMode,
 			engine.SettingsKeyProjectTrust,
-			engine.SettingsKeyEnableBridge,
 			engine.SettingsKeyLoadUserExtensions,
 			engine.SettingsKeyExtraArgs,
 		} {
@@ -473,20 +448,11 @@ func (p *Plugin) readSettings(ctx context.Context) (protocol.PluginSettings, err
 			out.DefaultThinking = s
 		}
 	}
-	if raw := rawMap[engine.SettingsKeySandboxMode]; len(raw) > 0 {
-		var s string
-		if json.Unmarshal(raw, &s) == nil && s != "" {
-			out.SandboxMode = s
-		}
-	}
 	if raw := rawMap[engine.SettingsKeyProjectTrust]; len(raw) > 0 {
 		var s string
 		if json.Unmarshal(raw, &s) == nil && s != "" {
 			out.ProjectTrust = s
 		}
-	}
-	if raw := rawMap[engine.SettingsKeyEnableBridge]; len(raw) > 0 {
-		_ = json.Unmarshal(raw, &out.EnableBridge)
 	}
 	if raw := rawMap[engine.SettingsKeyLoadUserExtensions]; len(raw) > 0 {
 		_ = json.Unmarshal(raw, &out.LoadUserExtensions)

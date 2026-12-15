@@ -19,9 +19,7 @@ const (
 	NativeSettingsID = "pi-settings"
 
 	ControlDefaultThinking    = "default_thinking"
-	ControlSandboxMode        = "sandbox_mode"
 	ControlProjectTrust       = "project_trust"
-	ControlEnableBridge       = "enable_bridge"
 	ControlLoadUserExtensions = "load_user_extensions"
 	ControlOverridePath       = "override_path"
 	ControlExtraArgs          = "extra_args"
@@ -36,14 +34,11 @@ const (
 // SettingsFormDraft 保存原生设置页中的当前表单草稿与内联校验反馈。
 type SettingsFormDraft struct {
 	DefaultThinking    string
-	SandboxMode        string
 	ProjectTrust       string
-	EnableBridge       bool
 	LoadUserExtensions bool
 	OverridePath       string
 	ExtraArgsText      string
 	DefaultThinkingErr string
-	SandboxModeErr     string
 	ProjectTrustErr    string
 	OverridePathErr    string
 	ExtraArgsErr       string
@@ -57,19 +52,13 @@ func DraftFromSettings(s protocol.PluginSettings) SettingsFormDraft {
 	if err != nil {
 		think = "auto"
 	}
-	sb, err := engine.ValidateSandboxMode(s.SandboxMode)
-	if err != nil {
-		sb = "workspace-write"
-	}
 	trust, err := engine.ValidateProjectTrust(s.ProjectTrust)
 	if err != nil {
 		trust = "no-approve"
 	}
 	return SettingsFormDraft{
 		DefaultThinking:    think,
-		SandboxMode:        sb,
 		ProjectTrust:       trust,
-		EnableBridge:       s.EnableBridge,
 		LoadUserExtensions: s.LoadUserExtensions,
 		OverridePath:       s.OverridePath,
 		ExtraArgsText:      engine.FormatExtraArgsInput(s.ExtraArgs),
@@ -252,10 +241,6 @@ func buildPreferenceNodes(m uiMessages, form SettingsFormDraft) []uischema.Node 
 		{ID: "xhigh", Label: m.optThinkXHigh},
 		{ID: "max", Label: m.optThinkMax},
 	}
-	sbOpts := []uischema.Option{
-		{ID: "workspace-write", Label: m.optSandboxWS},
-		{ID: "none", Label: m.optSandboxNone},
-	}
 	trustOpts := []uischema.Option{
 		{ID: "no-approve", Label: m.optTrustNoApprove},
 		{ID: "saved", Label: m.optTrustSaved},
@@ -278,18 +263,6 @@ func buildPreferenceNodes(m uiMessages, form SettingsFormDraft) []uischema.Node 
 
 	nodes = append(nodes, uischema.Node{
 		Kind:    uischema.NodeSelect,
-		ID:      ControlSandboxMode,
-		Label:   m.fieldSandbox,
-		Value:   form.SandboxMode,
-		Options: sbOpts,
-		Tooltip: m.tipSandbox,
-	})
-	if form.SandboxModeErr != "" {
-		nodes = append(nodes, uischema.Node{Kind: uischema.NodeText, Text: enginekit.SanitizeUIText(form.SandboxModeErr, "-"), Tone: uischema.ToneDanger})
-	}
-
-	nodes = append(nodes, uischema.Node{
-		Kind:    uischema.NodeSelect,
 		ID:      ControlProjectTrust,
 		Label:   m.fieldProjectTrust,
 		Value:   form.ProjectTrust,
@@ -301,13 +274,6 @@ func buildPreferenceNodes(m uiMessages, form SettingsFormDraft) []uischema.Node 
 	}
 
 	nodes = append(nodes,
-		uischema.Node{
-			Kind:    uischema.NodeToggle,
-			ID:      ControlEnableBridge,
-			Label:   m.fieldEnableBridge,
-			Value:   form.EnableBridge,
-			Tooltip: m.tipEnableBridge,
-		},
 		uischema.Node{
 			Kind:    uischema.NodeToggle,
 			ID:      ControlLoadUserExtensions,
@@ -352,13 +318,9 @@ func buildDiagnosticsItems(m uiMessages, s SettingsSnapshot) []enginekit.KVItem 
 	if s.CLI.Found && s.CLI.Version != nil && strings.TrimSpace(*s.CLI.Version) != "" {
 		cliVer = *s.CLI.Version
 	}
-	bridgeState := m.diagBridgeOff
-	if s.Settings.EnableBridge {
-		if strings.TrimSpace(s.PoolStatus.BridgeError) != "" {
-			bridgeState = fmt.Sprintf(m.diagBridgeErrFmt, s.PoolStatus.BridgeError)
-		} else {
-			bridgeState = m.diagBridgeReady
-		}
+	bridgeState := m.diagBridgeReady
+	if strings.TrimSpace(s.PoolStatus.BridgeError) != "" {
+		bridgeState = fmt.Sprintf(m.diagBridgeErrFmt, s.PoolStatus.BridgeError)
 	}
 	return []enginekit.KVItem{
 		{Key: m.diagCLIPath, Value: cliPath, Mono: true},

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"regexp"
 	"strings"
 	"sync"
@@ -14,7 +15,6 @@ import (
 	"github.com/wJiaaa/plume-plugins/pkg/enginekit"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.codex/internal/protocol"
 	"github.com/wJiaaa/plume/pkg/pluginapi"
-	"github.com/wJiaaa/plume/pkg/pluginsdk"
 )
 
 var (
@@ -183,99 +183,69 @@ func (d *DiscoveryService) fetchAllModels(ctx context.Context, codexVersion stri
 	return collected, nil
 }
 
-func (d *DiscoveryService) readCLIVersion(ctx context.Context, overridePath string) string {
-	var bufMu sync.Mutex
-	bufferedByProc := make(map[string][]pluginapi.ProcessStdioEvent)
-	targetProcID := ""
-	useProcOnly := false
-	var out strings.Builder
-	doneCh := make(chan struct{})
-	var doneOnce sync.Once
-	finish := func() { doneOnce.Do(func() { close(doneCh) }) }
+func (d *DiscoveryService) readCLIVersion(ctx context.Context, resolvedPath, overridePath string) string {
+	probeCtx, cancel := context.WithTimeout(ctx, cliVersionTimeout)
+	defer cancel()
 
-	handleEventLocked := func(ev pluginapi.ProcessStdioEvent) {
-		switch ev.Kind {
-		case "stdout", "stderr":
-			out.WriteString(decodeStdioText(ev))
-		case "exit", "error":
-			finish()
-		}
+	effectiveOverride := strings.TrimSpace(overridePath)
+	if effectiveOverride == "" {
+		effectiveOverride = strings.TrimSpace(resolvedPath)
 	}
-	drainEarlyLocked := func() {
-		if useProcOnly {
-			return
-		}
-		useProcOnly = true
-		if targetProcID != "" {
-			early := bufferedByProc[targetProcID]
-			clear(bufferedByProc)
-			for _, ev := range early {
-				handleEventLocked(ev)
-			}
-		}
-	}
-
-	unsubAny := func() {}
-	if anyStdio, ok := d.stdio.(protocol.AnyEventProcessStdio); ok {
-		unsubAny = anyStdio.OnAnyEvent(func(ev pluginapi.ProcessStdioEvent) {
-			bufMu.Lock()
-			if !useProcOnly {
-				bufferedByProc[ev.ProcID] = append(bufferedByProc[ev.ProcID], ev)
-			}
-			bufMu.Unlock()
-		})
-	}
-	defer unsubAny()
-
-	spawned, err := d.stdio.Spawn(ctx, pluginsdk.ProcessSpawnRequest{
+	proc, err := d.spawnProcess(probeCtx, enginekit.ProcessSpec{
 		Binary:       "codex",
-		OverridePath: overridePath,
+		OverridePath: effectiveOverride,
+		SearchHints:  protocol.CodexBinarySearchHints(),
 		Args:         []string{"--version"},
-		CWDMode:      "isolated-empty",
-		SandboxMode:  "none",
+		CWD:          "",
 	})
-	if err != nil {
+	if err != nil || proc == nil {
 		return ""
 	}
+	_ = proc.CloseStdin()
 
-	bufMu.Lock()
-	targetProcID = spawned.ProcID
-	bufMu.Unlock()
+	var (
+		outMu  sync.Mutex
+		outBuf strings.Builder
+		wg     sync.WaitGroup
+	)
+	readPipe := func(r io.ReadCloser) {
+		if r == nil {
+			return
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer func() { _ = r.Close() }()
+			data, _ := io.ReadAll(io.LimitReader(r, 64*1024))
+			if len(data) > 0 {
+				outMu.Lock()
+				outBuf.Write(data)
+				outMu.Unlock()
+			}
+		}()
+	}
+	readPipe(proc.Stdout())
+	readPipe(proc.Stderr())
 
-	unsubProc := d.stdio.OnEvent(spawned.ProcID, func(ev pluginapi.ProcessStdioEvent) {
-		bufMu.Lock()
-		drainEarlyLocked()
-		handleEventLocked(ev)
-		bufMu.Unlock()
-	})
-	defer unsubProc()
+	waitCh := make(chan struct{})
+	go func() {
+		_ = proc.Wait()
+		wg.Wait()
+		close(waitCh)
+	}()
 
-	bufMu.Lock()
-	drainEarlyLocked()
-	bufMu.Unlock()
-	unsubAny()
-
-	timer := time.NewTimer(cliVersionTimeout)
-	defer timer.Stop()
 	select {
-	case <-doneCh:
-	case <-timer.C:
-		kctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		if _, kerr := d.stdio.Kill(kctx, spawned.ProcID, true); kerr != nil && d.logger != nil {
-			d.logger.Warn("Failed to kill timed out codex --version probe", "procId", spawned.ProcID, "error", kerr.Error())
+	case <-waitCh:
+	case <-probeCtx.Done():
+		if kerr := proc.Kill(); kerr != nil && d.logger != nil {
+			d.logger.Warn("Failed to kill timed out or cancelled codex --version probe", "pid", proc.PID(), "error", kerr.Error())
 		}
-		cancel()
-	case <-ctx.Done():
-		kctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		if _, kerr := d.stdio.Kill(kctx, spawned.ProcID, true); kerr != nil && d.logger != nil {
-			d.logger.Warn("Failed to kill cancelled codex --version probe", "procId", spawned.ProcID, "error", kerr.Error())
-		}
-		cancel()
+		<-waitCh
 	}
 
-	bufMu.Lock()
-	rawOut := out.String()
-	bufMu.Unlock()
+	outMu.Lock()
+	rawOut := outBuf.String()
+	outMu.Unlock()
 	return ParseCodexVersion(rawOut)
 }
 
@@ -383,10 +353,6 @@ func (d *DiscoveryService) isAPIKeyAccount(ctx context.Context, codexVersion str
 		return false
 	}
 	return strings.EqualFold(strings.TrimSpace(parsed.Account.Type), "apiKey")
-}
-
-func decodeStdioText(ev pluginapi.ProcessStdioEvent) string {
-	return string(enginekit.DecodeStdioChunk(ev, true))
 }
 
 func filterNormalizedEfforts(in []string) []string {

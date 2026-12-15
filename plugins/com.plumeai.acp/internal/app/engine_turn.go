@@ -1,6 +1,6 @@
-// engine_turn.go 实现 Antigravity 引擎回合动作路由（default/oneshot/title/compact/fork）与主回合调度：
-// 进程池复用、会话恢复/建连、Plan 模式与配置项下发、#3501 验证续跑、标准真实用量上报与会话持久化。
-// 严格禁止轮末自动刷配额、禁止拿 context_estimate 冒充 InputTokens、禁止任何本地磁盘爬取。
+// engine_turn.go 实现 5 槽位 ACP 引擎回合动作路由（default/oneshot/title/compact/fork）与主回合调度：
+// 按引擎独立连接池复用、回放防污染建联、首轮真实模型目录热替换、模式/Autopilot/配置项下发、
+// #3501 验证续跑、标准真实用量上报（绝不伪造 InputTokens）与按 engineID 隔离的会话持久化。
 package app
 
 import (
@@ -8,13 +8,38 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"time"
 
 	"github.com/wJiaaa/plume-plugins/pkg/acpkit"
+	"github.com/wJiaaa/plume-plugins/pkg/enginekit"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/antigravity"
+	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/presets"
 	"github.com/wJiaaa/plume/pkg/pluginapi"
 	"github.com/wJiaaa/plume/pkg/pluginsdk"
 )
+
+func resolvePresetForRequest(engineID string) (presets.Preset, error) {
+	id := strings.ToLower(strings.TrimSpace(engineID))
+	if id == "" {
+		return presets.Default(), nil
+	}
+	p, ok := presets.ByID(id)
+	if !ok {
+		return presets.Preset{}, pluginapi.NewError(pluginapi.CodeInvalidArgument, fmt.Sprintf("unsupported ACP engine %q", engineID))
+	}
+	return p, nil
+}
+
+func isCommandWithheldByPreset(preset presets.Preset, cmdName string) bool {
+	norm := strings.ToLower(strings.TrimLeft(strings.TrimSpace(cmdName), "/"))
+	if norm == "" {
+		return false
+	}
+	if preset.Dialect == nil {
+		return antigravity.IsWithheldCommand(norm)
+	}
+	kept := preset.Dialect.FilterSlashCommands([]acpkit.SlashCommand{{Name: norm}})
+	return len(kept) == 0
+}
 
 func (p *Plugin) runTurn(ctx context.Context, run pluginsdk.EngineTurnRun) (pluginapi.EngineTurnResult, error) {
 	p.bindHost(run.Host)
@@ -23,15 +48,20 @@ func (p *Plugin) runTurn(ctx context.Context, run pluginsdk.EngineTurnRun) (plug
 
 func (p *Plugin) runStandardTurn(ctx context.Context, run pluginsdk.EngineTurnRun) (pluginapi.EngineTurnResult, error) {
 	req := run.Request
-	if cmdName := leadingSlashCommandName(req.Text); cmdName != "" && antigravity.IsWithheldCommand(cmdName) {
+	preset, err := resolvePresetForRequest(req.EngineID)
+	if err != nil {
+		return pluginapi.EngineTurnResult{}, err
+	}
+	if cmdName := leadingSlashCommandName(req.Text); cmdName != "" && isCommandWithheldByPreset(preset, cmdName) {
 		return pluginapi.EngineTurnResult{
 			StopReason:   "error",
-			ErrorMessage: fmt.Sprintf("命令 /%s 在 Plume 内不可用，请在终端执行 `%s` 管理登录态。", cmdName, antigravity.AgyLoginCommand),
+			ErrorMessage: msgWithheldSlashCommand(cmdName, preset.AuthGuide),
 		}, nil
 	}
 
 	settings := p.getSettings(ctx, run.Host)
-	cli, err := p.checkCLIVersion(ctx, run.Host, settings.OverridePath, false)
+	overridePath := settings.OverridePathFor(preset.ID)
+	cli, err := p.checkCLIVersionFor(ctx, run.Host, preset, overridePath, false)
 	if err != nil {
 		return pluginapi.EngineTurnResult{StopReason: "error", ErrorMessage: err.Error()}, nil
 	}
@@ -39,20 +69,32 @@ func (p *Plugin) runStandardTurn(ctx context.Context, run pluginsdk.EngineTurnRu
 		return pluginapi.EngineTurnResult{StopReason: "error", ErrorMessage: cli.Error}, nil
 	}
 
-	res, retryDefaultModel := p.executeTurnAttempt(ctx, run, settings, cli, req.ModelID)
+	res, retryDefaultModel := p.executeTurnAttempt(ctx, run, preset, settings, cli, req.ModelID)
 	if retryDefaultModel && req.ModelID != "" && ctx.Err() == nil {
-		res, _ = p.executeTurnAttempt(ctx, run, settings, cli, "")
+		res, _ = p.executeTurnAttempt(ctx, run, preset, settings, cli, "")
 	}
 	return res, nil
 }
 
 func (p *Plugin) runOneshotTurn(ctx context.Context, run pluginsdk.EngineTurnRun) (pluginapi.EngineTurnResult, error) {
 	req := run.Request
+	preset, err := resolvePresetForRequest(req.EngineID)
+	if err != nil {
+		return pluginapi.EngineTurnResult{}, err
+	}
+	if preset.KeepsEverySession {
+		return pluginapi.EngineTurnResult{}, pluginapi.NewError(
+			pluginapi.CodeUnsupported,
+			fmt.Sprintf("%s keeps every session on disk and does not support temporary oneshot sessions", preset.DisplayName),
+		)
+	}
 	if strings.TrimSpace(req.Text) == "" {
 		return pluginapi.EngineTurnResult{}, pluginapi.NewError(pluginapi.CodeInvalidArgument, "action=oneshot requires non-empty text")
 	}
+
 	settings := p.getSettings(ctx, run.Host)
-	cli, err := p.checkCLIVersion(ctx, run.Host, settings.OverridePath, false)
+	overridePath := settings.OverridePathFor(preset.ID)
+	cli, err := p.checkCLIVersionFor(ctx, run.Host, preset, overridePath, false)
 	if err != nil {
 		return pluginapi.EngineTurnResult{StopReason: "error", ErrorMessage: err.Error()}, nil
 	}
@@ -60,14 +102,18 @@ func (p *Plugin) runOneshotTurn(ctx context.Context, run pluginsdk.EngineTurnRun
 		return pluginapi.EngineTurnResult{StopReason: "error", ErrorMessage: cli.Error}, nil
 	}
 
+	probeSpec := preset.BuildProbeProcessSpec(overridePath)
 	res, err := antigravity.RunOneshot(ctx, antigravity.OneshotOptions{
-		Bridge:             p.bridge,
-		OverridePath:       settings.OverridePath,
+		OverridePath:       overridePath,
+		ProcessSpec:        &probeSpec,
+		Dialect:            preset.Dialect,
+		ClientCapabilities: preset.BuildClientCapabilities(),
 		ModelID:            req.ModelID,
 		Prompt:             req.Text,
 		SystemPromptAppend: req.SystemPromptAppend,
 		ClientName:         PluginID,
 		ClientVersion:      PluginVersion,
+		Spawn:              p.spawnProcessFn(),
 		OnTextDelta: func(chunk string) {
 			if run.Host != nil && chunk != "" {
 				_ = run.Emit(ctx, sanitizeTurnEvent(pluginapi.EngineTurnEvent{Kind: "text", Text: chunk}))
@@ -78,7 +124,7 @@ func (p *Plugin) runOneshotTurn(ctx context.Context, run pluginsdk.EngineTurnRun
 		if errors.Is(err, context.Canceled) {
 			return sanitizeTurnResult(pluginapi.EngineTurnResult{StopReason: "aborted", Text: res.Text}), nil
 		}
-		out := p.classifyTurnError(err, cli.SSHEnvVar)
+		out := p.classifyTurnError(preset, err, cli.SSHEnvVar, req.CWD)
 		out.Text = res.Text
 		return sanitizeTurnResult(out), nil
 	}
@@ -91,7 +137,7 @@ func (p *Plugin) runOneshotTurn(ctx context.Context, run pluginsdk.EngineTurnRun
 		out.InputTokens = res.Usage.InputTokens
 		out.OutputTokens = res.Usage.OutputTokens
 		out.CacheReadTokens = res.Usage.CachedReadTokens
-		out.CacheWriteTokens = res.Usage.CachedWriteToken
+		out.CacheWriteTokens = res.Usage.CachedWriteTokens
 	}
 	return sanitizeTurnResult(out), nil
 }
@@ -99,29 +145,26 @@ func (p *Plugin) runOneshotTurn(ctx context.Context, run pluginsdk.EngineTurnRun
 func (p *Plugin) executeTurnAttempt(
 	ctx context.Context,
 	run pluginsdk.EngineTurnRun,
+	preset presets.Preset,
 	settings NormalizedSettings,
 	cli antigravity.VersionCheckResult,
 	modelID string,
 ) (pluginapi.EngineTurnResult, bool) {
 	req := run.Request
-	pool, err := p.ensurePool(run.Host)
+	pool, err := p.ensurePoolFor(preset)
 	if err != nil {
 		return pluginapi.EngineTurnResult{StopReason: "error", ErrorMessage: err.Error()}, false
 	}
 
+	overridePath := settings.OverridePathFor(preset.ID)
 	canonicalCWD := CanonicalizeWorkspaceCWD(req.CWD)
-	blockedRoots := MergeBlockedRoots(settings.ExtraBlockedRoots, cli.ProtectedDirs)
-	effectivePermMode := EffectivePermissionMode(settings.PermissionPolicy, req.PermissionMode)
-	sandboxMode, allowWrite, profileKey := computeTurnSandboxForMode(settings, canonicalCWD, blockedRoots, req.ReadOnly, effectivePermMode)
+	extraRoots := NormalizeExtraRoots(canonicalCWD, req.ExtraRoots)
+	launchFP := preset.LaunchConfigFingerprint(cli.Fingerprint, overridePath)
+	profileKey := BuildProfileKey(preset.ID, launchFP, canonicalCWD, extraRoots)
 
-	entry, err := pool.Acquire(ctx, profileKey, antigravity.BuildLaunchSpec(antigravity.LaunchOptions{
-		OverridePath:   settings.OverridePath,
-		CWDMode:        "isolated-empty",
-		SandboxMode:    sandboxMode,
-		AllowWriteDirs: allowWrite,
-	}))
+	entry, err := pool.Acquire(ctx, profileKey, preset.BuildProcessSpec(overridePath, canonicalCWD))
 	if err != nil {
-		return p.classifyTurnError(err, cli.SSHEnvVar), false
+		return p.classifyTurnError(preset, err, cli.SSHEnvVar, canonicalCWD), false
 	}
 
 	promptCtx, promptCancel := context.WithCancel(context.Background())
@@ -132,9 +175,10 @@ func (p *Plugin) executeTurnAttempt(
 	flight := newTurnFlight()
 	rec := &activeTurnRecord{
 		turnID:         req.TurnID,
+		engineID:       preset.ID,
 		sessionID:      req.SessionID,
 		profileKey:     profileKey,
-		permissionMode: effectivePermMode,
+		permissionMode: strings.TrimSpace(req.PermissionMode),
 		readOnly:       req.ReadOnly,
 		conn:           entry.Conn,
 		promptDone:     promptDone,
@@ -157,24 +201,34 @@ func (p *Plugin) executeTurnAttempt(
 		}
 	}()
 
-	persisted := p.loadSessionState(ctx, req.SessionID, run.SessionStore())
-	mcpServers := acpkit.ToHTTPMCPServers(req.MCPServers)
-	mcpKeys := acpkit.CollectMCPServerKeys(req.MCPServers)
-	mcpFP := acpkit.ComputeMCPFingerprint(req.MCPServers)
-	sysDelivery := acpkit.ResolveSystemPromptDelivery(antigravity.DefaultDialect, &entry.InitResult, entry.Conn.ProtocolVersion(), req.SystemPromptAppend)
+	persisted := p.loadSessionState(ctx, preset.ID, req.SessionID, run.SessionStore())
+	sysDelivery := ResolveSystemPromptDelivery(preset.Dialect, &entry.InitResult, req.SystemPromptAppend)
 
-	stream := newTurnStreamState(promptCtx, run, antigravity.DefaultDialect, acpkit.PermissionEvalContext{
-		Dialect:           antigravity.DefaultDialect,
-		WorkspaceCWD:      canonicalCWD,
-		PermissionMode:    effectivePermMode,
-		ReadOnly:          req.ReadOnly,
-		ExtraBlockedRoots: blockedRoots,
-		TrustedMCPServers: acpkit.CollectMCPServerNames(req.MCPServers),
+	stream := newTurnStreamState(promptCtx, run, preset, acpkit.ApprovalBridgeContext{
+		Dialect:      preset.Dialect,
+		MCPBridge:    entry.Conn.MCPBridge(),
+		WorkspaceCWD: canonicalCWD,
+		Enforcement:  pluginsdk.EnforcementUnsandboxed,
 	})
 	stream.interactCtx = interactCtx
 	stream.cancelCheck = rec.wasCancelled
-	stream.onCommandsUpdate = p.updateCachedSlashCommands
+	stream.pool = pool
+	stream.profileKey = profileKey
+	stream.setCodec(entry.Conn.Codec())
+	stream.seedContextWindow(p.knownContextWindowFor(preset.ID, modelID))
+	stream.onCommandsUpdate = func(cmds []acpkit.SlashCommand) {
+		p.updateCachedSlashCommandsFor(preset.ID, preset.Dialect, cmds)
+	}
 	defer stream.dispose()
+
+	handlers := acpkit.SessionHandlers{
+		OnSessionUpdate:      stream.handleSessionUpdate,
+		OnChildSessionUpdate: stream.handleChildSessionUpdate,
+		OnPermission:         stream.handlePermission,
+		OnElicitation:        stream.handleElicitation,
+		OnNotification:       stream.handleNotification,
+		OnOversizedToolCall:  stream.markOversizedToolCall,
+	}
 
 	endSetup, err := pool.BeginSessionSetup(profileKey)
 	if err != nil {
@@ -187,23 +241,37 @@ func (p *Plugin) executeTurnAttempt(
 	if sessCWD == "" {
 		sessCWD = entry.TempDir
 	}
-	sessRes, isFirstTurn, err := establishSession(ctx, entry.Conn, persisted, sessCWD, canonicalCWD, mcpServers, mcpKeys, mcpFP, sysDelivery, req.ResetSession)
+	estOut, err := establishSessionForPreset(ctx, establishSessionParams{
+		Preset:       preset,
+		Pool:         pool,
+		ProfileKey:   profileKey,
+		Conn:         entry.Conn,
+		Handlers:     handlers,
+		LaunchFP:     launchFP,
+		Persisted:    persisted,
+		SessionCWD:   sessCWD,
+		ExtraRoots:   extraRoots,
+		HostMCP:      req.MCPServers,
+		SelfExec:     p.selfExecutable(),
+		SysDelivery:  sysDelivery,
+		ResetSession: req.ResetSession,
+	})
 	if err != nil {
 		close(promptDone)
-		return p.classifyTurnError(err, cli.SSHEnvVar), false
+		return p.classifyTurnError(preset, err, cli.SSHEnvVar, canonicalCWD), false
 	}
+	sessRes := estOut.Result.Session
+	isNewSession := estOut.Result.Action == "created"
 	rec.mu.Lock()
 	rec.nativeSessionID = sessRes.SessionID
 	rec.mu.Unlock()
 	stream.nativeSessionID = sessRes.SessionID
-	stream.seedPeakTokens(persistedPeak(persisted, isFirstTurn))
+	stream.seedPeakTokens(persistedPeak(persisted, isNewSession))
 
-	unreg, err := pool.RegisterSession(profileKey, sessRes.SessionID, acpkit.SessionHandlers{
-		OnSessionUpdate: stream.handleSessionUpdate,
-		OnPermission:    stream.handlePermission,
-		OnElicitation:   stream.handleElicitation,
-		OnNotification:  stream.handleNotification,
-	})
+	unreg := estOut.Unregister
+	if !estOut.PreRegistered {
+		unreg, err = pool.RegisterSession(profileKey, sessRes.SessionID, handlers)
+	}
 	endSetup()
 	if err != nil {
 		close(promptDone)
@@ -211,29 +279,119 @@ func (p *Plugin) executeTurnAttempt(
 	}
 	defer unreg()
 
-	effectiveModelID := modelID
-	if err := applySessionOptions(ctx, entry.Conn, &sessRes, req.ReadOnly, effectiveModelID, req.ThinkingEffort); err != nil {
-		if antigravity.IsUnknownModelError(err.Error()) && effectiveModelID != "" {
-			effectiveModelID = ""
-			if fbErr := applySessionOptions(ctx, entry.Conn, &sessRes, req.ReadOnly, "", req.ThinkingEffort); fbErr != nil {
+	p.rememberSessionProfile(preset.ID, req.SessionID, profileKey)
+
+	// 首轮真实 session/new 返回完整模型列表后，立即回写该引擎缓存并通知宿主热替换菜单（破除 Gemini/Qwen < 1.0 合成模型占位）。
+	p.ingestSessionDiscoveredModels(ctx, run.Host, preset, cli, sessRes, stream.latestConfigOptions())
+
+	optOut, optErr := applySessionOptionsForPreset(ctx, applyOptionsInput{
+		Preset:           preset,
+		Conn:             entry.Conn,
+		SessionRes:       &sessRes,
+		LatestConfigOpts: stream.latestConfigOptions(),
+		LatestModeID:     stream.latestModeID(),
+		PreferredDefMode: estOut.Result.DefaultModeID,
+		PermissionMode:   req.PermissionMode,
+		ReadOnly:         req.ReadOnly,
+		ModelID:          modelID,
+		ThinkingEffort:   req.ThinkingEffort,
+	})
+	effectiveModelID := optOut.EffectiveModelID
+	if optErr != nil {
+		if isModelRejectedErr(optErr) {
+			if preset.ID == presets.EngineAntigravity && modelID != "" && antigravity.IsUnknownModelError(optErr.Error()) {
+				fbOut, fbErr := applySessionOptionsForPreset(ctx, applyOptionsInput{
+					Preset:           preset,
+					Conn:             entry.Conn,
+					SessionRes:       &sessRes,
+					LatestConfigOpts: stream.latestConfigOptions(),
+					LatestModeID:     stream.latestModeID(),
+					PreferredDefMode: estOut.Result.DefaultModeID,
+					PermissionMode:   req.PermissionMode,
+					ReadOnly:         req.ReadOnly,
+					ModelID:          "",
+					ThinkingEffort:   req.ThinkingEffort,
+				})
+				if fbErr != nil {
+					close(promptDone)
+					return p.classifyTurnError(preset, fbErr, cli.SSHEnvVar, canonicalCWD), false
+				}
+				optOut = fbOut
+				effectiveModelID = ""
+			} else {
+				// 模型被拒时严格保留既有 NativeSessionID 且绝不标 Poisoned，供用户切换合法模型后无缝继续会话。
+				if persisted != nil && persisted.NativeSessionID != "" {
+					preserved := *persisted
+					preserved.Poisoned = false
+					preserved.UpdatedAt = p.now().UnixMilli()
+					p.saveSessionState(preset.ID, req.SessionID, run.SessionStore(), preserved)
+				} else if sessRes.SessionID != "" {
+					p.saveSessionState(preset.ID, req.SessionID, run.SessionStore(), acpkit.PersistedSessionState{
+						EngineID:                preset.ID,
+						LaunchConfigFingerprint: launchFP,
+						NativeSessionID:         sessRes.SessionID,
+						CanonicalCWD:            canonicalCWD,
+						AdditionalDirectories:   extraRoots,
+						Poisoned:                false,
+						SupportsPlanMode:        preset.SupportsPlanMode,
+						MCPFingerprint:          acpkit.ComputeMCPFingerprint(req.MCPServers),
+						MCPServerKeys:           acpkit.CollectMCPServerKeys(req.MCPServers),
+						UpdatedAt:               p.now().UnixMilli(),
+					})
+				}
 				close(promptDone)
-				return p.classifyTurnError(fbErr, cli.SSHEnvVar), false
+				return p.classifyTurnError(preset, optErr, cli.SSHEnvVar, canonicalCWD), false
 			}
 		} else {
 			close(promptDone)
-			return p.classifyTurnError(err, cli.SSHEnvVar), false
+			return p.classifyTurnError(preset, optErr, cli.SSHEnvVar, canonicalCWD), false
 		}
 	}
+	stream.setNativeAutoActive(optOut.ModeResult.NativeAutoActive)
+	if w := p.knownContextWindowFor(preset.ID, effectiveModelID); w > 0 {
+		stream.seedContextWindow(w)
+	}
 
-	knownCmds := p.resolveKnownSlashCommands(ctx, run.Host)
-	needBriefing := isFirstTurn || (persisted != nil && !persisted.BriefingDelivered)
-	pendingReinject := persisted != nil && persisted.PendingCompactionReinject && !isFirstTurn
-	prefixText, deliveredBriefing, consumedReinject := BuildContextPrefixText(
-		req.Text, req.Briefing, sysDelivery.FallbackText, needBriefing, pendingReinject, knownCmds,
-	)
+	knownCmds := p.resolveKnownSlashCommandsFor(ctx, run.Host, preset.ID)
+	briefingAlreadyDelivered := !isNewSession && persisted != nil && persisted.BriefingDelivered
+	pendingReinject := persisted != nil && persisted.PendingCompactionReinject && !isNewSession
+	prevSysHash := ""
+	if persisted != nil && !isNewSession {
+		prevSysHash = persisted.SystemPromptHash
+	}
+	prevSysText := ""
+	if !isNewSession {
+		prevSysText = p.lastSystemPromptFor(preset.ID, req.SessionID)
+	}
+	assembled := AssembleTurnPromptForPreset(enginekit.PromptAssemblyInput{
+		UserText:                      req.Text,
+		Briefing:                      req.Briefing,
+		SystemPromptAppend:            req.SystemPromptAppend,
+		PreviousSystemPromptAppend:    prevSysText,
+		PreviousSystemPromptHash:      prevSysHash,
+		ResetSession:                  req.ResetSession,
+		IsNewSession:                  isNewSession,
+		BriefingAlreadyDelivered:      briefingAlreadyDelivered,
+		PendingSystemReinject:         pendingReinject,
+		SystemPromptSupportedNatively: isNewSession && (sysDelivery.V2Param != nil || len(sysDelivery.SessionMeta) > 0),
+	}, preset.ApplyAntigravityPromptRules, knownCmds)
+	prefixText := assembled.PrefixText
+	deliveredBriefing := assembled.DeliveredBriefing
+	consumedReinject := assembled.ConsumedReinject
 
 	promptCaps := ResolvePromptCapabilities(&entry.InitResult)
-	blocks, err := BuildPromptBlocksWithCaps(ctx, run.Host, req.Text, prefixText, req.Attachments, promptCaps, true)
+	blocks, err := BuildPromptBlocksWithOptions(ctx, PromptBuildOptions{
+		Host:                        run.Host,
+		UserText:                    req.Text,
+		PrefixText:                  prefixText,
+		Attachments:                 req.Attachments,
+		Caps:                        promptCaps,
+		IsUserMessage:               true,
+		ApplyAntigravityPromptRules: preset.ApplyAntigravityPromptRules,
+		LinksFileMentions:           preset.LinksFileMentions,
+		CanonicalCWD:                canonicalCWD,
+		ExtraRoots:                  extraRoots,
+	})
 	if err != nil {
 		close(promptDone)
 		return pluginapi.EngineTurnResult{StopReason: "error", ErrorMessage: err.Error()}, false
@@ -244,7 +402,7 @@ func (p *Plugin) executeTurnAttempt(
 		stream.insertSteerBoundary()
 	})
 
-	if !rec.wasCancelled() {
+	if !rec.wasCancelled() && preset.ID == presets.EngineAntigravity {
 		if verURL, needsVer := stream.verificationChallenge(promptErr); needsVer {
 			stream.clearFatalError()
 			promptRes, promptErr = p.handleVerificationRecovery(interactCtx, promptCtx, run, entry.Conn, sessRes.SessionID, verURL, promptRes, promptErr)
@@ -258,36 +416,49 @@ func (p *Plugin) executeTurnAttempt(
 	unreg()
 	stream.finishAll()
 
-	if promptErr != nil && !rec.wasCancelled() && !errors.Is(promptErr, context.Canceled) && antigravity.IsUnknownModelError(promptErr.Error()) && modelID != "" {
+	if promptErr != nil && !rec.wasCancelled() && !errors.Is(promptErr, context.Canceled) &&
+		preset.ID == presets.EngineAntigravity && antigravity.IsUnknownModelError(promptErr.Error()) && modelID != "" {
 		return sanitizeTurnResult(pluginapi.EngineTurnResult{StopReason: "error", ErrorMessage: promptErr.Error()}), true
 	}
 
-	peakTokens := maxInt(stream.peakTokens(), persistedPeak(persisted, isFirstTurn))
+	peakTokens := maxInt(stream.peakTokens(), persistedPeak(persisted, isNewSession))
 	if stream.wasCompacted() {
 		peakTokens = stream.peakTokens()
 	}
 	completedTurns := 0
-	if persisted != nil && !isFirstTurn {
+	if persisted != nil && !isNewSession {
 		completedTurns = persisted.CompletedTurns
 	}
-	if !rec.wasCancelled() && promptErr == nil && stream.fatalError() == "" && !errors.Is(promptErr, context.Canceled) {
+	turnSucceeded := !rec.wasCancelled() && promptErr == nil && stream.fatalError() == "" && !errors.Is(promptErr, context.Canceled)
+	if turnSucceeded {
 		completedTurns++
 	}
+	// 新会话 Turn 1 成功即标记 BriefingDelivered=true，同时持久化动态 SystemPromptAppend 摘要与内存原文供 Turn 2+ 增量计算。
+	nextBriefingDelivered := deliveredBriefing || briefingAlreadyDelivered || turnSucceeded
+	nextSysHash := prevSysHash
+	if turnSucceeded {
+		nextSysHash = assembled.NextSystemPromptHash
+		p.rememberSystemPrompt(preset.ID, req.SessionID, assembled.NextSystemPromptAppend)
+	}
 	nextState := acpkit.PersistedSessionState{
+		EngineID:                  preset.ID,
+		LaunchConfigFingerprint:   launchFP,
 		NativeSessionID:           sessRes.SessionID,
 		CanonicalCWD:              canonicalCWD,
+		AdditionalDirectories:     extraRoots,
 		Poisoned:                  stream.isPoisoned(promptErr),
 		ModelID:                   effectiveModelID,
-		SupportsPlanMode:          acpkit.ResolveDesiredACPMode(&sessRes, true) == "plan",
-		BriefingDelivered:         deliveredBriefing || (persisted != nil && persisted.BriefingDelivered && !isFirstTurn),
+		SupportsPlanMode:          preset.SupportsPlanMode && (optOut.ModeResult.PlanActive || acpkit.ResolveDesiredACPMode(&sessRes, acpkit.ResolveModeOptions{Dialect: preset.Dialect, ReadOnly: true}).PlanActive),
+		BriefingDelivered:         nextBriefingDelivered,
+		SystemPromptHash:          nextSysHash,
 		PeakContextTokens:         peakTokens,
 		PendingCompactionReinject: stream.pendingReinject(pendingReinject, consumedReinject),
-		MCPFingerprint:            mcpFP,
-		MCPServerKeys:             mcpKeys,
+		MCPFingerprint:            acpkit.ComputeMCPFingerprint(req.MCPServers),
+		MCPServerKeys:             acpkit.CollectMCPServerKeys(req.MCPServers),
 		CompletedTurns:            completedTurns,
-		UpdatedAt:                 time.Now().UnixMilli(),
+		UpdatedAt:                 p.now().UnixMilli(),
 	}
-	p.saveSessionState(req.SessionID, run.SessionStore(), nextState)
+	p.saveSessionState(preset.ID, req.SessionID, run.SessionStore(), nextState)
 
 	if rec.wasCancelled() || errors.Is(promptErr, context.Canceled) {
 		return sanitizeTurnResult(pluginapi.EngineTurnResult{
@@ -297,7 +468,7 @@ func (p *Plugin) executeTurnAttempt(
 		}), false
 	}
 	if promptErr != nil {
-		res := p.classifyTurnError(promptErr, cli.SSHEnvVar)
+		res := p.classifyTurnError(preset, promptErr, cli.SSHEnvVar, canonicalCWD)
 		res.Text = stream.text()
 		res.Thinking = stream.thinking()
 		return sanitizeTurnResult(res), false
@@ -313,9 +484,9 @@ func (p *Plugin) executeTurnAttempt(
 		out.ErrorMessage = fatalErr
 	} else if out.StopReason == "error" && strings.TrimSpace(out.ErrorMessage) == "" {
 		if strings.EqualFold(strings.TrimSpace(promptRes.StopReason), "refusal") {
-			out.ErrorMessage = "Antigravity 配额已耗尽或模型拒绝了本次请求，请稍后重试或切换模型。"
+			out.ErrorMessage = msgEngineRefusal(preset.DisplayName)
 		} else {
-			out.ErrorMessage = "Antigravity 执行失败并中止了本轮回复。"
+			out.ErrorMessage = msgEngineTurnFailed(preset.DisplayName)
 		}
 	}
 	// 严禁拿 context_estimate 冒充 InputTokens：仅当 session/prompt 回传真实 Usage 时才填充真实用量字段。
@@ -323,7 +494,7 @@ func (p *Plugin) executeTurnAttempt(
 		out.InputTokens = promptRes.Usage.InputTokens
 		out.OutputTokens = promptRes.Usage.OutputTokens
 		out.CacheReadTokens = promptRes.Usage.CachedReadTokens
-		out.CacheWriteTokens = promptRes.Usage.CachedWriteToken
+		out.CacheWriteTokens = promptRes.Usage.CachedWriteTokens
 	}
 	return sanitizeTurnResult(out), false
 }
@@ -343,35 +514,61 @@ func (p *Plugin) handleVerificationRecovery(
 		actionURL = antigravity.GoogleVerificationHelpURL
 	}
 	ans, askErr := run.AskHuman(interactCtx, pluginsdk.AskHumanRequest{
-		Question:    "Antigravity 触发了 Google 账号安全验证（#3501）。请点击下方按钮在浏览器完成验证，完成后点击「我已完成浏览器验证，继续任务」自动续跑当前会话。",
-		Options:     []string{"我已完成浏览器验证，继续任务", "取消"},
+		Question:    msgVerificationPrompt,
+		Options:     []string{msgVerificationContinueOpt, msgVerificationCancelOpt},
 		ActionURL:   actionURL,
-		ActionLabel: "打开 Google 验证页面",
+		ActionLabel: msgVerificationActionLabel,
 	})
-	if askErr != nil || !ans.Answered || ans.Declined || ans.Skipped || strings.Contains(ans.Answer, "取消") {
+	if askErr != nil || !ans.Answered || ans.Declined || ans.Skipped || strings.Contains(ans.Answer, msgVerificationCancelOpt) {
 		return origRes, context.Canceled
 	}
-	return conn.SessionPrompt(promptCtx, nativeSessionID, []acpkit.ContentBlock{
+	return conn.RunPromptTurn(promptCtx, nativeSessionID, []acpkit.ContentBlock{
 		{Type: "text", Text: antigravity.VerificationResumePrompt},
-	}, 0)
+	}, nil, 0)
 }
 
-func (p *Plugin) classifyTurnError(err error, sshEnvVar string) pluginapi.EngineTurnResult {
+func (p *Plugin) classifyTurnError(preset presets.Preset, err error, sshEnvVar, cwd string) pluginapi.EngineTurnResult {
 	if err == nil {
 		return pluginapi.EngineTurnResult{StopReason: "done"}
 	}
 	if errors.Is(err, context.Canceled) {
 		return pluginapi.EngineTurnResult{StopReason: "aborted"}
 	}
+	if acpkit.IsDirectoryNotTrustedError(err) {
+		return pluginapi.EngineTurnResult{
+			StopReason:   "error",
+			ErrorMessage: acpkit.FormatDirectoryNotTrustedHint(err, cwd),
+		}
+	}
 	msg := antigravity.RedactVerificationTokens(err.Error())
-	if antigravity.IsUnauthorizedError(err) {
-		guidance := antigravity.BuildAuthGuidance(sshEnvVar)
-		p.mu.Lock()
-		p.authWarning = guidance
-		p.mu.Unlock()
+	if preset.ID == presets.EngineGemini {
+		classified := presets.ClassifyGeminiError(msg)
+		if strings.Contains(strings.ToLower(classified), "unauthorized") {
+			p.setAuthWarningFor(preset.ID, classified)
+		}
+		return pluginapi.EngineTurnResult{StopReason: "error", ErrorMessage: classified}
+	}
+	if preset.ID == presets.EngineOpenCode {
+		msg = presets.FormatOpenCodeColdStartError(err)
+	}
+	cat := acpkit.ClassifyErrorWithDialect(err, 0, preset.Dialect)
+	if cat == acpkit.ErrCatAuthRequired || (preset.ID == presets.EngineAntigravity && antigravity.IsUnauthorizedError(err)) {
+		var guidance string
+		if preset.ID == presets.EngineAntigravity {
+			guidance = antigravity.BuildAuthGuidance(sshEnvVar)
+		} else {
+			guidance = preset.FormatAuthError(msg)
+		}
+		p.setAuthWarningFor(preset.ID, guidance)
 		return pluginapi.EngineTurnResult{StopReason: "error", ErrorMessage: guidance}
 	}
 	return pluginapi.EngineTurnResult{StopReason: "error", ErrorMessage: msg}
+}
+
+func (p *Plugin) setAuthWarningFor(engineID, warning string) {
+	p.mu.Lock()
+	p.engineState(engineID).authWarning = warning
+	p.mu.Unlock()
 }
 
 func mapStopReason(raw string) string {

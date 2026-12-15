@@ -2,18 +2,17 @@ package engine
 
 import (
 	"context"
-	"encoding/base64"
 	"fmt"
+	"io"
 	"reflect"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/wJiaaa/plume-plugins/pkg/enginekit"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.pi/internal/host"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.pi/internal/protocol"
-	"github.com/wJiaaa/plume/pkg/pluginapi"
-	"github.com/wJiaaa/plume/pkg/pluginsdk"
 )
 
 func TestValidatePackageSource(t *testing.T) {
@@ -121,95 +120,101 @@ func TestPackageDisplayLabel(t *testing.T) {
 	}
 }
 
-type fakePkgStdio struct {
-	mu       sync.Mutex
-	nextID   int
-	requests []pluginsdk.ProcessSpawnRequest
-	handlers map[string]func(pluginapi.ProcessStdioEvent)
-	respond  func(req pluginsdk.ProcessSpawnRequest) (stdout, stderr string, exitCode int)
+type fakeExitCodeError struct {
+	code int
 }
 
-func newFakePkgStdio(respond func(req pluginsdk.ProcessSpawnRequest) (string, string, int)) *fakePkgStdio {
-	return &fakePkgStdio{
-		handlers: make(map[string]func(pluginapi.ProcessStdioEvent)),
-		respond:  respond,
+func (e fakeExitCodeError) Error() string { return fmt.Sprintf("exit status %d", e.code) }
+func (e fakeExitCodeError) ExitCode() int { return e.code }
+
+type oneshotFakeProcess struct {
+	pid      int
+	stdinW   io.WriteCloser
+	stdoutR  io.ReadCloser
+	stderrR  io.ReadCloser
+	exitDone chan struct{}
+	exitErr  error
+	once     sync.Once
+}
+
+var _ enginekit.Process = (*oneshotFakeProcess)(nil)
+
+func newOneshotFakeProcess(pid int, stdout, stderr string, exitCode int) *oneshotFakeProcess {
+	inR, inW := io.Pipe()
+	_ = inR.Close()
+	outR, outW := io.Pipe()
+	errR, errW := io.Pipe()
+	p := &oneshotFakeProcess{
+		pid:      pid,
+		stdinW:   inW,
+		stdoutR:  outR,
+		stderrR:  errR,
+		exitDone: make(chan struct{}),
 	}
-}
-
-func (f *fakePkgStdio) Resolve(context.Context, pluginsdk.ProcessResolveRequest) (enginekit.ResolveResult, error) {
-	return enginekit.ResolveResult{Found: true, Path: "/usr/local/bin/pi"}, nil
-}
-
-func (f *fakePkgStdio) Spawn(_ context.Context, req pluginsdk.ProcessSpawnRequest) (pluginsdk.ProcessSpawnResult, error) {
-	f.mu.Lock()
-	f.nextID++
-	pid := fmt.Sprintf("pkg-proc-%d", f.nextID)
-	f.requests = append(f.requests, req)
-	f.mu.Unlock()
-	return pluginsdk.ProcessSpawnResult{ProcID: pid, PID: 4000 + f.nextID}, nil
-}
-
-func (f *fakePkgStdio) Write(context.Context, string, []byte) (pluginsdk.ProcessWriteResult, error) {
-	return pluginsdk.ProcessWriteResult{}, nil
-}
-func (f *fakePkgStdio) CloseStdin(context.Context, string) error { return nil }
-func (f *fakePkgStdio) Kill(context.Context, string, bool) (pluginsdk.ProcessKillResult, error) {
-	return pluginsdk.ProcessKillResult{OK: true, Exited: true}, nil
-}
-
-func (f *fakePkgStdio) OnEvent(procID string, fn func(pluginapi.ProcessStdioEvent)) func() {
-	f.mu.Lock()
-	f.handlers[procID] = fn
-	idx := len(f.requests) - 1
-	req := f.requests[idx]
-	f.mu.Unlock()
-
+	if exitCode != 0 {
+		p.exitErr = fakeExitCodeError{code: exitCode}
+	}
 	go func() {
-		out, errOut, code := f.respond(req)
-		if out != "" {
-			fn(pluginapi.ProcessStdioEvent{
-				ProcID:     procID,
-				Kind:       "stdout",
-				DataBase64: base64.StdEncoding.EncodeToString([]byte(out)),
-			})
+		if stdout != "" {
+			_, _ = outW.Write([]byte(stdout))
 		}
-		if errOut != "" {
-			fn(pluginapi.ProcessStdioEvent{
-				ProcID:     procID,
-				Kind:       "stderr",
-				DataBase64: base64.StdEncoding.EncodeToString([]byte(errOut)),
-			})
+		_ = outW.Close()
+		if stderr != "" {
+			_, _ = errW.Write([]byte(stderr))
 		}
-		fn(pluginapi.ProcessStdioEvent{ProcID: procID, Kind: "exit", ExitCode: code})
+		_ = errW.Close()
+		p.once.Do(func() { close(p.exitDone) })
 	}()
-
-	return func() {
-		f.mu.Lock()
-		delete(f.handlers, procID)
-		f.mu.Unlock()
-	}
+	return p
 }
 
-func TestPackageServiceCommandsAndSandboxPolicies(t *testing.T) {
-	fake := newFakePkgStdio(func(req pluginsdk.ProcessSpawnRequest) (string, string, int) {
-		if len(req.Args) == 0 {
-			return "", "missing args", 1
+func (p *oneshotFakeProcess) Stdin() io.WriteCloser         { return p.stdinW }
+func (p *oneshotFakeProcess) Stdout() io.ReadCloser         { return p.stdoutR }
+func (p *oneshotFakeProcess) Stderr() io.ReadCloser         { return p.stderrR }
+func (p *oneshotFakeProcess) PID() int                      { return p.pid }
+func (p *oneshotFakeProcess) ResolvedCWD() string           { return "" }
+func (p *oneshotFakeProcess) TempDir() string               { return "" }
+func (p *oneshotFakeProcess) CloseStdin() error             { return p.stdinW.Close() }
+func (p *oneshotFakeProcess) Wait() error                   { <-p.exitDone; return p.exitErr }
+func (p *oneshotFakeProcess) Terminate(time.Duration) error { return p.Kill() }
+func (p *oneshotFakeProcess) Kill() error {
+	_ = p.stdoutR.Close()
+	_ = p.stderrR.Close()
+	p.once.Do(func() { close(p.exitDone) })
+	return nil
+}
+
+func TestPackageServiceCommandsAndIsolatedNpmCache(t *testing.T) {
+	var (
+		mu    sync.Mutex
+		specs []enginekit.ProcessSpec
+		seq   int
+	)
+	spawnFn := func(_ context.Context, spec enginekit.ProcessSpec) (enginekit.Process, error) {
+		mu.Lock()
+		seq++
+		pid := 4000 + seq
+		specs = append(specs, spec)
+		mu.Unlock()
+		if len(spec.Args) == 0 {
+			return newOneshotFakeProcess(pid, "", "missing args", 1), nil
 		}
-		switch req.Args[0] {
+		switch spec.Args[0] {
 		case "list":
-			return "User packages:\n  npm:@acme/pi-ext\n    /home/.pi/agent/node_modules/@acme/pi-ext\n", "", 0
+			return newOneshotFakeProcess(pid, "User packages:\n  npm:@acme/pi-ext\n    /home/.pi/agent/node_modules/@acme/pi-ext\n", "", 0), nil
 		case "install":
-			return "Installed npm:@acme/pi-ext\n", "", 0
+			return newOneshotFakeProcess(pid, "Installed npm:@acme/pi-ext\n", "", 0), nil
 		case "remove":
-			return "Removed npm:@acme/pi-ext\n", "", 0
+			return newOneshotFakeProcess(pid, "Removed npm:@acme/pi-ext\n", "", 0), nil
 		case "update":
-			return "Updated extensions\n", "", 0
+			return newOneshotFakeProcess(pid, "Updated extensions\n", "", 0), nil
 		default:
-			return "", "unknown command", 2
+			return newOneshotFakeProcess(pid, "", "unknown command", 2), nil
 		}
-	})
+	}
+
 	svc := NewPackageService(PackageServiceOptions{
-		ProcessStdio: fake,
+		Spawn: spawnFn,
 		GetSettings: func(context.Context) (protocol.PluginSettings, error) {
 			return protocol.DefaultPluginSettings(), nil
 		},
@@ -234,49 +239,47 @@ func TestPackageServiceCommandsAndSandboxPolicies(t *testing.T) {
 		t.Fatalf("UpdateExtensions failed: msg=%q err=%v", msg, err)
 	}
 
-	fake.mu.Lock()
-	reqs := append([]pluginsdk.ProcessSpawnRequest(nil), fake.requests...)
-	fake.mu.Unlock()
-	if len(reqs) != 4 {
-		t.Fatalf("expected 4 spawn requests, got %d", len(reqs))
+	mu.Lock()
+	gotSpecs := append([]enginekit.ProcessSpec(nil), specs...)
+	mu.Unlock()
+	if len(gotSpecs) != 4 {
+		t.Fatalf("expected 4 spawn specs, got %d", len(gotSpecs))
 	}
 
-	// list: workspace-write + isolated-empty + ~/.pi/agent（兼容 Pi settings.json.lock），无 TempDir，带 --no-approve
-	if !reflect.DeepEqual(reqs[0].Args, []string{"list", "--no-approve"}) {
-		t.Fatalf("list args mismatch: %v", reqs[0].Args)
+	// list: 空 CWD（自动分配隔离空目录），不创建 NPM_CONFIG_CACHE 临时目录，携带 --no-approve。
+	if !reflect.DeepEqual(gotSpecs[0].Args, []string{"list", "--no-approve"}) {
+		t.Fatalf("list args mismatch: %v", gotSpecs[0].Args)
 	}
-	if reqs[0].SandboxMode != "workspace-write" || reqs[0].CWDMode != "isolated-empty" || reqs[0].TempDir {
-		t.Fatalf("list sandbox mismatch: mode=%q cwdMode=%q tempDir=%v", reqs[0].SandboxMode, reqs[0].CWDMode, reqs[0].TempDir)
+	if gotSpecs[0].CWD != "" || gotSpecs[0].IsolatedTempDir || gotSpecs[0].TempDirEnvKey != "" {
+		t.Fatalf("list spec mismatch: cwd=%q isoTemp=%v envKey=%q", gotSpecs[0].CWD, gotSpecs[0].IsolatedTempDir, gotSpecs[0].TempDirEnvKey)
 	}
-	if !reflect.DeepEqual(reqs[0].AllowWriteDirs, []string{host.PiAgentAllowWriteDir}) {
-		t.Fatalf("list allowWriteDirs=%v, want [%s]", reqs[0].AllowWriteDirs, host.PiAgentAllowWriteDir)
+	if len(gotSpecs[0].SearchHints) == 0 {
+		t.Fatal("list spec must carry PiBinarySearchHints")
 	}
 
-	// install/remove/update: workspace-write + ~/.pi/agent + TempDir(NPM_CONFIG_CACHE) + --no-approve
+	// install/remove/update: 挂载独立隔离临时目录作为 NPM_CONFIG_CACHE，携带 --no-approve。
 	wantArgs := [][]string{
 		{"install", "npm:@acme/pi-ext", "--no-approve"},
 		{"remove", "npm:@acme/pi-ext", "--no-approve"},
 		{"update", "--extensions", "--no-approve"},
 	}
 	for i, wa := range wantArgs {
-		r := reqs[i+1]
-		if !reflect.DeepEqual(r.Args, wa) {
-			t.Fatalf("cmd %d args=%v, want %v", i+1, r.Args, wa)
+		s := gotSpecs[i+1]
+		if !reflect.DeepEqual(s.Args, wa) {
+			t.Fatalf("cmd %d args=%v, want %v", i+1, s.Args, wa)
 		}
-		if r.SandboxMode != "workspace-write" || !r.TempDir || r.TempDirEnvKey != "NPM_CONFIG_CACHE" {
-			t.Fatalf("cmd %d sandbox mismatch: mode=%q tempDir=%v envKey=%q", i+1, r.SandboxMode, r.TempDir, r.TempDirEnvKey)
-		}
-		if !reflect.DeepEqual(r.AllowWriteDirs, []string{host.PiAgentAllowWriteDir}) {
-			t.Fatalf("cmd %d allowWriteDirs=%v, want [%s]", i+1, r.AllowWriteDirs, host.PiAgentAllowWriteDir)
+		if !s.IsolatedTempDir || s.TempDirEnvKey != "NPM_CONFIG_CACHE" {
+			t.Fatalf("cmd %d isolated npm cache mismatch: isoTemp=%v envKey=%q", i+1, s.IsolatedTempDir, s.TempDirEnvKey)
 		}
 	}
 }
 
 func TestPackageServicePropagatesNonZeroExitError(t *testing.T) {
-	fake := newFakePkgStdio(func(pluginsdk.ProcessSpawnRequest) (string, string, int) {
-		return "", "network timeout while fetching npm package\n", 1
+	svc := NewPackageService(PackageServiceOptions{
+		Spawn: func(context.Context, enginekit.ProcessSpec) (enginekit.Process, error) {
+			return newOneshotFakeProcess(4100, "", "network timeout while fetching npm package\n", 1), nil
+		},
 	})
-	svc := NewPackageService(PackageServiceOptions{ProcessStdio: fake})
 
 	if _, err := svc.InstallPackage(context.Background(), "npm:@acme/broken"); err == nil || !strings.Contains(err.Error(), "network timeout") {
 		t.Fatalf("expected stderr error propagation, got %v", err)
@@ -286,28 +289,28 @@ func TestPackageServicePropagatesNonZeroExitError(t *testing.T) {
 	}
 }
 
-func TestDiscoveryAllowsPiAgentLockDirInSandbox(t *testing.T) {
+func TestDiscoveryUsesDirectProcessWithNoToolsAndSearchHints(t *testing.T) {
 	var (
-		mu       sync.Mutex
-		requests []pluginsdk.ProcessSpawnRequest
+		mu    sync.Mutex
+		specs []enginekit.ProcessSpec
 	)
-	stdio := newFakePiStdio()
-	wrapped := &recordingProcessStdio{
-		inner: stdio,
-		onSpawn: func(req pluginsdk.ProcessSpawnRequest) {
-			mu.Lock()
-			requests = append(requests, req)
-			mu.Unlock()
-		},
+	rt := newFakePiRuntime()
+	recordingSpawn := func(ctx context.Context, spec enginekit.ProcessSpec) (enginekit.Process, error) {
+		mu.Lock()
+		specs = append(specs, spec)
+		mu.Unlock()
+		return rt.Spawn(ctx, spec)
 	}
 	pool := host.New(host.Options{
-		ProcessStdio:       wrapped,
+		Spawn:              recordingSpawn,
+		BridgeDir:          t.TempDir(),
 		DisableIdleTimeout: true,
 	})
 	defer pool.Dispose()
 	disc := NewDiscoveryService(DiscoveryOptions{
-		ProcessStdio: wrapped,
-		Pool:         pool,
+		ResolveBinary: rt.ResolveBinary,
+		Spawn:         recordingSpawn,
+		Pool:          pool,
 	})
 
 	res, err := disc.ListModels(context.Background(), true)
@@ -319,46 +322,19 @@ func TestDiscoveryAllowsPiAgentLockDirInSandbox(t *testing.T) {
 	mu.Lock()
 	defer mu.Unlock()
 	var sawDiscoveryRPC bool
-	for _, req := range requests {
-		if len(req.Args) > 0 && req.Args[0] == "--version" {
+	for _, spec := range specs {
+		if len(spec.SearchHints) == 0 {
+			t.Fatalf("spawn spec missing PiBinarySearchHints: %+v", spec)
+		}
+		if len(spec.Args) > 0 && spec.Args[0] == "--version" {
 			continue
 		}
 		sawDiscoveryRPC = true
-		if req.SandboxMode == "read-only" {
-			t.Fatalf("pi discovery RPC must not use read-only sandbox (blocks settings.json.lock): %+v", req)
-		}
-		if !reflect.DeepEqual(req.AllowWriteDirs, []string{host.PiAgentAllowWriteDir}) {
-			t.Fatalf("pi discovery RPC allowWriteDirs=%v, want [%s]", req.AllowWriteDirs, host.PiAgentAllowWriteDir)
+		if !strings.Contains(strings.Join(spec.Args, " "), "--no-tools") {
+			t.Fatalf("pi discovery RPC must include --no-tools: %v", spec.Args)
 		}
 	}
 	if !sawDiscoveryRPC {
 		t.Fatal("expected at least one discovery RPC spawn")
 	}
-}
-
-type recordingProcessStdio struct {
-	inner   protocol.ProcessStdio
-	onSpawn func(pluginsdk.ProcessSpawnRequest)
-}
-
-func (r *recordingProcessStdio) Resolve(ctx context.Context, req pluginsdk.ProcessResolveRequest) (enginekit.ResolveResult, error) {
-	return r.inner.Resolve(ctx, req)
-}
-func (r *recordingProcessStdio) Spawn(ctx context.Context, req pluginsdk.ProcessSpawnRequest) (pluginsdk.ProcessSpawnResult, error) {
-	if r.onSpawn != nil {
-		r.onSpawn(req)
-	}
-	return r.inner.Spawn(ctx, req)
-}
-func (r *recordingProcessStdio) Write(ctx context.Context, procID string, data []byte) (pluginsdk.ProcessWriteResult, error) {
-	return r.inner.Write(ctx, procID, data)
-}
-func (r *recordingProcessStdio) CloseStdin(ctx context.Context, procID string) error {
-	return r.inner.CloseStdin(ctx, procID)
-}
-func (r *recordingProcessStdio) Kill(ctx context.Context, procID string, force bool) (pluginsdk.ProcessKillResult, error) {
-	return r.inner.Kill(ctx, procID, force)
-}
-func (r *recordingProcessStdio) OnEvent(procID string, fn func(pluginapi.ProcessStdioEvent)) func() {
-	return r.inner.OnEvent(procID, fn)
 }

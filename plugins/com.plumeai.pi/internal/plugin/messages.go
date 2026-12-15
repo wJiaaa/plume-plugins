@@ -37,17 +37,11 @@ type uiMessages struct {
 	optThinkHigh      string
 	optThinkXHigh     string
 	optThinkMax       string
-	fieldSandbox      string
-	tipSandbox        string
-	optSandboxWS      string
-	optSandboxNone    string
 	fieldProjectTrust string
 	tipProjectTrust   string
 	optTrustNoApprove string
 	optTrustSaved     string
 	optTrustApprove   string
-	fieldEnableBridge string
-	tipEnableBridge   string
 	fieldLoadUserExt  string
 	tipLoadUserExt    string
 	fieldOverridePath string
@@ -63,7 +57,6 @@ type uiMessages struct {
 	diagActiveTurns  string
 	diagBridgeStatus string
 	diagBridgeReady  string
-	diagBridgeOff    string
 	diagBridgeErrFmt string
 	diagUnknown      string
 	diagLoginTitle   string
@@ -148,19 +141,13 @@ var zhMessages = uiMessages{
 	optThinkHigh:      "高 (high)",
 	optThinkXHigh:     "超高 (xhigh)",
 	optThinkMax:       "最大 (max)",
-	fieldSandbox:      "子进程沙箱模式",
-	tipSandbox:        "workspace-write 仅允许写入当前工作区与 ~/.pi/agent；none 关闭外层 OS 沙箱",
-	optSandboxWS:      "工作区写保护 (workspace-write)",
-	optSandboxNone:    "无外层沙箱 (none)",
 	fieldProjectTrust: "项目本地资源策略",
-	tipProjectTrust:   "控制是否加载工作区 .pi/ 下的项目扩展、技能与 MCP 配置（默认保守跳过未授权项目脚本）",
+	tipProjectTrust:   "权限边界：控制是否加载工作区 .pi/ 下的项目扩展、技能与 MCP 配置（默认 --no-approve 跳过未授权项目脚本，避免打开陌生仓库时自动执行代码）",
 	optTrustNoApprove: "默认忽略未信任项目资源 (--no-approve)",
 	optTrustSaved:     "沿用 Pi 已保存的信任配置",
 	optTrustApprove:   "自动信任当前工作区资源 (--approve)",
-	fieldEnableBridge: "启用 Plume 桥接扩展",
-	tipEnableBridge:   "注入内置桥接扩展以启用逐工具原生审批卡、动态 MCP 工具桥、文件 Diff 与原地回退",
 	fieldLoadUserExt:  "加载用户 Pi 扩展",
-	tipLoadUserExt:    "保留 ~/.pi/agent 下的用户全局扩展与已安装包；关闭时仅加载内置桥接与 MCP，便于排查扩展冲突",
+	tipLoadUserExt:    "权限边界：开启后允许 Pi 在本机执行 ~/.pi/agent 下的用户全局扩展与第三方包脚本（与当前用户同权限）；关闭后仅加载强制 Plume 桥接与内置 MCP",
 	fieldOverridePath: "自定义 pi 路径",
 	phOverridePath:    "留空自动从 PATH 与常见 Node/Homebrew 目录探测",
 	tipOverridePath:   "填写本机 pi 可执行文件的绝对路径以覆盖自动探测",
@@ -173,9 +160,8 @@ var zhMessages = uiMessages{
 	diagActiveProcs:  "活跃 Pi 进程数",
 	diagActiveTurns:  "运行中回合数",
 	diagBridgeStatus: "桥接扩展状态",
-	diagBridgeReady:  "已就绪",
-	diagBridgeOff:    "已停用（纯 RPC 模式）",
-	diagBridgeErrFmt: "降级为纯 RPC：%s",
+	diagBridgeReady:  "已就绪（强制启用）",
+	diagBridgeErrFmt: "加载失败（回合已阻断）：%s",
 	diagUnknown:      "未知",
 	diagLoginTitle:   "配置多供应商模型凭据",
 	diagLoginText:    "请在终端运行 `pi auth login <provider>`（例如 `pi auth login anthropic`）或配置对应环境变量，完成后点击上方刷新模型。",
@@ -259,19 +245,13 @@ var enMessages = uiMessages{
 	optThinkHigh:      "High",
 	optThinkXHigh:     "XHigh",
 	optThinkMax:       "Max",
-	fieldSandbox:      "Subprocess Sandbox Mode",
-	tipSandbox:        "workspace-write restricts writes to current workspace and ~/.pi/agent; none disables outer OS sandbox",
-	optSandboxWS:      "Workspace Write Guard (workspace-write)",
-	optSandboxNone:    "No Outer Sandbox (none)",
 	fieldProjectTrust: "Project Local Resources Policy",
-	tipProjectTrust:   "Controls whether workspace .pi/ extensions, skills, and MCP configs load automatically",
+	tipProjectTrust:   "Permission boundary: controls whether workspace .pi/ extensions, skills, and MCP configs load automatically (default --no-approve skips untrusted project scripts)",
 	optTrustNoApprove: "Skip untrusted project resources (--no-approve)",
 	optTrustSaved:     "Follow saved Pi trust decisions",
 	optTrustApprove:   "Auto-trust workspace resources (--approve)",
-	fieldEnableBridge: "Enable Plume Bridge Extension",
-	tipEnableBridge:   "Loads embedded bridge for per-tool approvals, dynamic MCP bridge, file diffs, and tree revert",
 	fieldLoadUserExt:  "Load User Pi Extensions",
-	tipLoadUserExt:    "Keep global extensions and packages under ~/.pi/agent; turn off to load only Plume bridge and built-in MCP for troubleshooting",
+	tipLoadUserExt:    "Permission boundary: when enabled, Pi executes local user extensions and third-party package scripts under ~/.pi/agent with current user privileges; disable to load only the mandatory Plume bridge and built-in MCP",
 	fieldOverridePath: "Custom pi Binary Path",
 	phOverridePath:    "Leave blank to auto-detect from PATH and common Node/Homebrew locations",
 	tipOverridePath:   "Absolute path to local pi binary overriding auto-detection",
@@ -284,9 +264,8 @@ var enMessages = uiMessages{
 	diagActiveProcs:  "Active Pi Processes",
 	diagActiveTurns:  "Active Turns",
 	diagBridgeStatus: "Bridge Extension",
-	diagBridgeReady:  "Ready",
-	diagBridgeOff:    "Disabled (plain RPC)",
-	diagBridgeErrFmt: "Fallback to plain RPC: %s",
+	diagBridgeReady:  "Ready (mandatory)",
+	diagBridgeErrFmt: "Load failed (turns blocked): %s",
 	diagUnknown:      "Unknown",
 	diagLoginTitle:   "Configure Model Provider Credentials",
 	diagLoginText:    "Run `pi auth login <provider>` (e.g. `pi auth login anthropic`) in a terminal or configure provider API key env vars, then click Refresh Models above.",

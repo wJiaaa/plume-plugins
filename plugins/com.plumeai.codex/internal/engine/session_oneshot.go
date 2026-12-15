@@ -94,18 +94,6 @@ func (c *SessionCoordinator) recordSessionThread(sessionID, threadID string) {
 	c.mu.Unlock()
 }
 
-type protectedDirsProvider interface {
-	ProtectedDirs() []string
-}
-
-func (c *SessionCoordinator) resolveProtectedDirs(cli CLIInfo) []string {
-	var extra []string
-	if p, ok := c.discovery.(protectedDirsProvider); ok {
-		extra = p.ProtectedDirs()
-	}
-	return enginekit.MergeBlockedRoots(cli.ProtectedDirs, extra)
-}
-
 // RunOneshotTurn 执行 v2.2 action="oneshot" 无工具纯文本隔离单轮生成。
 func (c *SessionCoordinator) RunOneshotTurn(ctx context.Context, run TurnRun) pluginapi.EngineTurnResult {
 	cli, early := c.probeReadyCLI(ctx)

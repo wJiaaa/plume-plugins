@@ -16,62 +16,68 @@ func TestApprovalRequestsPopulateAllowAlwaysSubjectAndReason(t *testing.T) {
 	actor := stubActor{
 		approveFn: func(_ context.Context, req pluginsdk.ApproveRequest) (pluginsdk.ApproveResult, error) {
 			captured = append(captured, req)
-			return pluginsdk.ApproveResult{Approved: true, Always: true}, nil
+			return pluginsdk.ApproveResult{Decision: pluginsdk.ApproveDecisionAlwaysAllow}, nil
 		},
 	}
 	rc := ServerRequestContext{Actor: actor, CWD: "/repo"}
 
-	// 1. 普通命令审批：AllowAlways=true、非空 Subject 与 Reason。
+	// 1. 普通命令审批：上报 ApproveOpBash+EnforcementSandboxed，Plume 返回 AlwaysAllow 时仍向 Codex 仅回传单次 accept。
 	res1, err := router.HandleRequest(context.Background(), protocol.MethodCommandExecutionRequestApproval, map[string]any{
 		"command": "go test ./...",
 		"reason":  "运行单测",
 	}, protocol.IntRPCID(1), rc)
-	if err != nil || res1.(map[string]any)["decision"] != "acceptForSession" {
+	if err != nil || res1.(map[string]any)["decision"] != "accept" {
 		t.Fatalf("unexpected command approval: %+v err=%v", res1, err)
 	}
-	// 2. humanCommand：AllowAlways=false。
+	// 2. humanCommand：ForceHuman=true 且 AllowAlways=false。
 	_, _ = router.HandleRequest(context.Background(), protocol.MethodCommandExecutionRequestApproval, map[string]any{
 		"kind":    "humanCommand",
 		"command": "deploy.sh",
 	}, protocol.IntRPCID(2), rc)
-	// 3. 文件修改审批：AllowAlways=true + DiffPath + Subject + Reason。
-	_, _ = router.HandleRequest(context.Background(), protocol.MethodFileChangeRequestApproval, map[string]any{
+	// 3. 文件修改审批：ApproveOpWrite + PathsComplete=true + DiffPath + Subject + Reason。
+	res3, err := router.HandleRequest(context.Background(), protocol.MethodFileChangeRequestApproval, map[string]any{
 		"paths":  []any{"main.go"},
 		"reason": "更新入口",
 	}, protocol.IntRPCID(3), rc)
-	// 4. 扩展权限审批：AllowAlways=true + scope="session"。
+	if err != nil || res3.(map[string]any)["decision"] != "accept" {
+		t.Fatalf("unexpected file change approval: %+v err=%v", res3, err)
+	}
+	// 4. 扩展权限审批：ApproveOpConfirm，回填单回合 scope="turn"。
 	res4, _ := router.HandleRequest(context.Background(), protocol.MethodPermissionsRequestApproval, map[string]any{
 		"permissions": map[string]any{"network": map[string]any{"enabled": true}},
 		"reason":      "拉取依赖",
 	}, protocol.IntRPCID(4), rc)
-	if res4.(map[string]any)["scope"] != "session" {
-		t.Fatalf("expected scope=session, got %+v", res4)
+	if res4.(map[string]any)["scope"] != "turn" {
+		t.Fatalf("expected scope=turn (Plume-exclusive AlwaysAllow), got %+v", res4)
 	}
-	// 5. MCP 工具调用审批：persist=["session"] -> AllowAlways=true。
-	_, _ = router.HandleRequest(context.Background(), protocol.MethodMcpServerElicitationRequest, map[string]any{
+	// 5. MCP 工具调用审批：ApproveOpConfirm + _meta=nil。
+	res5, _ := router.HandleRequest(context.Background(), protocol.MethodMcpServerElicitationRequest, map[string]any{
 		"mode":            "form",
 		"serverName":      "github",
 		"message":         "Create PR",
 		"requestedSchema": map[string]any{"properties": map[string]any{}},
 		"_meta":           map[string]any{"codex_approval_kind": "mcp_tool_call", "tool_name": "create_pr", "persist": []any{"session"}},
 	}, protocol.IntRPCID(5), rc)
+	if res5.(map[string]any)["action"] != "accept" || res5.(map[string]any)["_meta"] != nil {
+		t.Fatalf("expected mcp accept with nil _meta, got %+v", res5)
+	}
 
 	if len(captured) != 5 {
 		t.Fatalf("expected 5 approve requests, got %d", len(captured))
 	}
-	if !captured[0].AllowAlways || captured[0].Subject == "" || captured[0].Reason == "" {
-		t.Fatalf("command approval missing AllowAlways/Subject/Reason: %+v", captured[0])
+	if captured[0].Op != pluginsdk.ApproveOpBash || !captured[0].AllowAlways || captured[0].Subject == "" || captured[0].Reason == "" {
+		t.Fatalf("command approval missing structured fields: %+v", captured[0])
 	}
-	if captured[1].AllowAlways {
-		t.Fatalf("humanCommand must set AllowAlways=false: %+v", captured[1])
+	if !captured[1].ForceHuman || captured[1].AllowAlways {
+		t.Fatalf("humanCommand must set ForceHuman=true and AllowAlways=false: %+v", captured[1])
 	}
-	if !captured[2].AllowAlways || captured[2].Subject == "" || captured[2].DiffPath != "main.go" || captured[2].Reason == "" {
+	if captured[2].Op != pluginsdk.ApproveOpWrite || !captured[2].AllowAlways || captured[2].Subject == "" || captured[2].DiffPath != "main.go" || captured[2].Reason == "" {
 		t.Fatalf("file change approval incomplete: %+v", captured[2])
 	}
-	if !captured[3].AllowAlways || captured[3].Subject == "" || captured[3].Reason == "" {
+	if captured[3].Op != pluginsdk.ApproveOpConfirm || !captured[3].AllowAlways || captured[3].Subject == "" || captured[3].Reason == "" {
 		t.Fatalf("permissions approval incomplete: %+v", captured[3])
 	}
-	if !captured[4].AllowAlways || !strings.Contains(captured[4].Subject, "github") || captured[4].Reason == "" {
+	if captured[4].Op != pluginsdk.ApproveOpConfirm || !captured[4].AllowAlways || !strings.Contains(captured[4].Subject, "github") || captured[4].Reason == "" {
 		t.Fatalf("mcp approval incomplete: %+v", captured[4])
 	}
 }
@@ -121,11 +127,26 @@ func TestMcpURLActionButtonAndFormValidation(t *testing.T) {
 	_, _ = router.HandleRequest(context.Background(), protocol.MethodMcpServerElicitationRequest, map[string]any{
 		"mode": "url", "serverName": "oauth", "url": "javascript:alert(1)",
 	}, protocol.IntRPCID(21), ServerRequestContext{Actor: urlActor})
-	if len(urlReqs) != 2 || urlReqs[0].ActionURL != "https://auth.example.com/login" || urlReqs[0].ActionLabel != "打开授权链接" {
+	_, _ = router.HandleRequest(context.Background(), protocol.MethodMcpServerElicitationRequest, map[string]any{
+		"mode": "url", "serverName": "oauth", "url": "https://user:pass@auth.example.com/login",
+	}, protocol.IntRPCID(29), ServerRequestContext{Actor: urlActor})
+	if len(urlReqs) != 3 || urlReqs[0].ActionURL != "https://auth.example.com/login" || urlReqs[0].ActionLabel != "打开授权链接" {
 		t.Fatalf("expected HTTPS ActionURL and ActionLabel, got %+v", urlReqs[0])
 	}
-	if urlReqs[1].ActionURL != "" {
-		t.Fatalf("unsafe non-HTTPS URL must not populate ActionURL: %+v", urlReqs[1])
+	if urlReqs[1].ActionURL != "" || urlReqs[2].ActionURL != "" {
+		t.Fatalf("unsafe URL must not populate ActionURL: non-https=%+v userinfo=%+v", urlReqs[1], urlReqs[2])
+	}
+	expiredActor := stubActor{
+		askHumanFn: func(context.Context, pluginsdk.AskHumanRequest) (pluginsdk.AskHumanResult, error) {
+			return pluginsdk.AskHumanResult{Expired: true, Declined: true}, nil
+		},
+	}
+	expForm, err := router.HandleRequest(context.Background(), protocol.MethodMcpServerElicitationRequest, map[string]any{
+		"mode": "form", "serverName": "demo",
+		"requestedSchema": map[string]any{"required": []any{"s"}, "properties": map[string]any{"s": map[string]any{"type": "string"}}},
+	}, protocol.IntRPCID(28), ServerRequestContext{Actor: expiredActor})
+	if err != nil || expForm.(map[string]any)["action"] != "cancel" {
+		t.Fatalf("expired form elicitation must return cancel (not decline), got %+v err=%v", expForm, err)
 	}
 
 	// 2. approvalKind=mcp_tool_call 但 properties 非空时，须走表单采集（含 oneOf、enumNames、int64、AllowCustomInput）。

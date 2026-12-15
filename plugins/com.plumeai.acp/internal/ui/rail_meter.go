@@ -11,7 +11,6 @@ import (
 
 	"github.com/wJiaaa/plume-plugins/pkg/enginekit"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/quota"
-	"github.com/wJiaaa/plume/pkg/pluginapi"
 )
 
 const (
@@ -160,6 +159,7 @@ func pickConcentricWindows(windows []quota.UsageWindow) (outer, inner *quota.Usa
 	}
 	outerIdx, innerIdx := -1, -1
 	for i, w := range windows {
+		// i18n-exempt: 识别上游窗口标签周期关键字。
 		if w.WindowHours >= 120 || strings.Contains(strings.ToLower(w.Label), "week") || strings.Contains(w.Label, "周") {
 			if outerIdx < 0 || w.RemainingPercent < windows[outerIdx].RemainingPercent {
 				outerIdx = i
@@ -250,8 +250,9 @@ func formatResetTooltip(locale string, w quota.UsageWindow, now time.Time) strin
 		return ""
 	}
 	s := enginekit.FormatResetCountdown(*resetAt, now, locale)
-	if s == "" || pluginapi.NormalizeLocale(locale) == pluginapi.LocaleEn || s == "即将重置" {
+	m := messagesFor(locale)
+	if s == "" || m.en || s == m.resetSoonText || m.resetApproxPrefix == "" {
 		return s
 	}
-	return "约 " + s
+	return m.resetApproxPrefix + s
 }

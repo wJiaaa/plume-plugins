@@ -1,11 +1,14 @@
-// engine_prompt.go 委托 acpkit / enginekit 实现系统提示词三路递送、HTTP MCP 透传与指纹计算、
-// 上下文/压缩后指令拼装拆弹以及 media.rw 多模态媒体块构建（16 MiB 上限与安全降级）。
+// engine_prompt.go 实现系统提示词三路递送、上下文/简报拼装、多模态媒体块构建（彻底修复 FileRefs 假报错）、
+// 以及面向 Gemini/OpenCode 的 @path -> resource_link 安全扫描（防软链越界 + 1 MiB 上限）。
 package app
 
 import (
 	"context"
 	"encoding/base64"
-	"fmt"
+	"mime"
+	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/wJiaaa/plume-plugins/pkg/acpkit"
@@ -20,6 +23,7 @@ const (
 	MaxAttachmentTextBytes  = 1 * 1024 * 1024
 	MaxTotalAttachmentBytes = 20 * 1024 * 1024
 	mediaReadChunkBytes     = 180 * 1024
+	maxFileMentionLinks     = 32
 )
 
 var (
@@ -41,26 +45,23 @@ type PromptAttachmentCapabilities struct {
 	Image           bool
 	Audio           bool
 	EmbeddedContext bool
+	ResourceLinks   bool
 }
 
-// ResolvePromptCapabilities 从 initialize 响应解析 promptCapabilities（未宣告时默认兼容 image=true）。
+// ResolvePromptCapabilities 从 initialize 响应解析 promptCapabilities（移除默认 Image:true，严格按对端声明取值）。
 func ResolvePromptCapabilities(initResult *acpkit.InitializeResult) PromptAttachmentCapabilities {
-	caps := PromptAttachmentCapabilities{Image: true}
+	var caps PromptAttachmentCapabilities
 	if initResult == nil {
 		return caps
 	}
-	pc, ok := initResult.AgentCapabilities["promptCapabilities"].(map[string]any)
-	if !ok || len(pc) == 0 {
-		return caps
-	}
-	if v, exists := pc["image"].(bool); exists {
-		caps.Image = v
-	}
-	if v, exists := pc["audio"].(bool); exists {
-		caps.Audio = v
-	}
-	if v, exists := pc["embeddedContext"].(bool); exists {
-		caps.EmbeddedContext = v
+	pc := initResult.Capabilities.Session.Prompt
+	caps.Image = pc.Image
+	caps.Audio = pc.Audio
+	caps.EmbeddedContext = pc.EmbeddedContext
+	if v, ok := pc.Meta["resourceLinks"].(bool); ok {
+		caps.ResourceLinks = v
+	} else if v, ok := pc.Meta["resource_links"].(bool); ok {
+		caps.ResourceLinks = v
 	}
 	return caps
 }
@@ -69,65 +70,67 @@ func ResolvePromptCapabilities(initResult *acpkit.InitializeResult) PromptAttach
 type SystemPromptDelivery = acpkit.SystemPromptDelivery
 
 // ResolveSystemPromptDelivery 委托 acpkit.ResolveSystemPromptDelivery 决策系统提示词递送通道。
-func ResolveSystemPromptDelivery(initResult *acpkit.InitializeResult, protocolVersion int, appendText string) SystemPromptDelivery {
-	return acpkit.ResolveSystemPromptDelivery(antigravity.DefaultDialect, initResult, protocolVersion, appendText)
+func ResolveSystemPromptDelivery(dialect acpkit.Dialect, initResult *acpkit.InitializeResult, appendText string) SystemPromptDelivery {
+	if dialect == nil {
+		dialect = antigravity.DefaultDialect
+	}
+	return acpkit.ResolveSystemPromptDelivery(dialect, initResult, appendText)
 }
 
-// ToACPHTTPMCPServers 委托 acpkit.ToHTTPMCPServers 转换宿主 MCP 配置。
-func ToACPHTTPMCPServers(servers []pluginapi.EngineMCPServer) []acpkit.HTTPMCPServer {
-	return acpkit.ToHTTPMCPServers(servers)
+// AssembleTurnPromptForPreset 委托 enginekit.AssembleTurnPrompt 组装指令、动态 SystemPromptAppend 增量与简报前缀，
+// 启用 TrackSystemPromptChanges=true 以支持 Turn 2+ 动态指令注入与清空后重进再注，仅 Antigravity 启用 /cmd 拆弹。
+func AssembleTurnPromptForPreset(
+	in enginekit.PromptAssemblyInput,
+	applyDefuse bool,
+	knownCommands []acpkit.SlashCommand,
+) enginekit.PromptAssemblyResult {
+	in.TrackSystemPromptChanges = true
+	if applyDefuse {
+		in.DefuseSlash = func(s string) string {
+			return antigravity.DefuseSlashMentions(s, knownCommands)
+		}
+	}
+	return enginekit.AssembleTurnPrompt(in)
 }
 
-// CollectMCPServerKeys 委托 acpkit.CollectMCPServerKeys 提取零凭据 MCP 标识列表。
-func CollectMCPServerKeys(servers []pluginapi.EngineMCPServer) []string {
-	return acpkit.CollectMCPServerKeys(servers)
-}
-
-// ComputeMCPServersFingerprint 委托 acpkit.ComputeMCPFingerprint 计算零凭据 MCP 指纹。
-func ComputeMCPServersFingerprint(servers []pluginapi.EngineMCPServer) string {
-	return acpkit.ComputeMCPFingerprint(servers)
-}
-
-// BuildContextPrefixText 委托 enginekit.AssembleTurnPrompt 组装指令/简报前缀（并对 /cmd 拆弹）。
+// BuildContextPrefixText 委托 AssembleTurnPromptForPreset 组装首轮指令/简报前缀（供单测与简洁场景复用）。
 func BuildContextPrefixText(
 	userText string,
 	briefing string,
 	fallbackSysPrompt string,
-	isFirstTurn bool,
+	isNewSession bool,
+	briefingAlreadyDelivered bool,
 	pendingReinject bool,
+	applyDefuse bool,
 	knownCommands []acpkit.SlashCommand,
 ) (prefix string, deliveredBriefing bool, consumedReinject bool) {
-	assembled := enginekit.AssembleTurnPrompt(enginekit.PromptAssemblyInput{
+	assembled := AssembleTurnPromptForPreset(enginekit.PromptAssemblyInput{
 		UserText:                      userText,
 		Briefing:                      briefing,
 		SystemPromptAppend:            fallbackSysPrompt,
-		IsNewSession:                  isFirstTurn,
-		BriefingAlreadyDelivered:      !isFirstTurn,
+		IsNewSession:                  isNewSession,
+		BriefingAlreadyDelivered:      briefingAlreadyDelivered,
 		PendingSystemReinject:         pendingReinject,
 		SystemPromptSupportedNatively: false,
-		DefuseSlash: func(s string) string {
-			return antigravity.DefuseSlashMentions(s, knownCommands)
-		},
-	})
+	}, applyDefuse, knownCommands)
 	return assembled.PrefixText, assembled.DeliveredBriefing, assembled.ConsumedReinject
 }
 
-// BuildPromptBlocks 构建发送给 ACP session/prompt 的完整内容块（文本 + 多模态图片）。
-func BuildPromptBlocks(
-	ctx context.Context,
-	host *pluginsdk.Host,
-	userText string,
-	prefixText string,
-	attachments []pluginapi.MediaRef,
-	supportsVision bool,
-	isUserMessage bool,
-) ([]acpkit.ContentBlock, error) {
-	return BuildPromptBlocksWithCaps(ctx, host, userText, prefixText, attachments, PromptAttachmentCapabilities{
-		Image: supportsVision,
-	}, isUserMessage)
+// PromptBuildOptions 描述构造 ACP session/prompt 内容块所需的全部方言与工作区上下文。
+type PromptBuildOptions struct {
+	Host                        *pluginsdk.Host
+	UserText                    string
+	PrefixText                  string
+	Attachments                 []pluginapi.MediaRef
+	Caps                        PromptAttachmentCapabilities
+	IsUserMessage               bool
+	ApplyAntigravityPromptRules bool
+	LinksFileMentions           bool
+	CanonicalCWD                string
+	ExtraRoots                  []string
 }
 
-// BuildPromptBlocksWithCaps 按远端 promptCapabilities 构建文本、图片、音频及内嵌文本资源块。
+// BuildPromptBlocksWithCaps 保留简洁入口供无方言测试调用。
 func BuildPromptBlocksWithCaps(
 	ctx context.Context,
 	host *pluginsdk.Host,
@@ -137,43 +140,68 @@ func BuildPromptBlocksWithCaps(
 	caps PromptAttachmentCapabilities,
 	isUserMessage bool,
 ) ([]acpkit.ContentBlock, error) {
+	return BuildPromptBlocksWithOptions(ctx, PromptBuildOptions{
+		Host:                        host,
+		UserText:                    userText,
+		PrefixText:                  prefixText,
+		Attachments:                 attachments,
+		Caps:                        caps,
+		IsUserMessage:               isUserMessage,
+		ApplyAntigravityPromptRules: true,
+	})
+}
+
+// BuildPromptBlocksWithOptions 按远端能力与方言规则构造文本、图片、音频、内嵌资源及 @path resource_link 内容块。
+// 严格修复 FileRefs 假报错：仅 att.MediaURI != "" 时才调用 media.rw/read；本地磁盘路径绝不走 media.rw/read 也不注入假失败提示。
+func BuildPromptBlocksWithOptions(ctx context.Context, opts PromptBuildOptions) ([]acpkit.ContentBlock, error) {
 	var blocks []acpkit.ContentBlock
 	var fallbackNotes []string
 	totalRawBytes := 0
+	seenLinkPaths := make(map[string]struct{}, 8)
 
-	for _, att := range attachments {
-		uri := strings.TrimSpace(att.MediaURI)
-		if uri == "" {
-			uri = strings.TrimSpace(att.URI)
+	allowedRoots := buildAllowedMentionRoots(opts.CanonicalCWD, opts.ExtraRoots)
+
+	for _, att := range opts.Attachments {
+		mediaURI := strings.TrimSpace(att.MediaURI)
+		plainURI := strings.TrimSpace(att.URI)
+		if mediaURI == "" && strings.HasPrefix(strings.ToLower(plainURI), "media://") {
+			mediaURI = plainURI
 		}
-		if uri == "" {
-			continue
-		}
-		mime := normalizeAttachmentMIME(att.MimeType)
-		if host == nil {
-			fallbackNotes = append(fallbackNotes, fmt.Sprintf("[附件 %s：媒体能力未就绪，已降级忽略]", attachmentLabel(att, uri)))
-			continue
-		}
-		if mime != "" && !isAnySupportedAttachmentMIME(mime, caps) {
-			if supportedRasterImageMimes[mime] && !caps.Image {
-				fallbackNotes = append(fallbackNotes, fmt.Sprintf("[附件 %s：当前模型不支持图像输入，已降级忽略]", attachmentLabel(att, uri)))
-			} else {
-				fallbackNotes = append(fallbackNotes, fmt.Sprintf("[附件 %s：不支持的媒体类型 %s，已忽略]", attachmentLabel(att, uri), mime))
+		if mediaURI == "" {
+			// FileRefs 本地磁盘路径：严禁调用 media.rw/read，严禁注入“[附件 xxx：读取失败]”。
+			if plainURI != "" && (opts.Caps.ResourceLinks || opts.LinksFileMentions) {
+				if link, ok := buildSafeResourceLinkFromPath(plainURI, allowedRoots, seenLinkPaths); ok {
+					blocks = append(blocks, link)
+				}
 			}
 			continue
 		}
-		rawBytes, readMime, tooLarge, err := readMediaChunked(ctx, host, uri)
+
+		mimeType := normalizeAttachmentMIME(att.MimeType)
+		if opts.Host == nil {
+			fallbackNotes = append(fallbackNotes, msgAttachMediaUnavailable(attachmentLabel(att, mediaURI)))
+			continue
+		}
+		if mimeType != "" && !isAnySupportedAttachmentMIME(mimeType, opts.Caps) {
+			if supportedRasterImageMimes[mimeType] && !opts.Caps.Image {
+				fallbackNotes = append(fallbackNotes, msgAttachImageUnsupported(attachmentLabel(att, mediaURI)))
+			} else {
+				fallbackNotes = append(fallbackNotes, msgAttachMimeUnsupported(attachmentLabel(att, mediaURI), mimeType))
+			}
+			continue
+		}
+		rawBytes, readMime, tooLarge, err := readMediaChunked(ctx, opts.Host, mediaURI)
 		if tooLarge {
-			fallbackNotes = append(fallbackNotes, fmt.Sprintf("[附件 %s：体积超过 10 MiB 上限，已跳过发送]", attachmentLabel(att, uri)))
+			fallbackNotes = append(fallbackNotes, msgAttachTooLarge(attachmentLabel(att, mediaURI)))
 			continue
 		}
 		if err != nil {
-			fallbackNotes = append(fallbackNotes, fmt.Sprintf("[附件 %s：读取失败，已安全降级忽略]", attachmentLabel(att, uri)))
+			fallbackNotes = append(fallbackNotes, msgAttachReadFailed(attachmentLabel(att, mediaURI)))
 			continue
 		}
 		actualMime := normalizeAttachmentMIME(readMime)
 		if actualMime == "" {
-			actualMime = mime
+			actualMime = mimeType
 		}
 		if sniffed := sniffRasterImageMIME(rawBytes); sniffed != "" {
 			actualMime = sniffed
@@ -181,67 +209,250 @@ func BuildPromptBlocksWithCaps(
 			actualMime = "image/gif"
 		}
 		if len(rawBytes) == 0 {
-			fallbackNotes = append(fallbackNotes, fmt.Sprintf("[附件 %s：内容为空，已跳过]", attachmentLabel(att, uri)))
+			fallbackNotes = append(fallbackNotes, msgAttachEmpty(attachmentLabel(att, mediaURI)))
 			continue
 		}
 		if totalRawBytes+len(rawBytes) > MaxTotalAttachmentBytes {
-			fallbackNotes = append(fallbackNotes, fmt.Sprintf("[附件 %s：总附件体积超出 20 MiB 帧预算，已跳过发送]", attachmentLabel(att, uri)))
+			fallbackNotes = append(fallbackNotes, msgAttachBudgetExceeded(attachmentLabel(att, mediaURI)))
 			continue
 		}
 		switch {
-		case supportedRasterImageMimes[actualMime] && caps.Image:
+		case supportedRasterImageMimes[actualMime] && opts.Caps.Image:
 			totalRawBytes += len(rawBytes)
 			blocks = append(blocks, acpkit.ContentBlock{
 				Type:     "image",
 				MimeType: actualMime,
 				Data:     base64.StdEncoding.EncodeToString(rawBytes),
 			})
-		case supportedAudioMimes[actualMime] && caps.Audio:
+		case supportedAudioMimes[actualMime] && opts.Caps.Audio:
 			totalRawBytes += len(rawBytes)
 			blocks = append(blocks, acpkit.ContentBlock{
 				Type:     "audio",
 				MimeType: actualMime,
 				Data:     base64.StdEncoding.EncodeToString(rawBytes),
 			})
-		case isSupportedTextMIME(actualMime) && caps.EmbeddedContext:
+		case isSupportedTextMIME(actualMime) && opts.Caps.EmbeddedContext:
 			decodedText, okText := decodeAttachmentText(rawBytes)
 			if len(rawBytes) > MaxAttachmentTextBytes || !okText {
-				fallbackNotes = append(fallbackNotes, fmt.Sprintf("[附件 %s：文本超出 1 MiB 或含二进制字节，已跳过内嵌]", attachmentLabel(att, uri)))
+				fallbackNotes = append(fallbackNotes, msgAttachTextInvalid(attachmentLabel(att, mediaURI)))
 				continue
 			}
 			totalRawBytes += len(rawBytes)
 			blocks = append(blocks, acpkit.ContentBlock{
 				Type: "resource",
 				Resource: &acpkit.EmbeddedResource{
-					URI:      uri,
+					URI:      mediaURI,
 					MimeType: actualMime,
 					Text:     decodedText,
 				},
 			})
 		default:
-			fallbackNotes = append(fallbackNotes, fmt.Sprintf("[附件 %s：媒体类型 %s 不在支持白名单内，已忽略]", attachmentLabel(att, uri), actualMime))
+			fallbackNotes = append(fallbackNotes, msgAttachNotWhitelisted(attachmentLabel(att, mediaURI), actualMime))
 		}
+	}
+
+	if opts.LinksFileMentions && len(allowedRoots) > 0 && strings.TrimSpace(opts.UserText) != "" {
+		mentionLinks := ExtractFileMentionResourceLinks(opts.UserText, opts.CanonicalCWD, opts.ExtraRoots, seenLinkPaths)
+		blocks = append(blocks, mentionLinks...)
 	}
 
 	var out []acpkit.ContentBlock
 	var leadParts []string
-	if prefixText != "" {
-		leadParts = append(leadParts, prefixText)
+	if opts.PrefixText != "" {
+		leadParts = append(leadParts, opts.PrefixText)
 	}
 	if len(fallbackNotes) > 0 {
 		leadParts = append(leadParts, strings.Join(fallbackNotes, "\n"))
 	}
 	if len(leadParts) > 0 {
-		leadProcessed, _ := antigravity.PreprocessPrompt(strings.Join(leadParts, "\n\n"), false, antigravity.PromptBudgetBytes)
-		if leadProcessed != "" {
-			out = append(out, acpkit.ContentBlock{Type: "text", Text: leadProcessed})
+		leadText := strings.Join(leadParts, "\n\n")
+		if opts.ApplyAntigravityPromptRules {
+			leadText, _ = antigravity.PreprocessPrompt(leadText, false, antigravity.PromptBudgetBytes)
+		}
+		if leadText != "" {
+			out = append(out, acpkit.ContentBlock{Type: "text", Text: leadText})
 		}
 	}
 	out = append(out, blocks...)
 
-	userProcessed, _ := antigravity.PreprocessPrompt(userText, isUserMessage, antigravity.PromptBudgetBytes)
+	userProcessed := opts.UserText
+	if opts.ApplyAntigravityPromptRules {
+		userProcessed, _ = antigravity.PreprocessPrompt(userProcessed, opts.IsUserMessage, antigravity.PromptBudgetBytes)
+	}
 	if userProcessed != "" || len(out) == 0 {
 		out = append(out, acpkit.ContentBlock{Type: "text", Text: userProcessed})
 	}
 	return out, nil
+}
+
+// ExtractFileMentionResourceLinks 扫描正文中的 @<path> 引用，先匹配原路径再尝试剥离末尾标点，
+// 经 EvalSymlinks 严格校验落在 canonicalCWD 或 extraRoots 边界内、为普通文件且 <= 1 MiB 后生成去重 resource_link。
+func ExtractFileMentionResourceLinks(
+	userText string,
+	canonicalCWD string,
+	extraRoots []string,
+	seen map[string]struct{},
+) []acpkit.ContentBlock {
+	allowedRoots := buildAllowedMentionRoots(canonicalCWD, extraRoots)
+	if len(allowedRoots) == 0 || strings.TrimSpace(userText) == "" {
+		return nil
+	}
+	if seen == nil {
+		seen = make(map[string]struct{}, 8)
+	}
+	baseCWD := allowedRoots[0]
+	var out []acpkit.ContentBlock
+
+	tokens := scanAtMentionTokens(userText)
+	for _, rawTok := range tokens {
+		if len(out) >= maxFileMentionLinks {
+			break
+		}
+		candidates := []string{rawTok}
+		if trimmed := trimTrailingMentionPunct(rawTok); trimmed != "" && trimmed != rawTok {
+			candidates = append(candidates, trimmed)
+		}
+		for _, cand := range candidates {
+			if cand == "" || strings.ContainsAny(cand, "\x00\r\n") {
+				continue
+			}
+			full := cand
+			if !filepath.IsAbs(full) {
+				full = filepath.Join(baseCWD, filepath.FromSlash(cand))
+			}
+			if link, ok := buildSafeResourceLinkFromPath(full, allowedRoots, seen); ok {
+				out = append(out, link)
+				break
+			}
+		}
+	}
+	return out
+}
+
+func scanAtMentionTokens(text string) []string {
+	var out []string
+	n := len(text)
+	for i := 0; i < n; i++ {
+		if text[i] != '@' {
+			continue
+		}
+		if i > 0 && !isMentionLeadBoundary(text[i-1]) {
+			continue
+		}
+		start := i + 1
+		end := start
+		for end < n && !isMentionWhitespace(text[end]) {
+			end++
+		}
+		if end > start {
+			out = append(out, text[start:end])
+		}
+		i = end
+	}
+	return out
+}
+
+func isMentionLeadBoundary(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '(' || b == '[' || b == '{' || b == '"' || b == '\'' || b == ',' || b == ';'
+}
+
+func isMentionWhitespace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+func trimTrailingMentionPunct(raw string) string {
+	return strings.TrimRight(raw, ".,;:!?)]}\"'*")
+}
+
+func buildAllowedMentionRoots(canonicalCWD string, extraRoots []string) []string {
+	var roots []string
+	addRoot := func(r string) {
+		trimmed := strings.TrimSpace(r)
+		if trimmed == "" {
+			return
+		}
+		if resolved, err := filepath.EvalSymlinks(trimmed); err == nil {
+			trimmed = resolved
+		}
+		cleaned := filepath.Clean(trimmed)
+		for _, existing := range roots {
+			if existing == cleaned {
+				return
+			}
+		}
+		roots = append(roots, cleaned)
+	}
+	addRoot(canonicalCWD)
+	for _, r := range extraRoots {
+		addRoot(r)
+	}
+	return roots
+}
+
+func buildSafeResourceLinkFromPath(rawPath string, allowedRoots []string, seen map[string]struct{}) (acpkit.ContentBlock, bool) {
+	cleaned := antigravity.NormalizeFileURIPath(strings.TrimSpace(rawPath))
+	if cleaned == "" || !filepath.IsAbs(cleaned) || len(allowedRoots) == 0 {
+		return acpkit.ContentBlock{}, false
+	}
+	realPath, err := filepath.EvalSymlinks(cleaned)
+	if err != nil {
+		return acpkit.ContentBlock{}, false
+	}
+	realPath = filepath.Clean(realPath)
+	if !isPathWithinAnyRoot(realPath, allowedRoots) {
+		return acpkit.ContentBlock{}, false
+	}
+	info, err := os.Stat(realPath)
+	if err != nil || !info.Mode().IsRegular() || info.Size() > MaxAttachmentTextBytes {
+		return acpkit.ContentBlock{}, false
+	}
+	if _, dup := seen[realPath]; dup {
+		return acpkit.ContentBlock{}, false
+	}
+	seen[realPath] = struct{}{}
+	return acpkit.ContentBlock{
+		Type:     "resource_link",
+		URI:      pathToFileURI(realPath),
+		Name:     filepath.Base(realPath),
+		MimeType: guessFileMIME(realPath),
+	}, true
+}
+
+func isPathWithinAnyRoot(target string, roots []string) bool {
+	for _, root := range roots {
+		rel, err := filepath.Rel(root, target)
+		if err != nil {
+			continue
+		}
+		if rel == "." || (!strings.HasPrefix(rel, ".."+string(filepath.Separator)) && rel != "..") {
+			return true
+		}
+	}
+	return false
+}
+
+func pathToFileURI(absPath string) string {
+	slashed := filepath.ToSlash(absPath)
+	if !strings.HasPrefix(slashed, "/") {
+		slashed = "/" + slashed
+	}
+	u := url.URL{Scheme: "file", Path: slashed}
+	return u.String()
+}
+
+func guessFileMIME(p string) string {
+	ext := strings.ToLower(filepath.Ext(p))
+	switch ext {
+	case ".go", ".ts", ".tsx", ".js", ".jsx", ".py", ".rs", ".md", ".txt", ".yaml", ".yml", ".toml", ".sh", ".sql", ".css", ".html":
+		return "text/plain"
+	case ".json":
+		return "application/json"
+	}
+	if m := mime.TypeByExtension(ext); m != "" {
+		if idx := strings.IndexByte(m, ';'); idx >= 0 {
+			m = m[:idx]
+		}
+		return strings.TrimSpace(m)
+	}
+	return "application/octet-stream"
 }

@@ -1,4 +1,4 @@
-// regression_test.go 覆盖 P0-6、P1-10 与 P2 宿主池启停、回放顺序、参数过滤与无线程通知路由修复。
+// regression_test.go 覆盖 P0-6、P1-10 与 P2 宿主池启停、早到退出重试、回放顺序、参数过滤与无线程通知路由修复。
 package host
 
 import (
@@ -10,108 +10,33 @@ import (
 	"testing"
 	"time"
 
+	"github.com/wJiaaa/plume-plugins/pkg/enginekit"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.codex/internal/protocol"
-	"github.com/wJiaaa/plume/pkg/pluginapi"
-	"github.com/wJiaaa/plume/pkg/pluginsdk"
 )
 
-// sdkLikeEarlyDrainStdio 模拟 pluginsdk.ProcessStdioClient 行为：缓冲 Spawn 后的早到事件，仅向首个 OnEvent 订阅者回放并清空。
-type sdkLikeEarlyDrainStdio struct {
-	mu          sync.Mutex
-	nextProc    int
-	earlyByProc map[string][]pluginapi.ProcessStdioEvent
-	handlers    map[string][]func(pluginapi.ProcessStdioEvent)
-	onSpawn     func(procID string) []pluginapi.ProcessStdioEvent
-	onWrite     func(procID string, data []byte)
-}
-
-func newSDKLikeStdio() *sdkLikeEarlyDrainStdio {
-	return &sdkLikeEarlyDrainStdio{
-		earlyByProc: make(map[string][]pluginapi.ProcessStdioEvent),
-		handlers:    make(map[string][]func(pluginapi.ProcessStdioEvent)),
-	}
-}
-
-func (s *sdkLikeEarlyDrainStdio) Resolve(context.Context, pluginsdk.ProcessResolveRequest) (protocol.ResolveResult, error) {
-	return protocol.ResolveResult{Found: true, Path: "/usr/bin/codex"}, nil
-}
-
-func (s *sdkLikeEarlyDrainStdio) Spawn(_ context.Context, _ pluginsdk.ProcessSpawnRequest) (pluginsdk.ProcessSpawnResult, error) {
-	s.mu.Lock()
-	s.nextProc++
-	id := "sdk-proc-" + string(rune('0'+s.nextProc))
-	var early []pluginapi.ProcessStdioEvent
-	if s.onSpawn != nil {
-		early = s.onSpawn(id)
-	}
-	if len(early) > 0 {
-		s.earlyByProc[id] = append([]pluginapi.ProcessStdioEvent(nil), early...)
-	}
-	s.mu.Unlock()
-	return pluginsdk.ProcessSpawnResult{ProcID: id, PID: 2000 + s.nextProc}, nil
-}
-
-func (s *sdkLikeEarlyDrainStdio) Write(_ context.Context, procID string, data []byte) (pluginsdk.ProcessWriteResult, error) {
-	if s.onWrite != nil {
-		s.onWrite(procID, append([]byte(nil), data...))
-	}
-	return pluginsdk.ProcessWriteResult{BytesWritten: len(data)}, nil
-}
-
-func (s *sdkLikeEarlyDrainStdio) CloseStdin(_ context.Context, procID string) error {
-	go s.emit(pluginapi.ProcessStdioEvent{ProcID: procID, Kind: "exit", ExitCode: 0})
-	return nil
-}
-
-func (s *sdkLikeEarlyDrainStdio) Kill(context.Context, string, bool) (pluginsdk.ProcessKillResult, error) {
-	return pluginsdk.ProcessKillResult{}, nil
-}
-
-func (s *sdkLikeEarlyDrainStdio) OnEvent(procID string, fn func(pluginapi.ProcessStdioEvent)) func() {
-	s.mu.Lock()
-	s.handlers[procID] = append(s.handlers[procID], fn)
-	early := s.earlyByProc[procID]
-	delete(s.earlyByProc, procID)
-	s.mu.Unlock()
-	for _, ev := range early {
-		fn(ev)
-	}
-	return func() {}
-}
-
-func (s *sdkLikeEarlyDrainStdio) emit(ev pluginapi.ProcessStdioEvent) {
-	s.mu.Lock()
-	list := append([]func(pluginapi.ProcessStdioEvent){}, s.handlers[ev.ProcID]...)
-	s.mu.Unlock()
-	for _, fn := range list {
-		fn(ev)
-	}
-}
-
-func TestStartOnceFirstSubscriberReceivesEarlySqliteExitAndDefaultTimeout(t *testing.T) {
-	stdio := newSDKLikeStdio()
+func TestStartOnceEarlySqliteExitRetryAndDefaultTimeout(t *testing.T) {
+	spawner := newMockHostSpawner()
 	var spawnCount atomic.Int32
-	stdio.onSpawn = func(procID string) []pluginapi.ProcessStdioEvent {
+	spawner.onSpawn = func(p *mockDirectProcess, _ enginekit.ProcessSpec) {
 		if spawnCount.Add(1) == 1 {
-			return []pluginapi.ProcessStdioEvent{
-				{ProcID: procID, Kind: "stderr", Text: "failed to initialize sqlite state runtime: locked"},
-				{ProcID: procID, Kind: "exit", ExitCode: 1},
-			}
+			// 模拟子进程刚启动尚未收到 initialize 即输出 sqlite 错误并退出。
+			go func() {
+				p.emitStderr("failed to initialize sqlite state runtime: locked")
+				p.finish(mockExitError{code: 1})
+			}()
 		}
-		return nil
 	}
-	stdio.onWrite = func(procID string, data []byte) {
+	spawner.onWrite = func(p *mockDirectProcess, data []byte) {
 		var frame map[string]any
 		if json.Unmarshal(data, &frame) != nil {
 			return
 		}
 		if frame["method"] == protocol.MethodInitialize {
-			raw, _ := json.Marshal(map[string]any{"id": frame["id"], "result": map[string]any{"userAgent": "codex/0.174.0"}})
-			go stdio.emit(pluginapi.ProcessStdioEvent{ProcID: procID, Kind: "stdout", Text: string(raw) + "\n"})
+			go p.emitJSON(map[string]any{"id": frame["id"], "result": map[string]any{"userAgent": "codex/0.174.0"}})
 		}
 	}
 
-	h := New(Options{ProcessStdio: stdio, DisableIdleTimeout: true})
+	h := New(Options{Spawn: spawner.Spawn, DisableIdleTimeout: true})
 	defer h.Shutdown("done")
 
 	if h.requestTimeout != defaultRequestTimeout {
@@ -119,7 +44,7 @@ func TestStartOnceFirstSubscriberReceivesEarlySqliteExitAndDefaultTimeout(t *tes
 	}
 	resp, err := h.EnsureStarted(context.Background(), "0.174.0")
 	if err != nil {
-		t.Fatalf("expected sqlite retry to succeed after early drain, got err: %v", err)
+		t.Fatalf("expected sqlite retry to succeed after early exit, got err: %v", err)
 	}
 	if resp.UserAgent != "codex/0.174.0" || spawnCount.Load() != 2 {
 		t.Fatalf("unexpected startup result: resp=%+v spawns=%d", resp, spawnCount.Load())
@@ -127,7 +52,7 @@ func TestStartOnceFirstSubscriberReceivesEarlySqliteExitAndDefaultTimeout(t *tes
 }
 
 func TestSubscribeThreadReplayOrderingAndThreadlessPlanRouting(t *testing.T) {
-	h := New(Options{ProcessStdio: newMockHostStdio(), DisableIdleTimeout: true})
+	h := New(Options{Spawn: newMockHostSpawner().Spawn, DisableIdleTimeout: true})
 	defer h.Shutdown("done")
 
 	// 1. 先缓冲两条早到通知。

@@ -8,9 +8,6 @@ import (
 	"fmt"
 	"os"
 	"strings"
-
-	"github.com/wJiaaa/plume-plugins/pkg/enginekit"
-	"github.com/wJiaaa/plume/pkg/pluginapi"
 )
 
 // Pi RPC 命令类型常量（对齐 @earendil-works/pi-coding-agent v1.8.0 rpc-types.ts）。
@@ -91,14 +88,6 @@ const (
 	UIMethodSetEditorText = "set_editor_text"
 )
 
-// ProcessStdio 复用 enginekit.StdioBridge 抽象受控子进程管道能力。
-type ProcessStdio = enginekit.StdioBridge
-
-// AnyEventProcessStdio 表示支持订阅全量 process.stdio_event 的扩展接口。
-type AnyEventProcessStdio interface {
-	OnAnyEvent(fn func(pluginapi.ProcessStdioEvent)) func()
-}
-
 // Logger 定义插件结构化日志最小接口。
 type Logger interface {
 	Debug(msg string, kv ...any)
@@ -142,20 +131,16 @@ func (l stderrLogger) Error(msg string, kv ...any) { l.log("ERROR", msg, kv...) 
 type PluginSettings struct {
 	OverridePath       string   `json:"overridePath,omitempty"`
 	DefaultThinking    string   `json:"defaultThinking,omitempty"`
-	SandboxMode        string   `json:"sandboxMode,omitempty"`
 	ProjectTrust       string   `json:"projectTrust,omitempty"`
-	EnableBridge       bool     `json:"enableBridge"`
 	LoadUserExtensions bool     `json:"loadUserExtensions"`
 	ExtraArgs          []string `json:"extraArgs,omitempty"`
 }
 
-// DefaultPluginSettings 返回推荐的默认插件设置（工作区写沙箱 + 禁用未授权项目脚本 + 启用 Plume 桥接扩展 + 加载用户全局扩展）。
+// DefaultPluginSettings 返回推荐的默认插件设置（禁用未授权项目脚本 + 强制加载内置桥接 + 加载用户全局扩展）。
 func DefaultPluginSettings() PluginSettings {
 	return PluginSettings{
 		DefaultThinking:    "auto",
-		SandboxMode:        "workspace-write",
 		ProjectTrust:       "no-approve",
-		EnableBridge:       true,
 		LoadUserExtensions: true,
 	}
 }

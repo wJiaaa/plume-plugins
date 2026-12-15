@@ -1,17 +1,20 @@
 package app_test
 
 import (
-	"bytes"
+	"bufio"
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/wJiaaa/plume-plugins/pkg/enginekit"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/app"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/ui"
 	"github.com/wJiaaa/plume/pkg/pluginapi"
@@ -20,51 +23,106 @@ import (
 	"github.com/wJiaaa/plume/pkg/uischema"
 )
 
-type mockProcState struct {
-	id         string
-	args       []string
-	tempDir    bool
-	buf        bytes.Buffer
-	pendingReq map[any]chan map[string]any
+type fakeDirectProc struct {
+	stdinR, stdinW *io.PipeReader
+	inW            *io.PipeWriter
+	outR           *io.PipeReader
+	outW           *io.PipeWriter
+	errR           *io.PipeReader
+	errW           *io.PipeWriter
+	cwd            string
+	pid            int
+	isolated       bool
+	writeMu        sync.Mutex
+	mu             sync.Mutex
+	pendingReq     map[any]chan map[string]any
+	waitCh         chan error
+	once           sync.Once
+}
+
+func newDirectOutputProc(stdout string) *fakeDirectProc {
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	errR, errW := io.Pipe()
+	p := &fakeDirectProc{stdinR: inR, inW: inW, outR: outR, outW: outW, errR: errR, errW: errW, cwd: "/tmp/iso", pid: 100, waitCh: make(chan error, 1)}
+	go func() {
+		_, _ = outW.Write([]byte(stdout))
+		_ = outW.Close()
+		_ = errW.Close()
+		p.finish(nil)
+	}()
+	return p
+}
+
+func (p *fakeDirectProc) finish(err error) {
+	p.once.Do(func() {
+		_ = p.outW.Close()
+		_ = p.errW.Close()
+		p.waitCh <- err
+		close(p.waitCh)
+	})
+}
+func (p *fakeDirectProc) emit(msg any) {
+	raw, _ := json.Marshal(msg)
+	p.writeMu.Lock()
+	_, _ = p.outW.Write(append(raw, '\n'))
+	p.writeMu.Unlock()
+}
+func (p *fakeDirectProc) Stdin() io.WriteCloser         { return p.inW }
+func (p *fakeDirectProc) Stdout() io.ReadCloser         { return p.outR }
+func (p *fakeDirectProc) Stderr() io.ReadCloser         { return p.errR }
+func (p *fakeDirectProc) PID() int                      { return p.pid }
+func (p *fakeDirectProc) ResolvedCWD() string           { return p.cwd }
+func (p *fakeDirectProc) TempDir() string               { return p.cwd }
+func (p *fakeDirectProc) Wait() error                   { return <-p.waitCh }
+func (p *fakeDirectProc) CloseStdin() error             { return p.inW.Close() }
+func (p *fakeDirectProc) Terminate(time.Duration) error { return p.Kill() }
+func (p *fakeDirectProc) Kill() error {
+	_ = p.stdinR.Close()
+	p.finish(errors.New("killed"))
+	return nil
 }
 
 type fakeAgyHarness struct {
 	mu                sync.Mutex
-	h                 *plugintest.Harness
 	seq               int
-	procs             map[string]*mockProcState
-	seenMethods       []string
-	lastSessionNew    map[string]any
+	procs             []*fakeDirectProc
 	lastPromptBlocks  []map[string]any
 	lastElicitation   map[string]any
+	lastPermOutcome   map[string]any
 	cancelReceived    chan string
 	cancelPromptReady chan struct{}
 	steerReceived     chan string
 	cancelPromptID    any
-	cancelProcID      string
+	cancelProc        *fakeDirectProc
 	approvalsCount    atomic.Int32
-	askHumanReqs      []pluginsdk.AskHumanRequest
+	denyApprove       atomic.Bool
 	verPromptCount    atomic.Int32
 	usageSubcmdCount  atomic.Int32
 }
 
 func newFakeAgyHarness(t *testing.T, wsDir string) (*fakeAgyHarness, *plugintest.Harness, *app.Plugin) {
 	t.Helper()
+	fake := &fakeAgyHarness{
+		cancelReceived:    make(chan string, 4),
+		cancelPromptReady: make(chan struct{}, 1),
+		steerReceived:     make(chan string, 4),
+	}
 	srv, plugin, err := app.NewServer(app.Options{
 		CommandsWait: 120 * time.Millisecond,
 		UsageWait:    30 * time.Millisecond,
 		TitleTimeout: 5 * time.Second,
 		UsageTimeout: 5 * time.Second,
+		Resolve: func(_ context.Context, spec enginekit.ResolveBinarySpec) (enginekit.ResolveResult, error) {
+			if spec.Binary == "agy" {
+				return enginekit.ResolveResult{Found: true, Path: "/usr/local/bin/agy", Fingerprint: "fp-e2e-1", Platform: "darwin"}, nil
+			}
+			return enginekit.ResolveResult{Found: false, Platform: "darwin"}, nil
+		},
+		Spawn: fake.spawnDirect,
 	})
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)
-	}
-
-	fake := &fakeAgyHarness{
-		procs:             make(map[string]*mockProcState),
-		cancelReceived:    make(chan string, 4),
-		cancelPromptReady: make(chan struct{}, 1),
-		steerReceived:     make(chan string, 4),
 	}
 
 	h := plugintest.New(t, srv,
@@ -72,183 +130,115 @@ func newFakeAgyHarness(t *testing.T, wsDir string) (*fakeAgyHarness, *plugintest
 		plugintest.WithCWD(wsDir),
 		plugintest.WithSessionID("sess-e2e"),
 		plugintest.WithTimeout(10*time.Second),
-		plugintest.WithProcessStdioHandler(fake.handleProcessStdio),
-		plugintest.WithCapabilityHandler(pluginapi.CapMediaRW, func(_ context.Context, req pluginapi.CapabilityRequest) (pluginapi.CapabilityResult, error) {
+		plugintest.WithCapabilityHandler(pluginapi.CapMediaRW, func(_ context.Context, _ pluginapi.CapabilityRequest) (pluginapi.CapabilityResult, error) {
+			pngBytes := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0x00, 0x01}
 			data, _ := json.Marshal(pluginsdk.MediaObject{
-				URI:        "media://sess-e2e/img.png",
-				MimeType:   "image/png",
-				DataBase64: base64.StdEncoding.EncodeToString([]byte("fakepng")),
-				Size:       7,
+				URI: "media://sess-e2e/img.png", MimeType: "image/png",
+				DataBase64: base64.StdEncoding.EncodeToString(pngBytes), Size: int64(len(pngBytes)),
 			})
 			return pluginapi.CapabilityResult{Data: data}, nil
 		}),
 		plugintest.WithApproveHandler(func(_ context.Context, _ pluginsdk.ApproveRequest) (pluginsdk.ApproveResult, error) {
 			fake.approvalsCount.Add(1)
-			return pluginsdk.ApproveResult{Approved: true}, nil
+			if fake.denyApprove.Load() {
+				return pluginsdk.ApproveResult{Decision: pluginapi.ApproveDecisionDenied}, nil
+			}
+			return pluginsdk.ApproveResult{Decision: pluginapi.ApproveDecisionAllowOnce}, nil
 		}),
 		plugintest.WithAskHumanHandler(func(_ context.Context, req pluginsdk.AskHumanRequest) (pluginsdk.AskHumanResult, error) {
-			fake.mu.Lock()
-			fake.askHumanReqs = append(fake.askHumanReqs, req)
-			fake.mu.Unlock()
 			if req.ActionURL != "" {
 				return pluginsdk.AskHumanResult{Answered: true, Answer: "我已完成浏览器验证，继续任务"}, nil
 			}
 			return pluginsdk.AskHumanResult{Answered: true, Answer: "自定义答案X"}, nil
 		}),
 	)
-	fake.h = h
 	t.Cleanup(func() { plugin.DisposeAll() })
 	return fake, h, plugin
 }
 
-func (f *fakeAgyHarness) emitStdout(procID string, msg any) {
-	raw, _ := json.Marshal(msg)
-	raw = append(raw, '\n')
-	_ = f.h.EmitProcessStdioEvent(pluginapi.ProcessStdioEvent{
-		ProcID:     procID,
-		Kind:       "stdout",
-		DataBase64: base64.StdEncoding.EncodeToString(raw),
-	})
-}
-
-func (f *fakeAgyHarness) handleProcessStdio(_ context.Context, action string, raw json.RawMessage) (json.RawMessage, error) {
-	switch action {
-	case "resolve":
-		return json.Marshal(map[string]any{
-			"found":         true,
-			"path":          "/usr/local/bin/agy",
-			"fingerprint":   "fp-e2e-1",
-			"platform":      "darwin",
-			"protectedDirs": []string{"/protected/host"},
-		})
-	case "spawn":
-		var req pluginsdk.ProcessSpawnRequest
-		_ = json.Unmarshal(raw, &req)
-		f.mu.Lock()
-		f.seq++
-		pid := fmt.Sprintf("proc-%d", f.seq)
-		isIsolated := req.TempDir
-		for _, a := range req.Args {
-			if a == "--gemini-dir" {
-				isIsolated = true
-				break
-			}
-		}
-		st := &mockProcState{id: pid, args: req.Args, tempDir: isIsolated, pendingReq: make(map[any]chan map[string]any)}
-		f.procs[pid] = st
-		f.mu.Unlock()
-
-		// --version 或配额查询子进程直接输出结果并退出。
-		if len(req.Args) == 1 && req.Args[0] == "--version" {
-			go func() {
-				_ = f.h.EmitProcessStdioEvent(pluginapi.ProcessStdioEvent{ProcID: pid, Kind: "stdout", DataBase64: base64.StdEncoding.EncodeToString([]byte("agy 1.6.1\n"))})
-				_ = f.h.EmitProcessStdioEvent(pluginapi.ProcessStdioEvent{ProcID: pid, Kind: "exit", ExitCode: 0})
-			}()
-		} else if len(req.Args) >= 2 && req.Args[0] == "usage" && req.Args[1] == "--json" {
-			f.usageSubcmdCount.Add(1)
-			go func() {
-				usageJSON := `{"num_turns":0,"command":{"data":{"groups":[{"label":"Gemini","buckets":[{"label":"5 小时配额","remainingFraction":0.82,"windowHours":5},{"label":"每周配额","remainingFraction":0.64,"windowHours":168}]}]}}}`
-				_ = f.h.EmitProcessStdioEvent(pluginapi.ProcessStdioEvent{ProcID: pid, Kind: "stdout", DataBase64: base64.StdEncoding.EncodeToString([]byte(usageJSON))})
-				_ = f.h.EmitProcessStdioEvent(pluginapi.ProcessStdioEvent{ProcID: pid, Kind: "exit", ExitCode: 0})
-			}()
-		}
-		return json.Marshal(pluginsdk.ProcessSpawnResult{ProcID: pid, PID: 2000 + f.seq, ResolvedCWD: "/tmp/iso"})
-
-	case "write":
-		var req struct {
-			ProcID     string `json:"procId"`
-			DataBase64 string `json:"dataBase64"`
-		}
-		_ = json.Unmarshal(raw, &req)
-		chunk, _ := base64.StdEncoding.DecodeString(req.DataBase64)
-		f.mu.Lock()
-		st := f.procs[req.ProcID]
-		if st == nil {
-			f.mu.Unlock()
-			return json.Marshal(pluginsdk.ProcessWriteResult{BytesWritten: len(chunk)})
-		}
-		st.buf.Write(chunk)
-		var lines [][]byte
-		for {
-			idx := bytes.IndexByte(st.buf.Bytes(), '\n')
-			if idx < 0 {
-				break
-			}
-			lines = append(lines, append([]byte(nil), st.buf.Bytes()[:idx]...))
-			st.buf.Next(idx + 1)
-		}
-		f.mu.Unlock()
-		for _, line := range lines {
-			go f.handleACPFrame(st, line)
-		}
-		return json.Marshal(pluginsdk.ProcessWriteResult{BytesWritten: len(chunk)})
-
-	case "kill":
-		var req struct {
-			ProcID string `json:"procId"`
-		}
-		_ = json.Unmarshal(raw, &req)
-		go func() {
-			_ = f.h.EmitProcessStdioEvent(pluginapi.ProcessStdioEvent{ProcID: req.ProcID, Kind: "exit", ExitCode: 0})
-		}()
-		return json.Marshal(pluginsdk.ProcessKillResult{OK: true, Exited: true})
-
-	default:
-		return json.RawMessage(`{}`), nil
+func (f *fakeAgyHarness) spawnDirect(_ context.Context, spec enginekit.ProcessSpec) (enginekit.Process, error) {
+	if len(spec.Args) == 1 && spec.Args[0] == "--version" {
+		return newDirectOutputProc("agy 1.6.1\n"), nil
 	}
+	if len(spec.Args) >= 2 && spec.Args[0] == "usage" && spec.Args[1] == "--json" {
+		f.usageSubcmdCount.Add(1)
+		return newDirectOutputProc(`{"num_turns":0,"command":{"data":{"groups":[{"label":"Gemini","buckets":[{"label":"5 小时配额","remainingFraction":0.82,"windowHours":5}]}]}}}`), nil
+	}
+	isIso := spec.IsolatedTempDir
+	for _, a := range spec.Args {
+		if a == "--gemini-dir" {
+			isIso = true
+		}
+	}
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	errR, errW := io.Pipe()
+	cwd := spec.CWD
+	if cwd == "" {
+		cwd = "/tmp/iso"
+	}
+	f.mu.Lock()
+	f.seq++
+	proc := &fakeDirectProc{
+		stdinR: inR, inW: inW, outR: outR, outW: outW, errR: errR, errW: errW,
+		cwd: cwd, pid: 2000 + f.seq, isolated: isIso,
+		pendingReq: make(map[any]chan map[string]any), waitCh: make(chan error, 1),
+	}
+	f.procs = append(f.procs, proc)
+	f.mu.Unlock()
+	go func() {
+		sc := bufio.NewScanner(inR)
+		sc.Buffer(make([]byte, 4096), 4*1024*1024)
+		for sc.Scan() {
+			line := append([]byte(nil), sc.Bytes()...)
+			go f.handleACPFrame(proc, line)
+		}
+		proc.finish(nil)
+	}()
+	return proc, nil
 }
 
-func (f *fakeAgyHarness) handleACPFrame(st *mockProcState, line []byte) {
+func (f *fakeAgyHarness) handleACPFrame(st *fakeDirectProc, line []byte) {
 	var msg map[string]any
 	if json.Unmarshal(line, &msg) != nil {
 		return
 	}
 	method, _ := msg["method"].(string)
 	if method == "" {
-		// 来自插件的对入站请求的响应（permission / elicitation）。
-		f.mu.Lock()
+		st.mu.Lock()
 		ch := st.pendingReq[msg["id"]]
 		delete(st.pendingReq, msg["id"])
-		f.mu.Unlock()
+		st.mu.Unlock()
 		if ch != nil {
 			ch <- msg
 		}
 		return
 	}
-	f.mu.Lock()
-	f.seenMethods = append(f.seenMethods, method)
-	f.mu.Unlock()
-
 	id := msg["id"]
 	params, _ := msg["params"].(map[string]any)
 	switch method {
 	case "initialize":
-		f.emitStdout(st.id, map[string]any{
-			"jsonrpc": "2.0",
-			"id":      id,
+		st.emit(map[string]any{
+			"jsonrpc": "2.0", "id": id,
 			"result": map[string]any{
 				"protocolVersion": 1,
+				"agentCapabilities": map[string]any{
+					"promptCapabilities": map[string]any{"image": true, "embeddedContext": true},
+				},
 				"_meta": map[string]any{
 					"antigravity": map[string]any{
-						"capabilities": map[string]any{
-							"systemPrompt": map[string]any{"append": true},
-						},
+						"capabilities": map[string]any{"systemPrompt": map[string]any{"append": true}},
 					},
 				},
 			},
 		})
-
 	case "session/new":
-		f.mu.Lock()
-		f.lastSessionNew = params
-		f.mu.Unlock()
 		sessID := "native-sess-1"
-		if st.tempDir {
+		if st.isolated {
 			sessID = "temp-sess-1"
 		}
-		f.emitStdout(st.id, map[string]any{
-			"jsonrpc": "2.0",
-			"id":      id,
+		st.emit(map[string]any{
+			"jsonrpc": "2.0", "id": id,
 			"result": map[string]any{
 				"sessionId": sessID,
 				"modes": map[string]any{
@@ -256,29 +246,16 @@ func (f *fakeAgyHarness) handleACPFrame(st *mockProcState, line []byte) {
 					"availableModes": []any{map[string]any{"id": "default"}, map[string]any{"id": "plan"}},
 				},
 				"configOptions": []any{
-					map[string]any{
-						"id": "mode", "category": "mode", "currentValue": "default",
-						"options": []any{map[string]any{"value": "default"}, map[string]any{"value": "plan"}},
-					},
-					map[string]any{
-						"id": "model", "category": "model", "currentValue": "gemini-2.5-pro",
-						"options": []any{
-							map[string]any{"value": "gemini-2.5-pro", "name": "Gemini 2.5 Pro"},
-							map[string]any{"value": "claude-sonnet", "name": "Claude Sonnet"},
-						},
-					},
-					map[string]any{
-						"id": "thought_level", "category": "thought_level", "currentValue": "medium",
-						"options": []any{map[string]any{"value": "low"}, map[string]any{"value": "medium"}, map[string]any{"value": "high"}},
-					},
+					map[string]any{"id": "mode", "category": "mode", "currentValue": "default", "options": []any{map[string]any{"value": "default"}, map[string]any{"value": "plan"}}},
+					map[string]any{"id": "model", "category": "model", "currentValue": "gemini-2.5-pro", "options": []any{
+						map[string]any{"value": "gemini-2.5-pro", "name": "Gemini 2.5 Pro"},
+						map[string]any{"value": "claude-sonnet", "name": "Claude Sonnet"},
+					}},
 				},
 			},
 		})
-		f.emitStdout(st.id, map[string]any{
-			"jsonrpc": "2.0", "method": "session/update",
-			"params": map[string]any{"sessionId": sessID, "update": map[string]any{"sessionUpdate": "usage_update", "used": 10, "size": 500000}},
-		})
-		f.emitStdout(st.id, map[string]any{
+		st.emit(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{"sessionId": sessID, "update": map[string]any{"sessionUpdate": "usage_update", "used": 10, "size": 500000}}})
+		st.emit(map[string]any{
 			"jsonrpc": "2.0", "method": "session/update",
 			"params": map[string]any{
 				"sessionId": sessID,
@@ -292,49 +269,31 @@ func (f *fakeAgyHarness) handleACPFrame(st *mockProcState, line []byte) {
 				},
 			},
 		})
-
 	case "session/resume":
-		sid, _ := params["sessionId"].(string)
-		f.emitStdout(st.id, map[string]any{
-			"jsonrpc": "2.0", "id": id,
-			"result": map[string]any{"sessionId": sid},
-		})
-
+		st.emit(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"sessionId": params["sessionId"]}})
 	case "session/set_mode", "session/set_config_option":
-		f.emitStdout(st.id, map[string]any{
-			"jsonrpc": "2.0", "id": id,
-			"result": map[string]any{
-				"configOptions": []any{
-					map[string]any{
-						"id": "thought_level", "category": "thought_level", "currentValue": "high",
-						"options": []any{map[string]any{"value": "low"}, map[string]any{"value": "high"}},
-					},
-				},
-			},
-		})
-
+		st.emit(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"configOptions": []any{}}})
 	case "session/cancel":
 		sid, _ := params["sessionId"].(string)
 		f.cancelReceived <- sid
 		f.mu.Lock()
-		cid, cproc := f.cancelPromptID, f.cancelProcID
+		cid, cproc := f.cancelPromptID, f.cancelProc
 		f.cancelPromptID = nil
 		f.mu.Unlock()
-		if cid != nil && cproc == st.id {
-			f.emitStdout(st.id, map[string]any{"jsonrpc": "2.0", "id": cid, "result": map[string]any{"stopReason": "cancelled"}})
+		if cid != nil && cproc == st {
+			st.emit(map[string]any{"jsonrpc": "2.0", "id": cid, "result": map[string]any{"stopReason": "cancelled"}})
 		}
-
 	case "session/prompt":
 		f.handleMockPrompt(st, id, params)
 	}
 }
 
-func (f *fakeAgyHarness) callClient(st *mockProcState, reqID, method string, params any) map[string]any {
+func (f *fakeAgyHarness) callClient(st *fakeDirectProc, reqID, method string, params any) map[string]any {
 	ch := make(chan map[string]any, 1)
-	f.mu.Lock()
+	st.mu.Lock()
 	st.pendingReq[reqID] = ch
-	f.mu.Unlock()
-	f.emitStdout(st.id, map[string]any{"jsonrpc": "2.0", "id": reqID, "method": method, "params": params})
+	st.mu.Unlock()
+	st.emit(map[string]any{"jsonrpc": "2.0", "id": reqID, "method": method, "params": params})
 	select {
 	case resp := <-ch:
 		return resp
@@ -343,7 +302,7 @@ func (f *fakeAgyHarness) callClient(st *mockProcState, reqID, method string, par
 	}
 }
 
-func (f *fakeAgyHarness) handleMockPrompt(st *mockProcState, id any, params map[string]any) {
+func (f *fakeAgyHarness) handleMockPrompt(st *fakeDirectProc, id any, params map[string]any) {
 	sid, _ := params["sessionId"].(string)
 	rawBlocks, _ := params["prompt"].([]any)
 	var blocks []map[string]any
@@ -361,51 +320,41 @@ func (f *fakeAgyHarness) handleMockPrompt(st *mockProcState, id any, params map[
 	f.mu.Unlock()
 
 	switch {
-	case st.tempDir:
-		// 隔离标题生成模式。
-		f.emitStdout(st.id, map[string]any{
-			"jsonrpc": "2.0", "method": "session/update",
-			"params": map[string]any{"sessionId": sid, "update": map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]any{"text": "标题：「沙箱隔离标题」"}}},
-		})
-		f.emitStdout(st.id, map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"stopReason": "end_turn"}})
-
+	case st.isolated:
+		st.emit(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{"sessionId": sid, "update": map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]any{"text": "标题：「隔离标题」"}}}})
+		st.emit(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"stopReason": "end_turn"}})
 	case strings.Contains(text, "FULL_FLOW"):
-		f.emitStdout(st.id, map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{"sessionId": sid, "update": map[string]any{"sessionUpdate": "agent_thought_chunk", "content": map[string]any{"text": "思考中"}}}})
-		f.emitStdout(st.id, map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{"sessionId": sid, "update": map[string]any{"sessionUpdate": "session_info_update", "title": "被动标题"}}})
-		// 1) edit_file + PascalCase + diff
-		f.emitStdout(st.id, map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{"sessionId": sid, "update": map[string]any{
+		st.emit(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{"sessionId": sid, "update": map[string]any{"sessionUpdate": "agent_thought_chunk", "content": map[string]any{"text": "思考中"}}}})
+		st.emit(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{"sessionId": sid, "update": map[string]any{"sessionUpdate": "session_info_update", "title": "被动标题"}}})
+		st.emit(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{"sessionId": sid, "update": map[string]any{
 			"sessionUpdate": "tool_call", "toolCallId": "edit-1", "toolName": "edit_file", "kind": "edit", "status": "completed",
 			"rawInput": map[string]any{"Path": "a.go", "Target": "old", "Replacement": "new"},
 			"content":  []any{map[string]any{"type": "diff", "path": "a.go", "oldText": "old", "newText": "new"}},
 		}}})
-		// 2) location-only read_file
-		f.emitStdout(st.id, map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{"sessionId": sid, "update": map[string]any{
+		st.emit(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{"sessionId": sid, "update": map[string]any{
 			"sessionUpdate": "tool_call", "toolCallId": "loc-only-1", "toolName": "read_file", "kind": "read", "status": "in_progress",
 			"locations": []any{map[string]any{"path": "README.md"}},
 		}}})
-		f.emitStdout(st.id, map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{"sessionId": sid, "update": map[string]any{
+		st.emit(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{"sessionId": sid, "update": map[string]any{
 			"sessionUpdate": "tool_call_update", "toolCallId": "loc-only-1", "status": "completed", "rawOutput": "ok",
 		}}})
-		// 3) relayed subagent tool + child_update
-		f.emitStdout(st.id, map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{"sessionId": sid, "update": map[string]any{
+		st.emit(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{"sessionId": sid, "update": map[string]any{
 			"sessionUpdate": "tool_call", "toolCallId": "11111111-2222-3333-4444-555555555555:call-1", "toolName": "read_file", "status": "completed",
 			"locations": []any{map[string]any{"path": "child.txt"}},
 		}}})
-		f.emitStdout(st.id, map[string]any{"jsonrpc": "2.0", "method": "antigravity/session/child_update", "params": map[string]any{
+		st.emit(map[string]any{"jsonrpc": "2.0", "method": "antigravity/session/child_update", "params": map[string]any{
 			"rootSessionId": sid, "childSessionId": "11111111-2222-3333-4444-555555555555", "status": "completed", "summary": "已完成",
 		}})
-		// 4) .env 触发审批
 		_ = f.callClient(st, "perm-env", "session/request_permission", map[string]any{
 			"sessionId": sid,
 			"toolCall":  map[string]any{"toolCallId": "env-1", "kind": "read", "locations": []any{map[string]any{"path": ".env"}}},
 			"options":   []any{map[string]any{"optionId": "allow-once", "name": "允许", "kind": "allow_once"}},
 		})
-		// 5) elicitation q1 + q1_other
 		elResp := f.callClient(st, "el-1", "elicitation/create", map[string]any{
 			"sessionId": sid,
 			"requestedSchema": map[string]any{
 				"properties": map[string]any{
-					"q1":       map[string]any{"title": "选型", "enum": []any{"选项A"}},
+					"q1":       map[string]any{"type": "string", "title": "选型", "enum": []any{"选项A"}},
 					"q1_other": map[string]any{"type": "string"},
 				},
 			},
@@ -413,49 +362,47 @@ func (f *fakeAgyHarness) handleMockPrompt(st *mockProcState, id any, params map[
 		f.mu.Lock()
 		f.lastElicitation = elResp
 		f.mu.Unlock()
-		f.emitStdout(st.id, map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{"sessionId": sid, "update": map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]any{"text": "主流程完成"}}}})
-		f.emitStdout(st.id, map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"stopReason": "end_turn"}})
-
-	case strings.Contains(text, "READONLY_TEST"):
-		_ = f.callClient(st, "perm-ro", "session/request_permission", map[string]any{
+		st.emit(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{"sessionId": sid, "update": map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]any{"text": "主流程完成"}}}})
+		st.emit(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"stopReason": "end_turn"}})
+	case strings.Contains(text, "DENY_PERM"):
+		resp := f.callClient(st, "perm-ro", "session/request_permission", map[string]any{
 			"sessionId": sid,
 			"toolCall":  map[string]any{"toolCallId": "edit-ro", "kind": "edit", "locations": []any{map[string]any{"path": "a.go"}}},
-			"options":   []any{map[string]any{"optionId": "allow-once", "name": "允许", "kind": "allow_once"}},
+			"options": []any{
+				map[string]any{"optionId": "allow-once", "name": "允许", "kind": "allow_once"},
+				map[string]any{"optionId": "reject-once", "name": "拒绝", "kind": "reject_once"},
+			},
 		})
-		f.emitStdout(st.id, map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"stopReason": "end_turn"}})
-
+		f.mu.Lock()
+		f.lastPermOutcome = resp
+		f.mu.Unlock()
+		st.emit(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"stopReason": "end_turn"}})
 	case strings.HasPrefix(text, "/compact"):
-		f.emitStdout(st.id, map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{"sessionId": sid, "update": map[string]any{"sessionUpdate": "usage_update", "used": 99999, "size": 500000, "compactionUsageIsStale": true}}})
-		f.emitStdout(st.id, map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{"sessionId": sid, "update": map[string]any{"sessionUpdate": "usage_update", "used": 1200, "size": 500000}}})
-		f.emitStdout(st.id, map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"stopReason": "end_turn"}})
-
+		st.emit(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{"sessionId": sid, "update": map[string]any{"sessionUpdate": "usage_update", "used": 99999, "size": 500000, "compactionUsageIsStale": true}}})
+		st.emit(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{"sessionId": sid, "update": map[string]any{"sessionUpdate": "usage_update", "used": 1200, "size": 500000}}})
+		st.emit(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"stopReason": "end_turn"}})
 	case strings.Contains(text, "TRIGGER_3501"):
 		f.verPromptCount.Add(1)
 		errMsg := `Verification required (#3501): {"validation_url":"https://accounts.google.com/signin/continue?plt=TOK1\u0026continue=https%3A%2F%2Fdevelopers.google.com%2Fgemini-code-assist%2Fauth%2Fauth_success_gemini"}`
-		f.emitStdout(st.id, map[string]any{"jsonrpc": "2.0", "id": id, "error": map[string]any{"code": -32000, "message": errMsg}})
-
+		st.emit(map[string]any{"jsonrpc": "2.0", "id": id, "error": map[string]any{"code": -32000, "message": errMsg}})
 	case strings.Contains(text, "Account verification succeeded"):
 		f.verPromptCount.Add(1)
-		f.emitStdout(st.id, map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{"sessionId": sid, "update": map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]any{"text": "验证后继续完成"}}}})
-		f.emitStdout(st.id, map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"stopReason": "end_turn"}})
-
+		st.emit(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{"sessionId": sid, "update": map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]any{"text": "验证后继续完成"}}}})
+		st.emit(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"stopReason": "end_turn"}})
 	case strings.Contains(text, "WAIT_CANCEL"):
 		f.mu.Lock()
-		f.cancelPromptID = id
-		f.cancelProcID = st.id
+		f.cancelPromptID, f.cancelProc = id, st
 		f.mu.Unlock()
 		select {
 		case f.cancelPromptReady <- struct{}{}:
 		default:
 		}
-		f.emitStdout(st.id, map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{"sessionId": sid, "update": map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]any{"text": "waiting"}}}})
-
+		st.emit(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{"sessionId": sid, "update": map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]any{"text": "waiting"}}}})
 	case strings.Contains(text, "STEER_MSG"):
 		f.steerReceived <- text
-		f.emitStdout(st.id, map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"stopReason": "end_turn"}})
-
+		st.emit(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"stopReason": "end_turn"}})
 	default:
-		f.emitStdout(st.id, map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"stopReason": "end_turn"}})
+		st.emit(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"stopReason": "end_turn"}})
 	}
 }
 
@@ -469,22 +416,18 @@ func TestPluginEndToEndEngineAndNativeUI(t *testing.T) {
 		t.Fatalf("ListEngineModels failed: err=%v resp=%+v", err, modelsResp)
 	}
 
-	// 2. Turn 1 完整流式、工具、Diff、子代理聚合、.env 审批、q1_other 征询、多模态、systemPromptAppend、briefing 拆弹、MCP 零令牌持久化。
+	// 2. Turn 1 完整流式、工具、Diff、子代理聚合、宿主审批桥、q1_other 征询、多模态、briefing 拆弹、MCP 零令牌持久化。
 	res1, evs1, err := h.RunEngineTurn(pluginapi.EngineTurnRequest{
-		EngineID:           "antigravity",
-		ModelID:            "gemini-2.5-pro",
-		Text:               "FULL_FLOW",
-		PermissionMode:     "auto",
-		SystemPromptAppend: "custom system rule",
-		Briefing:           "/logout\n上下文摘要",
-		Attachments:        []pluginapi.MediaRef{{URI: "media://sess-e2e/img.png", MimeType: "image/png"}},
-		MCPServers:         []pluginapi.EngineMCPServer{{Name: "srv", URL: "https://mcp.example", Headers: map[string]string{"Authorization": "Bearer TOP_SECRET_TOKEN"}}},
+		EngineID: "antigravity", ModelID: "gemini-2.5-pro", Text: "FULL_FLOW",
+		PermissionMode: "auto", SystemPromptAppend: "custom system rule", Briefing: "/logout\n上下文摘要",
+		Attachments: []pluginapi.MediaRef{{URI: "media://sess-e2e/img.png", MediaURI: "media://sess-e2e/img.png", MimeType: "image/png"}},
+		MCPServers:  []pluginapi.EngineMCPServer{{Name: "srv", URL: "https://mcp.example", Headers: map[string]string{"Authorization": "Bearer TOP_SECRET_TOKEN"}}},
 	})
 	if err != nil || res1.StopReason != "done" || !strings.Contains(res1.Text, "主流程完成") {
 		t.Fatalf("Turn 1 failed: err=%v res=%+v", err, res1)
 	}
 	if fake.approvalsCount.Load() != 1 {
-		t.Fatalf("expected 1 approval for .env, got %d", fake.approvalsCount.Load())
+		t.Fatalf("expected 1 approval bridged to host, got %d", fake.approvalsCount.Load())
 	}
 	var sawThinking, sawTitle, sawEditDiff, sawLocRead, sawSubagent bool
 	for _, ev := range evs1 {
@@ -513,70 +456,51 @@ func TestPluginEndToEndEngineAndNativeUI(t *testing.T) {
 	if !sawThinking || !sawTitle || !sawEditDiff || !sawLocRead || !sawSubagent {
 		t.Fatalf("missing turn 1 events: thinking=%v title=%v edit=%v loc=%v subagent=%v", sawThinking, sawTitle, sawEditDiff, sawLocRead, sawSubagent)
 	}
-	// 验证多模态 image 块与 briefing /logout 拆弹。
 	if len(fake.lastPromptBlocks) < 2 || fake.lastPromptBlocks[1]["type"] != "image" {
 		t.Fatalf("expected image content block, got %#v", fake.lastPromptBlocks)
 	}
 	if !strings.Contains(fmt.Sprint(fake.lastPromptBlocks[0]["text"]), "\u200B/logout") {
 		t.Fatalf("expected defused /logout in briefing: %#v", fake.lastPromptBlocks[0]["text"])
 	}
-	// 验证持久化 session_store 不含明文令牌。
 	rawSess, ok := h.SessionStoreValue("sess-e2e", "acp_session")
 	if !ok || strings.Contains(string(rawSess), "TOP_SECRET_TOKEN") {
 		t.Fatalf("persisted session missing or leaked token: ok=%v raw=%s", ok, string(rawSess))
 	}
-	// 验证 elicitation q1_other 省略 q1。
 	elRes, _ := fake.lastElicitation["result"].(map[string]any)
 	elContent, _ := elRes["content"].(map[string]any)
 	if elContent["q1_other"] != "自定义答案X" || elContent["q1"] != nil {
 		t.Fatalf("unexpected elicitation content: %#v", fake.lastElicitation)
 	}
 
-	// 3. Wave 3: /compact 原生压缩（忽略 agy 压缩期过期 used 用量、保留窗口大小）、隔离标题、#3501 验证续跑、只读 Plan 零弹窗拒绝、/logout 拦截。
+	// 3. /compact、隔离标题、#3501 验证续跑、宿主拒绝审批桥回传 reject-once、/logout 拦截。
 	compRes, compEvs, err := h.RunEngineTurn(pluginapi.EngineTurnRequest{EngineID: "antigravity", Action: "compact", Text: "聚焦架构"})
 	if err != nil || compRes.StopReason != "done" || len(compEvs) != 1 || compEvs[0].Kind != "compaction" || compEvs[0].UsedTokens != 0 || compEvs[0].WindowTokens != 500000 {
 		t.Fatalf("compact failed: err=%v res=%+v evs=%+v", err, compRes, compEvs)
 	}
 	if len(fake.lastPromptBlocks) != 1 || fake.lastPromptBlocks[0]["text"] != "/compact" {
-		t.Fatalf("compact must send bare '/compact' without trailing focus text, got %#v", fake.lastPromptBlocks)
+		t.Fatalf("compact must send bare '/compact', got %#v", fake.lastPromptBlocks)
 	}
-	// 默认 native_only 模式下，action="title" 不额外拉起临时 agy 进程。
 	fake.mu.Lock()
-	seqBeforeTitle := fake.seq
+	seqBefore := fake.seq
 	fake.mu.Unlock()
 	skipTitleRes, skipTitleEvs, err := h.RunEngineTurn(pluginapi.EngineTurnRequest{EngineID: "antigravity", Action: "title", Text: "帮我查 bug"})
 	fake.mu.Lock()
-	seqAfterSkipTitle := fake.seq
+	seqAfter := fake.seq
 	fake.mu.Unlock()
-	if err != nil || skipTitleRes.StopReason != "done" || skipTitleRes.Text != "" || len(skipTitleEvs) != 0 || seqAfterSkipTitle != seqBeforeTitle {
-		t.Fatalf("default native_only title must skip spawning: err=%v res=%+v evs=%+v seq=%d->%d", err, skipTitleRes, skipTitleEvs, seqBeforeTitle, seqAfterSkipTitle)
+	if err != nil || skipTitleRes.StopReason != "done" || skipTitleRes.Text != "" || len(skipTitleEvs) != 0 || seqAfter != seqBefore {
+		t.Fatalf("default native_only title must skip spawning: err=%v res=%+v seq=%d->%d", err, skipTitleRes, seqBefore, seqAfter)
 	}
 
-	// 显式开启 dedicated 模式不重建主对话进程池，且允许隔离起标题。
-	fake.mu.Lock()
-	procsBefore := len(fake.procs)
-	fake.mu.Unlock()
+	// 开启 dedicated 自动标题模式并触发隔离标题。
 	dedPayload, _ := json.Marshal(uischema.ActionEvent{
 		DocumentID: ui.SettingsSlotID, Slot: uischema.SlotNativeSettings, Revision: 1, ActionID: ui.ActionSaveSettings,
-		Values: map[string]json.RawMessage{
-			ui.FieldSandboxMode:      json.RawMessage(`"workspace-write"`),
-			ui.FieldPermissionPolicy: json.RawMessage(`"follow"`),
-			ui.FieldAutoTitleMode:    json.RawMessage(`"dedicated"`),
-		},
+		Values: map[string]json.RawMessage{ui.FieldAutoTitleMode: json.RawMessage(`"dedicated"`)},
 	})
-	if err := h.TriggerUIAction(pluginapi.UIActionRequest{
-		SurfaceID: ui.SettingsSlotID, SlotID: ui.SettingsSlotID, ActionID: ui.ActionSaveSettings, Payload: dedPayload,
-	}); err != nil {
+	if err := h.TriggerUIAction(pluginapi.UIActionRequest{SurfaceID: ui.SettingsSlotID, SlotID: ui.SettingsSlotID, ActionID: ui.ActionSaveSettings, Payload: dedPayload}); err != nil {
 		t.Fatalf("saveSettings autoTitleMode=dedicated failed: %v", err)
 	}
-	fake.mu.Lock()
-	procsAfter := len(fake.procs)
-	fake.mu.Unlock()
-	if procsAfter < procsBefore {
-		t.Fatalf("expected autoTitleMode update not to retire pools: procs %d -> %d", procsBefore, procsAfter)
-	}
 	titleRes, titleEvs, err := h.RunEngineTurn(pluginapi.EngineTurnRequest{EngineID: "antigravity", Action: "title", Text: "帮我查 bug"})
-	if err != nil || titleRes.Text != "沙箱隔离标题" || len(titleEvs) != 1 || titleEvs[0].Kind != "session_title" {
+	if err != nil || titleRes.Text != "隔离标题" || len(titleEvs) != 1 || titleEvs[0].Kind != "session_title" {
 		t.Fatalf("title failed: err=%v res=%+v evs=%+v", err, titleRes, titleEvs)
 	}
 	verRes, _, err := h.RunEngineTurn(pluginapi.EngineTurnRequest{EngineID: "antigravity", Text: "TRIGGER_3501"})
@@ -584,14 +508,16 @@ func TestPluginEndToEndEngineAndNativeUI(t *testing.T) {
 		t.Fatalf("#3501 verification recovery failed: err=%v res=%+v count=%d", err, verRes, fake.verPromptCount.Load())
 	}
 
-	// ReadOnly 零弹窗硬拒绝。
-	approvalsBefore := fake.approvalsCount.Load()
-	roRes, _, err := h.RunEngineTurn(pluginapi.EngineTurnRequest{EngineID: "antigravity", Text: "READONLY_TEST", ReadOnly: true, ResetSession: true})
-	if err != nil || roRes.StopReason != "done" || fake.approvalsCount.Load() != approvalsBefore {
-		t.Fatalf("readOnly failed or triggered approval popup: err=%v res=%+v approvals=%d->%d", err, roRes, approvalsBefore, fake.approvalsCount.Load())
+	fake.denyApprove.Store(true)
+	roRes, _, err := h.RunEngineTurn(pluginapi.EngineTurnRequest{EngineID: "antigravity", Text: "DENY_PERM", ReadOnly: true, ResetSession: true})
+	fake.denyApprove.Store(false)
+	if err != nil || roRes.StopReason != "done" {
+		t.Fatalf("DENY_PERM failed: err=%v res=%+v", err, roRes)
+	}
+	if !strings.Contains(fmt.Sprint(fake.lastPermOutcome), "reject-once") {
+		t.Fatalf("expected denied approval bridged as reject-once, got %#v", fake.lastPermOutcome)
 	}
 
-	// /logout 直接拦截。
 	logoutRes, _, err := h.RunEngineTurn(pluginapi.EngineTurnRequest{EngineID: "antigravity", Text: "/logout"})
 	if err != nil || logoutRes.StopReason != "error" {
 		t.Fatalf("expected /logout blocked, got err=%v res=%+v", err, logoutRes)
@@ -603,68 +529,39 @@ func TestPluginEndToEndEngineAndNativeUI(t *testing.T) {
 		r, _, _ := h.RunEngineTurn(pluginapi.EngineTurnRequest{TurnID: "turn-cancel", EngineID: "antigravity", Text: "WAIT_CANCEL"})
 		turnDone <- r
 	}()
-	select {
-	case <-fake.cancelPromptReady:
-	case <-time.After(3 * time.Second):
-		t.Fatal("timeout waiting for WAIT_CANCEL prompt")
+	<-fake.cancelPromptReady
+	if resp, err := h.SteerEngineTurn(pluginapi.EngineTurnSteerRequest{TurnID: "turn-cancel", EngineID: "antigravity", Text: "STEER_MSG"}); err != nil || !resp.Accepted {
+		t.Fatalf("SteerEngineTurn failed: err=%v resp=%+v", err, resp)
 	}
-	steerResp, err := h.SteerEngineTurn(pluginapi.EngineTurnSteerRequest{TurnID: "turn-cancel", EngineID: "antigravity", Text: "STEER_MSG"})
-	if err != nil || !steerResp.Accepted {
-		t.Fatalf("SteerEngineTurn failed: err=%v resp=%+v", err, steerResp)
-	}
-	select {
-	case <-fake.steerReceived:
-	case <-time.After(2 * time.Second):
-		t.Fatal("timeout waiting for steer prompt")
-	}
+	<-fake.steerReceived
 	if err := h.CancelEngineTurn(pluginapi.EngineTurnCancelBody{TurnID: "turn-cancel"}); err != nil {
 		t.Fatalf("CancelEngineTurn: %v", err)
 	}
-	select {
-	case <-fake.cancelReceived:
-	case <-time.After(2 * time.Second):
-		t.Fatal("timeout waiting for session/cancel")
-	}
-	select {
-	case r := <-turnDone:
-		if r.StopReason != "aborted" {
-			t.Fatalf("expected aborted stopReason, got %+v", r)
-		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("timeout waiting for cancelled turn")
+	<-fake.cancelReceived
+	if r := <-turnDone; r.StopReason != "aborted" {
+		t.Fatalf("expected aborted stopReason, got %+v", r)
 	}
 
-	// 5. 纯 Go 原生 UI（native_settings + rail_meter）与 ui.rpc 兼容闭环。
+	// 5. 纯 Go 原生 UI（5 槽位 native_settings + rail_meter）与手动配额查询。
 	if err := h.MountUI(pluginapi.UIMountRequest{SurfaceID: ui.SettingsSlotID, SlotID: ui.SettingsSlotID, Kind: pluginapi.UISlotNativeSettings}); err != nil {
 		t.Fatalf("MountUI native_settings: %v", err)
 	}
 	if err := h.MountUI(pluginapi.UIMountRequest{SurfaceID: ui.RailMeterSlotID, SlotID: ui.RailMeterSlotID, Kind: pluginapi.UISlotRailMeter}); err != nil {
 		t.Fatalf("MountUI rail_meter: %v", err)
 	}
-
-	// 触发无效配置保存，验证不崩溃且发布带内联错误的合法文档。
 	badPayload, _ := json.Marshal(uischema.ActionEvent{
 		DocumentID: ui.SettingsSlotID, Slot: uischema.SlotNativeSettings, Revision: 1, ActionID: ui.ActionSaveSettings,
-		Values: map[string]json.RawMessage{
-			ui.FieldOverridePath:      json.RawMessage(`"relative/agy"`),
-			ui.FieldSandboxMode:       json.RawMessage(`"workspace-write"`),
-			ui.FieldPermissionPolicy:  json.RawMessage(`"follow"`),
-			ui.FieldExtraBlockedRoots: json.RawMessage(`""`),
-		},
+		Values: map[string]json.RawMessage{ui.FieldOverridePath: json.RawMessage(`"relative/agy"`)},
 	})
 	if err := h.TriggerUIAction(pluginapi.UIActionRequest{SurfaceID: ui.SettingsSlotID, SlotID: ui.SettingsSlotID, ActionID: ui.ActionSaveSettings, Payload: badPayload}); err != nil {
 		t.Fatalf("TriggerUIAction bad save: %v", err)
 	}
-
-	// 触发合法配置保存 + 手动配额查询 + 刷新模型 + 侧栏刷新。
 	goodPayload, _ := json.Marshal(uischema.ActionEvent{
 		DocumentID: ui.SettingsSlotID, Slot: uischema.SlotNativeSettings, Revision: 2, ActionID: ui.ActionSaveSettings,
 		Values: map[string]json.RawMessage{
-			ui.FieldOverridePath:      json.RawMessage(`"/usr/local/bin/agy"`),
-			ui.FieldSandboxMode:       json.RawMessage(`"workspace-write"`),
-			ui.FieldPermissionPolicy:  json.RawMessage(`"auto"`),
-			ui.FieldAutoTitleMode:     json.RawMessage(`"native_only"`),
-			ui.FieldExtraBlockedRoots: json.RawMessage(`"/opt/secrets"`),
+			ui.FieldOverridePath:       json.RawMessage(`"/usr/local/bin/agy"`),
+			ui.FieldOverridePathGemini: json.RawMessage(`"/usr/local/bin/gemini"`),
+			ui.FieldAutoTitleMode:      json.RawMessage(`"native_only"`),
 		},
 	})
 	if err := h.TriggerUIAction(pluginapi.UIActionRequest{SurfaceID: ui.SettingsSlotID, SlotID: ui.SettingsSlotID, ActionID: ui.ActionSaveSettings, Payload: goodPayload}); err != nil {
@@ -676,7 +573,6 @@ func TestPluginEndToEndEngineAndNativeUI(t *testing.T) {
 	if err := h.TriggerUIAction(pluginapi.UIActionRequest{SurfaceID: ui.SettingsSlotID, SlotID: ui.SettingsSlotID, ActionID: ui.ActionRefreshModels}); err != nil {
 		t.Fatalf("TriggerUIAction refresh_models: %v", err)
 	}
-
 	pubs := h.PublishedUIs()
 	if len(pubs) < 5 {
 		t.Fatalf("expected >=5 published native UI docs, got %d", len(pubs))
@@ -686,10 +582,8 @@ func TestPluginEndToEndEngineAndNativeUI(t *testing.T) {
 			t.Fatalf("published doc #%d (%s) invalid: %v", i, pub.SurfaceID, err)
 		}
 	}
-
-	// 确认纯原生 UI 路径已彻底移除旧 ui.rpc 兼容层，且手动侧栏刷新触发 `agy usage --json`。
 	if _, rpcErr := h.CallUIRPC(pluginapi.UIRPCRequest{SurfaceID: ui.SettingsSlotID, Method: "getStatus"}); rpcErr == nil {
-		t.Fatal("expected legacy ui.rpc getStatus to be unsupported after removing compat layer")
+		t.Fatal("expected legacy ui.rpc getStatus to be unsupported")
 	}
 	deadline := time.Now().Add(3 * time.Second)
 	for fake.usageSubcmdCount.Load() == 0 && time.Now().Before(deadline) {

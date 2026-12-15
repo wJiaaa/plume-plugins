@@ -1,4 +1,4 @@
-// approval.go 实现 Pi 桥接扩展 tool_call 审批评估、敏感路径硬拦截以及第三方扩展 UI 对话框路由。
+// approval.go 实现 Pi 桥接扩展 tool_call 到 Plume 宿主统一权限裁决的映射，以及第三方扩展 UI 对话框路由。
 package engine
 
 import (
@@ -11,6 +11,7 @@ import (
 	"github.com/wJiaaa/plume-plugins/pkg/enginekit"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.pi/internal/bridge"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.pi/internal/protocol"
+	"github.com/wJiaaa/plume/pkg/pluginapi"
 	"github.com/wJiaaa/plume/pkg/pluginsdk"
 )
 
@@ -33,151 +34,11 @@ var (
 	}
 )
 
-// ApprovalDecision 表示桥接扩展 tool_call 审批预评估结论。
-type ApprovalDecision struct {
-	Action  string // "allow" | "deny" | "ask"
-	Risk    string // "low" | "medium" | "high"
-	Reason  string
-	Summary string
-	Detail  string
-}
-
-// ApprovalPolicyContext 封装评估一次工具调用所需的权限模式、工作区、额外根目录、受保护目录与宿主回环 MCP 服务名列表。
-type ApprovalPolicyContext struct {
-	PermissionMode string
-	ReadOnly       bool
-	CWD            string
-	ExtraRoots     []string
-	ProtectedDirs  []string
-	HostMCPServers []string
-}
-
-// EvaluateToolApproval 按 Plume 统一安全不变量评估一次 Pi 工具调用请求：
-// 1. 只读模式下任何写/执行工具直接拒绝；
-// 2. 命中敏感凭证路径/受保护目录（含 ~/.pi/agent/auth.json）时，即便 full 模式也强制人工审批；
-// 3. 工作区内无敏感命中的只读内置工具自动放行；
-// 4. auto 模式自动放行工作区（及 ExtraRoots）内的常规 edit/write，bash/越界操作需人工审批；
-// 5. full 模式自动放行非敏感操作。
-func EvaluateToolApproval(req bridge.ApprovalRequest, pctx ApprovalPolicyContext) ApprovalDecision {
-	tool := strings.ToLower(strings.TrimSpace(req.ToolName))
-	cwd := strings.TrimSpace(pctx.CWD)
-	if cwd == "" {
-		cwd = strings.TrimSpace(req.CWD)
-	}
-	mode := strings.ToLower(strings.TrimSpace(pctx.PermissionMode))
-	if mode == "" {
-		mode = "ask"
-	}
-
-	paths := extractCandidatePaths(req.Input)
-	cmd := extractCandidateCommand(req.Input)
-	blockedRoots := enginekit.MergeBlockedRoots(pctx.ProtectedDirs, []string{"~/.pi/agent/auth.json"})
-
-	pathAudit := enginekit.CheckApprovalPaths(cwd, paths, blockedRoots)
-	withinAllowedRoots := allPathsWithinRoots(paths, cwd, pctx.ExtraRoots)
-	cmdSens := enginekit.CheckSensitiveCommand(cmd, paths, cwd, blockedRoots)
-	hasSensitive := pathAudit.HasSensitive || cmdSens.Sensitive
-	sensReasons := mergeReasons(pathAudit.Reasons, cmdSens.Reasons)
-
-	summary := formatApprovalSummary(tool, cmd, paths)
-	detail := formatApprovalDetail(tool, cmd, paths, sensReasons)
-
-	// 宿主动态注入的 Plume 回环 MCP 桥工具由 Plume MCP 后端自行执行只读过滤、路径守卫与原生审批，绝不二次弹窗。
-	if isHostManagedMCPTool(tool, pctx.HostMCPServers) {
-		return ApprovalDecision{Action: "allow", Risk: "low", Reason: "delegated_to_host_mcp_bridge", Summary: summary}
-	}
-
-	if pctx.ReadOnly {
-		if !piReadOnlyTools[tool] {
-			return ApprovalDecision{
-				Action:  "deny",
-				Risk:    "high",
-				Reason:  "read_only_blocked",
-				Summary: summary,
-				Detail:  detail,
-			}
-		}
-		if hasSensitive {
-			return ApprovalDecision{
-				Action:  "ask",
-				Risk:    "high",
-				Reason:  "sensitive_read",
-				Summary: summary,
-				Detail:  detail,
-			}
-		}
-		if withinAllowedRoots {
-			return ApprovalDecision{Action: "allow", Risk: "low", Reason: "readonly_within_workspace", Summary: summary}
-		}
-		return ApprovalDecision{Action: "ask", Risk: "medium", Reason: "outside_workspace_read", Summary: summary, Detail: detail}
-	}
-
-	// 敏感凭证与受保护目录在任何模式（含 full）下均不可自动放行。
-	if hasSensitive {
-		return ApprovalDecision{
-			Action:  "ask",
-			Risk:    "high",
-			Reason:  "sensitive_target",
-			Summary: summary,
-			Detail:  detail,
-		}
-	}
-
-	if piReadOnlyTools[tool] {
-		if withinAllowedRoots || mode == "full" {
-			return ApprovalDecision{Action: "allow", Risk: "low", Reason: "readonly_safe", Summary: summary}
-		}
-		return ApprovalDecision{Action: "ask", Risk: "medium", Reason: "outside_workspace_read", Summary: summary, Detail: detail}
-	}
-
-	if mode == "full" {
-		return ApprovalDecision{Action: "allow", Risk: "medium", Reason: "full_mode_non_sensitive", Summary: summary}
-	}
-
-	if piWriteTools[tool] {
-		if mode == "auto" && withinAllowedRoots {
-			return ApprovalDecision{Action: "allow", Risk: "low", Reason: "auto_edit_in_workspace", Summary: summary}
-		}
-		risk := "medium"
-		if !withinAllowedRoots {
-			risk = "high"
-		}
-		return ApprovalDecision{Action: "ask", Risk: risk, Reason: "file_write_approval", Summary: summary, Detail: detail}
-	}
-
-	if piExecTools[tool] {
-		return ApprovalDecision{Action: "ask", Risk: "high", Reason: "command_execution_approval", Summary: summary, Detail: detail}
-	}
-
-	return ApprovalDecision{Action: "ask", Risk: "medium", Reason: "tool_approval", Summary: summary, Detail: detail}
-}
-
-func isHostManagedMCPTool(tool string, hostServers []string) bool {
-	if !strings.HasPrefix(tool, "mcp__") {
-		return false
-	}
-	rest := tool[len("mcp__"):]
-	sep := strings.Index(rest, "__")
-	if sep <= 0 || sep >= len(rest)-2 {
-		return false
-	}
-	server := strings.ToLower(strings.TrimSpace(rest[:sep]))
-	if len(hostServers) == 0 {
-		return server == "plume" || server == "plume_direct"
-	}
-	for _, s := range hostServers {
-		if strings.EqualFold(strings.TrimSpace(s), server) {
-			return true
-		}
-	}
-	return false
-}
-
-// ExtensionUIRouterOptions 配置单回合 ExtensionUIRouter 所需的回调与审批策略。
+// ExtensionUIRouterOptions 配置单回合 ExtensionUIRouter 所需的回调与工作目录。
 type ExtensionUIRouterOptions struct {
 	Run            TurnRun
 	Client         *protocol.Client
-	Policy         ApprovalPolicyContext
+	CWD            string
 	OnFileEvent    func(bridge.FileEvent)
 	OnAck          func(bridge.Ack)
 	OnWarning      func(string)
@@ -191,7 +52,7 @@ type ExtensionUIRouterOptions struct {
 type ExtensionUIRouter struct {
 	run            TurnRun
 	client         *protocol.Client
-	policy         ApprovalPolicyContext
+	cwd            string
 	onFileEvent    func(bridge.FileEvent)
 	onAck          func(bridge.Ack)
 	onWarning      func(string)
@@ -210,7 +71,7 @@ func NewExtensionUIRouter(opts ExtensionUIRouterOptions) *ExtensionUIRouter {
 	return &ExtensionUIRouter{
 		run:            opts.Run,
 		client:         opts.Client,
-		policy:         opts.Policy,
+		cwd:            strings.TrimSpace(opts.CWD),
 		onFileEvent:    opts.OnFileEvent,
 		onAck:          opts.OnAck,
 		onWarning:      opts.OnWarning,
@@ -343,29 +204,62 @@ func (r *ExtensionUIRouter) handleDialog(baseCtx context.Context, req protocol.E
 	return r.handleGenericHumanInput(callCtx, req)
 }
 
-func (r *ExtensionUIRouter) handleBridgeApproval(ctx context.Context, uiReqID string, appReq bridge.ApprovalRequest) protocol.ExtensionUIResponse {
-	dec := EvaluateToolApproval(appReq, r.policy)
-	switch dec.Action {
-	case "allow":
-		return protocol.NewConfirmUIResponse(uiReqID, true)
-	case "deny":
-		return protocol.NewConfirmUIResponse(uiReqID, false)
+// BuildBridgeApproveRequest 将桥接扩展上报的 Pi tool_call 结构化映射为宿主统一权限裁决请求。
+// 插件侧不做本地自动放行或服务名免审，全部交由宿主按模式、路径与敏感红线统一裁决。
+func BuildBridgeApproveRequest(appReq bridge.ApprovalRequest, defaultCWD string) pluginsdk.ApproveRequest {
+	rawTool := strings.TrimSpace(appReq.ToolName)
+	tool := strings.ToLower(rawTool)
+	cwd := strings.TrimSpace(appReq.CWD)
+	if cwd == "" {
+		cwd = strings.TrimSpace(defaultCWD)
 	}
+
+	paths, pathsComplete := extractCandidatePaths(appReq.Input)
+	cmd := extractCandidateCommandVerbatim(appReq.Input)
+	op := classifyPiApprovalOp(tool)
+
+	req := pluginsdk.ApproveRequest{
+		Op:          op,
+		Enforcement: pluginapi.EnforcementUnsandboxed,
+		RequestID:   strings.TrimSpace(appReq.ToolCallID),
+		Paths:       paths,
+		Command:     cmd,
+		CWD:         cwd,
+		ToolName:    rawTool,
+		Title:       formatApprovalSummary(rawTool, cmd, paths),
+		Description: formatApprovalDetail(rawTool, cmd, paths),
+		Action:      rawTool,
+		AllowAlways: true,
+		Subject:     rawTool,
+	}
+	if !pathsComplete {
+		req.PathsComplete = pluginapi.BoolPtr(false)
+	}
+	return req
+}
+
+func classifyPiApprovalOp(lowerTool string) pluginapi.ApproveOpKind {
+	switch {
+	case piReadOnlyTools[lowerTool]:
+		return pluginapi.ApproveOpRead
+	case piWriteTools[lowerTool]:
+		return pluginapi.ApproveOpWrite
+	case piExecTools[lowerTool]:
+		return pluginapi.ApproveOpBash
+	default:
+		return pluginapi.ApproveOpConfirm
+	}
+}
+
+func (r *ExtensionUIRouter) handleBridgeApproval(ctx context.Context, uiReqID string, appReq bridge.ApprovalRequest) protocol.ExtensionUIResponse {
 	if r.run == nil {
 		return protocol.NewCancelUIResponse(uiReqID)
 	}
-	res, err := r.run.Approve(ctx, pluginsdk.ApproveRequest{
-		Title:       dec.Summary,
-		Description: dec.Detail,
-		Reason:      dec.Reason,
-		Action:      appReq.ToolName,
-		Risk:        dec.Risk,
-		Subject:     appReq.ToolName,
-	})
+	res, err := r.run.Approve(ctx, BuildBridgeApproveRequest(appReq, r.cwd))
 	if err != nil {
 		return protocol.NewCancelUIResponse(uiReqID)
 	}
-	return protocol.NewConfirmUIResponse(uiReqID, res.Approved)
+	return protocol.NewConfirmUIResponse(uiReqID, res.IsApproved())
 }
 
 func (r *ExtensionUIRouter) handleGenericConfirm(ctx context.Context, req protocol.ExtensionUIRequest) protocol.ExtensionUIResponse {
@@ -377,15 +271,18 @@ func (r *ExtensionUIRouter) handleGenericConfirm(ctx context.Context, req protoc
 		title = strings.TrimSpace(req.Message)
 	}
 	res, err := r.run.Approve(ctx, pluginsdk.ApproveRequest{
+		Op:          pluginapi.ApproveOpConfirm,
+		Enforcement: pluginapi.EnforcementUnsandboxed,
+		ForceHuman:  true,
 		Title:       title,
 		Description: strings.TrimSpace(req.Message),
 		Action:      "pi_extension",
-		Risk:        "medium",
+		ToolName:    "pi_extension",
 	})
 	if err != nil {
 		return protocol.NewCancelUIResponse(req.ID)
 	}
-	return protocol.NewConfirmUIResponse(req.ID, res.Approved)
+	return protocol.NewConfirmUIResponse(req.ID, res.IsApproved())
 }
 
 func (r *ExtensionUIRouter) handleGenericHumanInput(ctx context.Context, req protocol.ExtensionUIRequest) protocol.ExtensionUIResponse {
@@ -408,7 +305,7 @@ func (r *ExtensionUIRouter) handleGenericHumanInput(ctx context.Context, req pro
 		ask.Placeholder = req.Prefill
 	}
 	res, err := r.run.AskHuman(ctx, ask)
-	if err != nil || res.Declined || res.Skipped {
+	if err != nil || res.Declined || res.Skipped || res.Expired {
 		return protocol.NewCancelUIResponse(req.ID)
 	}
 	if req.Method == protocol.UIMethodSelect && strings.TrimSpace(res.Answer) == "" {
@@ -417,89 +314,54 @@ func (r *ExtensionUIRouter) handleGenericHumanInput(ctx context.Context, req pro
 	return protocol.NewValueUIResponse(req.ID, res.Answer)
 }
 
-func extractCandidatePaths(input map[string]any) []string {
+func extractCandidatePaths(input map[string]any) ([]string, bool) {
 	if len(input) == 0 {
-		return nil
+		return nil, true
 	}
 	var out []string
 	seen := make(map[string]bool)
-	add := func(v any) {
-		if s, ok := v.(string); ok {
-			t := strings.TrimSpace(s)
-			if t != "" && !seen[t] {
-				seen[t] = true
-				out = append(out, t)
-			}
+	complete := true
+	for _, key := range []string{"path", "file_path", "filePath", "target", "target_path", "cwd", "dir", "directory"} {
+		raw, exists := input[key]
+		if !exists || raw == nil {
+			continue
+		}
+		s, ok := raw.(string)
+		if !ok {
+			complete = false
+			continue
+		}
+		if strings.ContainsRune(s, '\x00') {
+			complete = false
+			continue
+		}
+		t := strings.TrimSpace(s)
+		if t != "" && !seen[t] {
+			seen[t] = true
+			out = append(out, t)
 		}
 	}
-	for _, key := range []string{"path", "file_path", "filePath", "target", "target_path", "cwd", "dir", "directory"} {
-		add(input[key])
-	}
-	return out
+	return out, complete
 }
 
-func extractCandidateCommand(input map[string]any) string {
+// extractCandidateCommandVerbatim 原样提取命令字符串，不剥离尾随 \r 或控制空白，保证审批展示与执行字符一致。
+func extractCandidateCommandVerbatim(input map[string]any) string {
 	if len(input) == 0 {
 		return ""
 	}
 	for _, key := range []string{"command", "cmd", "commandLine", "script", "code"} {
 		if s, ok := input[key].(string); ok && strings.TrimSpace(s) != "" {
-			return strings.TrimSpace(s)
+			return s
 		}
 	}
 	return ""
 }
 
-func allPathsWithinRoots(paths []string, cwd string, extraRoots []string) bool {
-	if len(paths) == 0 {
-		return true
-	}
-	roots := make([]string, 0, 1+len(extraRoots))
-	if strings.TrimSpace(cwd) != "" {
-		roots = append(roots, cwd)
-	}
-	for _, er := range extraRoots {
-		if t := strings.TrimSpace(er); t != "" {
-			roots = append(roots, t)
-		}
-	}
-	if len(roots) == 0 {
-		return false
-	}
-	for _, p := range paths {
-		matched := false
-		for _, root := range roots {
-			if enginekit.IsPathWithinWorkspace(p, root) {
-				matched = true
-				break
-			}
-		}
-		if !matched {
-			return false
-		}
-	}
-	return true
-}
-
-func mergeReasons(a, b []string) []string {
-	seen := make(map[string]bool, len(a)+len(b))
-	out := make([]string, 0, len(a)+len(b))
-	for _, list := range [][]string{a, b} {
-		for _, item := range list {
-			if item != "" && !seen[item] {
-				seen[item] = true
-				out = append(out, item)
-			}
-		}
-	}
-	return out
-}
-
 func formatApprovalSummary(tool, cmd string, paths []string) string {
 	if cmd != "" {
 		preview := cmd
-		if len(preview) > 120 {
-			preview = preview[:120] + "..."
+		if runes := []rune(preview); len(runes) > 120 {
+			preview = string(runes[:120]) + "..."
 		}
 		return fmt.Sprintf("Pi %s: %s", tool, preview)
 	}
@@ -509,16 +371,13 @@ func formatApprovalSummary(tool, cmd string, paths []string) string {
 	return fmt.Sprintf("Pi %s", tool)
 }
 
-func formatApprovalDetail(tool, cmd string, paths, reasons []string) string {
+func formatApprovalDetail(tool, cmd string, paths []string) string {
 	var parts []string
 	if cmd != "" {
 		parts = append(parts, "Command: "+cmd)
 	}
 	if len(paths) > 0 {
 		parts = append(parts, "Paths: "+strings.Join(paths, ", "))
-	}
-	if len(reasons) > 0 {
-		parts = append(parts, "Security notice: "+strings.Join(reasons, "; "))
 	}
 	if len(parts) == 0 {
 		return "Tool: " + tool

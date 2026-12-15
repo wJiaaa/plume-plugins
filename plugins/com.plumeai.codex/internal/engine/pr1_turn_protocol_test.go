@@ -4,6 +4,7 @@ package engine
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -94,10 +95,7 @@ func TestPR1TurnProtocolAndFileChangeApprovalHydration(t *testing.T) {
 		return json.RawMessage(`{}`), nil
 	}
 
-	disc := NewDiscoveryService(DiscoveryOptions{
-		ProcessStdio: &stubDiscoveryStdio{found: true, path: "/usr/bin/codex", fp: "fp-1", ver: "0.174.0"},
-		Host:         sh,
-	})
+	disc := newTestDiscovery(&stubDiscoveryRuntime{found: true, path: "/usr/bin/codex", fp: "fp-1", ver: "0.174.0"}, sh, nil)
 	coord := NewSessionCoordinator(SessionOptions{Host: sh, Discovery: disc})
 
 	run := &approveTurnRun{
@@ -121,7 +119,7 @@ func TestPR1TurnProtocolAndFileChangeApprovalHydration(t *testing.T) {
 			capturedAppReq = req
 			gotApprove = true
 			mu.Unlock()
-			return pluginsdk.ApproveResult{Approved: false}, nil
+			return pluginsdk.ApproveResult{Decision: pluginsdk.ApproveDecisionDenied}, nil
 		},
 	}
 
@@ -161,9 +159,10 @@ func TestPR1TurnProtocolAndFileChangeApprovalHydration(t *testing.T) {
 	if !gotApprove {
 		t.Fatal("expected fileChange approval callback to be invoked")
 	}
-	if capturedAppReq.Risk != "high" || !strings.Contains(capturedAppReq.Description, "/repo/.env") {
-		t.Fatalf("expected hydrated .env path & high risk warning in fileChange approval, got risk=%q desc=%q diffPath=%q",
-			capturedAppReq.Risk, capturedAppReq.Description, capturedAppReq.DiffPath)
+	if capturedAppReq.Op != pluginsdk.ApproveOpWrite || capturedAppReq.Enforcement != pluginsdk.EnforcementSandboxed ||
+		!slices.Contains(capturedAppReq.Paths, "/repo/.env") || !strings.Contains(capturedAppReq.Description, "/repo/.env") {
+		t.Fatalf("expected hydrated .env path in structured write approval, got op=%q enf=%q paths=%v desc=%q diffPath=%q",
+			capturedAppReq.Op, capturedAppReq.Enforcement, capturedAppReq.Paths, capturedAppReq.Description, capturedAppReq.DiffPath)
 	}
 }
 
@@ -197,10 +196,7 @@ func TestPR1AdditionalContextFallbackOnLegacyCLI(t *testing.T) {
 		return json.RawMessage(`{}`), nil
 	}
 
-	disc := NewDiscoveryService(DiscoveryOptions{
-		ProcessStdio: &stubDiscoveryStdio{found: true, path: "/usr/bin/codex", fp: "fp-leg", ver: "0.165.0"},
-		Host:         sh,
-	})
+	disc := newTestDiscovery(&stubDiscoveryRuntime{found: true, path: "/usr/bin/codex", fp: "fp-leg", ver: "0.165.0"}, sh, nil)
 	coord := NewSessionCoordinator(SessionOptions{Host: sh, Discovery: disc})
 	store := newMemKV()
 
@@ -264,10 +260,7 @@ func TestPR1UnrelatedInvalidParamsDoesNotPoisonAdditionalContextCache(t *testing
 		}
 		return json.RawMessage(`{}`), nil
 	}
-	disc := NewDiscoveryService(DiscoveryOptions{
-		ProcessStdio: &stubDiscoveryStdio{found: true, path: "/usr/bin/codex", fp: "fp-np", ver: "0.174.0"},
-		Host:         sh,
-	})
+	disc := newTestDiscovery(&stubDiscoveryRuntime{found: true, path: "/usr/bin/codex", fp: "fp-np", ver: "0.174.0"}, sh, nil)
 	coord := NewSessionCoordinator(SessionOptions{Host: sh, Discovery: disc})
 	store := newMemKV()
 
@@ -301,6 +294,63 @@ func TestPR1UnrelatedInvalidParamsDoesNotPoisonAdditionalContextCache(t *testing
 	defer mu.Unlock()
 	if turnStarts[beforeTurn2]["additionalContext"] == nil {
 		t.Fatalf("unrelated -32602 failure must NOT poison additionalContext cache on turn 2: %+v", turnStarts[beforeTurn2])
+	}
+}
+
+func TestFullModeTurnStartAlwaysUsesOnRequestAndNeverFallsBackToNever(t *testing.T) {
+	sh := newStubSessionHost()
+	var (
+		mu         sync.Mutex
+		turnStarts []map[string]any
+		firstFail  = true
+	)
+	sh.onRequest = func(method string, params map[string]any) (json.RawMessage, error) {
+		switch method {
+		case protocol.MethodThreadStart:
+			return json.RawMessage(`{"thread":{"id":"thr-full","model":"gpt-5-codex"}}`), nil
+		case protocol.MethodTurnStart:
+			mu.Lock()
+			turnStarts = append(turnStarts, cloneMapViaJSON(params))
+			fail := firstFail
+			firstFail = false
+			mu.Unlock()
+			if fail {
+				return nil, &protocol.RPCError{Code: -32602, Message: "invalid params: unknown field approvalsReviewer"}
+			}
+			go func() {
+				sh.emitNotif("thr-full", "turn/started", map[string]any{"threadId": "thr-full", "turn": map[string]any{"id": "ct-full"}})
+				sh.emitNotif("thr-full", "turn/completed", map[string]any{"threadId": "thr-full", "turn": map[string]any{"id": "ct-full", "status": "completed"}})
+			}()
+			return json.RawMessage(`{"turn":{"id":"ct-full"}}`), nil
+		}
+		return json.RawMessage(`{}`), nil
+	}
+	disc := newTestDiscovery(&stubDiscoveryRuntime{found: true, path: "/usr/bin/codex", fp: "fp-full", ver: "0.174.0"}, sh, nil)
+	coord := NewSessionCoordinator(SessionOptions{Host: sh, Discovery: disc})
+
+	res := coord.RunTurn(context.Background(), &fakeTurnRun{
+		req: pluginapi.EngineTurnRequest{
+			TurnID: "t-full", SessionID: "s-full", EngineID: "codex", ModelID: "gpt-5-codex",
+			PermissionMode: "full", Text: "run", CWD: "/repo",
+		},
+		store: newMemKV(),
+	})
+	if res.StopReason != "done" {
+		t.Fatalf("full mode turn failed: %+v", res)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(turnStarts) != 2 {
+		t.Fatalf("expected 2 turn/start attempts, got %d", len(turnStarts))
+	}
+	for i, ts := range turnStarts {
+		if ts["approvalPolicy"] != "on-request" {
+			t.Fatalf("attempt %d: full mode must send approvalPolicy=on-request (never 'never'), got %#v", i, ts["approvalPolicy"])
+		}
+		sp, _ := ts["sandboxPolicy"].(map[string]any)
+		if sp == nil || sp["type"] != "dangerFullAccess" {
+			t.Fatalf("attempt %d: full mode must preserve dangerFullAccess sandbox, got %#v", i, ts["sandboxPolicy"])
+		}
 	}
 }
 

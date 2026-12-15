@@ -5,11 +5,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/wJiaaa/plume-plugins/pkg/enginekit"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.codex/internal/host"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.codex/internal/protocol"
 	"github.com/wJiaaa/plume/pkg/pluginapi"
@@ -48,32 +50,58 @@ func (m *memKV) Delete(_ context.Context, key string) error {
 	return nil
 }
 
-type stubDiscoveryStdio struct {
+type nopWriteCloser struct{}
+
+func (nopWriteCloser) Write(p []byte) (int, error) { return len(p), nil }
+func (nopWriteCloser) Close() error                { return nil }
+
+type stubOneShotProc struct {
+	pid    int
+	stdout io.ReadCloser
+	stderr io.ReadCloser
+}
+
+func newStubVersionProc(ver string) enginekit.Process {
+	return &stubOneShotProc{
+		pid:    10,
+		stdout: io.NopCloser(strings.NewReader("codex-cli " + ver + "\n")),
+		stderr: io.NopCloser(strings.NewReader("")),
+	}
+}
+
+func (p *stubOneShotProc) Stdin() io.WriteCloser         { return nopWriteCloser{} }
+func (p *stubOneShotProc) Stdout() io.ReadCloser         { return p.stdout }
+func (p *stubOneShotProc) Stderr() io.ReadCloser         { return p.stderr }
+func (p *stubOneShotProc) PID() int                      { return p.pid }
+func (p *stubOneShotProc) ResolvedCWD() string           { return "/tmp/isolated" }
+func (p *stubOneShotProc) TempDir() string               { return "" }
+func (p *stubOneShotProc) Wait() error                   { return nil }
+func (p *stubOneShotProc) CloseStdin() error             { return nil }
+func (p *stubOneShotProc) Terminate(time.Duration) error { return nil }
+func (p *stubOneShotProc) Kill() error                   { return nil }
+
+type stubDiscoveryRuntime struct {
 	found bool
 	path  string
 	fp    string
 	ver   string
 }
 
-func (s *stubDiscoveryStdio) Resolve(context.Context, pluginsdk.ProcessResolveRequest) (protocol.ResolveResult, error) {
-	return protocol.ResolveResult{Found: s.found, Path: s.path, Fingerprint: s.fp, Platform: "darwin"}, nil
+func (s *stubDiscoveryRuntime) Resolve(context.Context, enginekit.ResolveBinarySpec) (enginekit.ResolveResult, error) {
+	return enginekit.ResolveResult{Found: s.found, Path: s.path, Fingerprint: s.fp, Platform: "darwin"}, nil
 }
-func (s *stubDiscoveryStdio) Spawn(context.Context, pluginsdk.ProcessSpawnRequest) (pluginsdk.ProcessSpawnResult, error) {
-	return pluginsdk.ProcessSpawnResult{ProcID: "v-1", PID: 10}, nil
+
+func (s *stubDiscoveryRuntime) Spawn(context.Context, enginekit.ProcessSpec) (enginekit.Process, error) {
+	return newStubVersionProc(s.ver), nil
 }
-func (s *stubDiscoveryStdio) Write(context.Context, string, []byte) (pluginsdk.ProcessWriteResult, error) {
-	return pluginsdk.ProcessWriteResult{}, nil
-}
-func (s *stubDiscoveryStdio) CloseStdin(context.Context, string) error { return nil }
-func (s *stubDiscoveryStdio) Kill(context.Context, string, bool) (pluginsdk.ProcessKillResult, error) {
-	return pluginsdk.ProcessKillResult{}, nil
-}
-func (s *stubDiscoveryStdio) OnEvent(_ string, fn func(pluginapi.ProcessStdioEvent)) func() {
-	go func() {
-		fn(pluginapi.ProcessStdioEvent{ProcID: "v-1", Kind: "stdout", Text: "codex-cli " + s.ver + "\n"})
-		fn(pluginapi.ProcessStdioEvent{ProcID: "v-1", Kind: "exit", ExitCode: 0})
-	}()
-	return func() {}
+
+func newTestDiscovery(rt *stubDiscoveryRuntime, sh DiscoveryHost, store KVStore) *DiscoveryService {
+	return NewDiscoveryService(DiscoveryOptions{
+		ResolveBinary: rt.Resolve,
+		SpawnProcess:  rt.Spawn,
+		Host:          sh,
+		Store:         store,
+	})
 }
 
 type stubSessionHost struct {
@@ -170,7 +198,7 @@ func (r *fakeTurnRun) Emit(_ context.Context, ev pluginapi.EngineTurnEvent) erro
 	return nil
 }
 func (r *fakeTurnRun) Approve(context.Context, pluginsdk.ApproveRequest) (pluginsdk.ApproveResult, error) {
-	return pluginsdk.ApproveResult{Approved: true}, nil
+	return pluginsdk.ApproveResult{Decision: pluginsdk.ApproveDecisionAllowOnce}, nil
 }
 func (r *fakeTurnRun) AskHuman(context.Context, pluginsdk.AskHumanRequest) (pluginsdk.AskHumanResult, error) {
 	return pluginsdk.AskHumanResult{Answered: true, Answer: "ok"}, nil
@@ -232,11 +260,7 @@ func TestDiscoveryReadRateLimits401TokenExpiredRetry(t *testing.T) {
 		return json.RawMessage(`{}`), nil
 	}
 
-	ds := NewDiscoveryService(DiscoveryOptions{
-		ProcessStdio: &stubDiscoveryStdio{found: true, path: "/usr/bin/codex", fp: "fp-1", ver: "0.155.0"},
-		Host:         sh,
-		Store:        newMemKV(),
-	})
+	ds := newTestDiscovery(&stubDiscoveryRuntime{found: true, path: "/usr/bin/codex", fp: "fp-1", ver: "0.155.0"}, sh, newMemKV())
 
 	res := ds.ReadRateLimits(context.Background())
 	if res.Error != "" || res.AuthRequired || res.Snapshot == nil || res.Snapshot.Primary == nil || res.Snapshot.Primary.UsedPercent != 35 {
@@ -253,11 +277,7 @@ func TestSessionCoordinatorThreadReuseAndFastModeToggle(t *testing.T) {
 	fastEnabled := true
 
 	supportsFast := true
-	ds := NewDiscoveryService(DiscoveryOptions{
-		ProcessStdio: &stubDiscoveryStdio{found: true, path: "/usr/bin/codex", fp: "fp-1", ver: "0.155.0"},
-		Host:         sh,
-		Store:        store,
-	})
+	ds := newTestDiscovery(&stubDiscoveryRuntime{found: true, path: "/usr/bin/codex", fp: "fp-1", ver: "0.155.0"}, sh, store)
 	ds.hydrateModelMeta(map[string]CachedModelMeta{
 		"gpt-5-codex": {DefaultEffort: "medium", SupportedEfforts: []string{"low", "medium", "high"}, SupportsFast: &supportsFast},
 	}, nil, nil)
@@ -363,11 +383,7 @@ func TestDiscoveryObservedContextWindowBackfillAndRefresh(t *testing.T) {
 		return json.RawMessage(`{}`), nil
 	}
 
-	ds := NewDiscoveryService(DiscoveryOptions{
-		ProcessStdio: &stubDiscoveryStdio{found: true, path: "/usr/bin/codex", fp: "fp-win", ver: "0.174.0"},
-		Host:         sh,
-		Store:        store,
-	})
+	ds := newTestDiscovery(&stubDiscoveryRuntime{found: true, path: "/usr/bin/codex", fp: "fp-win", ver: "0.174.0"}, sh, store)
 
 	// 1. 初次拉取 model/list 无 contextWindow，模型窗口应为 0（不填假值）。
 	initial, err := ds.ListModels(context.Background(), true)

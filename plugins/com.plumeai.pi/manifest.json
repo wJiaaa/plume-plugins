@@ -1,15 +1,16 @@
 {
   "manifestVersion": 2,
   "id": "com.plumeai.pi",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "displayName": "Pi Coding Agent",
   "description": "使用本机 Pi Coding Agent 原生 RPC 协议与内置桥接扩展执行多供应商编码任务的外部引擎插件",
   "api": {
     "major": 2,
-    "minMinor": 0,
-    "maxMinor": 2
+    "minMinor": 3,
+    "maxMinor": 3
   },
   "runtime": "native-bin",
+  "execution": "direct",
   "artifacts": {
     "darwin-arm64": {
       "path": "bin/darwin-arm64/plugin",
@@ -48,86 +49,6 @@
   ],
   "capabilities": [
     {
-      "name": "process.stdio",
-      "binaries": [
-        "pi"
-      ],
-      "searchHints": [
-        {
-          "root": "PATH"
-        },
-        {
-          "root": "OPT",
-          "subpath": "homebrew/bin",
-          "os": "darwin"
-        },
-        {
-          "root": "USR_LOCAL",
-          "subpath": "bin",
-          "os": "darwin"
-        },
-        {
-          "root": "USR_LOCAL",
-          "subpath": "bin",
-          "os": "linux"
-        },
-        {
-          "root": "HOME",
-          "subpath": ".pi/agent/bin"
-        },
-        {
-          "root": "HOME",
-          "subpath": ".local/bin"
-        },
-        {
-          "root": "HOME",
-          "subpath": ".npm-global/bin"
-        },
-        {
-          "root": "HOME",
-          "subpath": ".volta/bin"
-        },
-        {
-          "root": "HOME",
-          "subpath": ".bun/bin"
-        },
-        {
-          "root": "HOME",
-          "subpath": ".local/share/mise/shims"
-        },
-        {
-          "root": "HOME",
-          "subpath": ".local/share/pnpm"
-        },
-        {
-          "root": "HOME",
-          "subpath": ".nvm/versions/node",
-          "glob": "*/bin"
-        },
-        {
-          "root": "HOME",
-          "subpath": ".local/share/fnm/node-versions",
-          "glob": "*/installation/bin"
-        },
-        {
-          "root": "HOME",
-          "subpath": "AppData/Roaming/npm",
-          "os": "windows"
-        },
-        {
-          "root": "LOCALAPPDATA",
-          "subpath": "Volta/bin",
-          "os": "windows"
-        },
-        {
-          "root": "LOCALAPPDATA",
-          "subpath": "pnpm",
-          "os": "windows"
-        }
-      ],
-      "reason": "由宿主代管运行本机 pi --mode rpc 子进程、CLI 版本/模型探测与第三方包管理命令"
-    },
-    {
       "name": "approval.request",
       "reason": "将 Pi 命令执行、文件写入与工作区外敏感操作交由 Plume 原生审批卡人工确认"
     },
@@ -157,7 +78,7 @@
     },
     {
       "name": "settings.read",
-      "reason": "读取 Pi CLI 路径覆盖、思考强度、沙箱档位、项目信任与桥接扩展设置"
+      "reason": "读取 Pi CLI 路径覆盖、思考强度、项目信任与用户扩展加载设置"
     },
     {
       "name": "settings.write",

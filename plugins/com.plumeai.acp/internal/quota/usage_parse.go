@@ -19,7 +19,7 @@ var textUsagePctRe = regexp.MustCompile(`(?i)(5\s*h(?:our)?|weekly|7\s*d(?:ay)?|
 func ParseUsageOutput(rawStdout string, nowMs int64) UsageResult {
 	trimmed := strings.TrimSpace(rawStdout)
 	if trimmed == "" {
-		return UsageResult{Error: "未收到配额输出，请确认 agy 版本支持 /usage 且已完成登录。"}
+		return UsageResult{Error: msgUsageNoOutput}
 	}
 	if nowMs <= 0 {
 		nowMs = time.Now().UnixMilli()
@@ -32,11 +32,11 @@ func ParseUsageOutput(rawStdout string, nowMs int64) UsageResult {
 		if st := strings.TrimSpace(firstStr(obj, "status")); st != "" && !strings.EqualFold(st, "SUCCESS") {
 			if errText := firstStr(obj, "error", "message"); errText != "" {
 				if antigravity.IsUnauthorizedError(errText) {
-					return UsageResult{Error: "配额查询未认证，请先执行 agy acp --login 登录后重试。"}
+					return UsageResult{Error: msgUsageUnauth}
 				}
 				return UsageResult{Error: sanitizeMsg(antigravity.RedactVerificationTokens(errText), 240)}
 			}
-			return UsageResult{Error: fmt.Sprintf("配额查询返回非成功状态（%s），请稍后重试。", sanitizeMsg(st, 40))}
+			return UsageResult{Error: msgUsageNonSuccessStatus(sanitizeMsg(st, 40))}
 		}
 		windows, plan, summary := extractUsageFromJSON(obj)
 		if len(windows) > 0 {
@@ -51,7 +51,7 @@ func ParseUsageOutput(rawStdout string, nowMs int64) UsageResult {
 		}
 		if errText := firstStr(obj, "error", "message"); errText != "" {
 			if antigravity.IsUnauthorizedError(errText) {
-				return UsageResult{Error: "配额查询未认证，请先执行 agy acp --login 登录后重试。"}
+				return UsageResult{Error: msgUsageUnauth}
 			}
 			return UsageResult{Error: sanitizeMsg(antigravity.RedactVerificationTokens(errText), 240)}
 		}
@@ -61,7 +61,7 @@ func ParseUsageOutput(rawStdout string, nowMs int64) UsageResult {
 		snap := &UsageSnapshot{Windows: tw, FetchedAtMs: nowMs}
 		return UsageResult{OK: true, Snapshot: snap, Windows: tw, FetchedAtMs: nowMs}
 	}
-	return UsageResult{Error: "未能从 /usage 输出解析出有效配额窗口。"}
+	return UsageResult{Error: msgUsageUnparsed}
 }
 
 func unmarshalUsageJSON(trimmed string) (map[string]any, bool) {
@@ -90,13 +90,13 @@ func detectUsageCircuitTrip(obj map[string]any) (bool, string) {
 			return false, ""
 		}
 		if n, ok := finiteNum(m["num_turns"]); ok && n != 0 {
-			return true, "检测到 /usage 返回了非零 num_turns（疑似触发了模型对话），已熔断禁用后续查询。"
+			return true, msgUsageCircuitNumTurns
 		}
 		if n, ok := finiteNum(m["numTurns"]); ok && n != 0 {
-			return true, "检测到 /usage 返回了非零 numTurns（疑似触发了模型对话），已熔断禁用后续查询。"
+			return true, msgUsageCircuitNumTurnsCamel
 		}
 		if cid := strings.TrimSpace(firstStr(m, "conversation_id", "conversationId")); cid != "" {
-			return true, "检测到 /usage 创建了会话 conversation_id，已熔断禁用后续查询以防产生额外用量。"
+			return true, msgUsageCircuitConvID
 		}
 		return false, ""
 	}
@@ -138,7 +138,7 @@ func extractUsageFromJSON(obj map[string]any) ([]UsageWindow, string, string) {
 			}
 			groupName := strings.TrimSpace(firstStr(gm, "label", "name", "title", "id"))
 			if groupName == "" {
-				groupName = fmt.Sprintf("分组 %d", gi+1)
+				groupName = msgUsageGroupFallback(gi + 1)
 			}
 			buckets, _ := gm["buckets"].([]any)
 			for bi, rawB := range buckets {
@@ -169,8 +169,8 @@ func extractUsageFromJSON(obj map[string]any) ([]UsageWindow, string, string) {
 			label string
 			hours int
 		}{
-			{[]string{"fiveHour", "five_hour", "5h"}, "5 小时配额", 5},
-			{[]string{"weekly", "seven_day", "sevenDay", "7d"}, "每周配额", 168},
+			{[]string{"fiveHour", "five_hour", "5h"}, msgWindowFiveHour, 5},
+			{[]string{"weekly", "seven_day", "sevenDay", "7d"}, msgWindowWeekly, 168},
 		} {
 			for _, k := range pair.keys {
 				if sub, ok := dataRoot[k].(map[string]any); ok {
@@ -215,11 +215,11 @@ func parseWindowMap(m map[string]any, group, fallbackID string) (UsageWindow, bo
 	hours := inferWindowHours(m, label)
 	if label == "" {
 		if hours >= 168 {
-			label = "每周配额"
+			label = msgWindowWeekly
 		} else if hours == 5 {
-			label = "5 小时配额"
+			label = msgWindowFiveHour
 		} else {
-			label = "模型配额"
+			label = msgWindowGeneric
 		}
 	}
 	id := strings.TrimSpace(firstStr(m, "id"))
@@ -244,6 +244,7 @@ func inferWindowHours(m map[string]any, label string) int {
 		}
 	}
 	lower := strings.ToLower(label + " " + firstStr(m, "window", "windowType", "period", "id"))
+	// i18n-exempt: 仅用于解析上游输出中的中文周期关键字。
 	switch {
 	case strings.Contains(lower, "week") || strings.Contains(lower, "7d") || strings.Contains(lower, "168") || strings.Contains(lower, "周"):
 		return 168
@@ -288,15 +289,16 @@ func parseUsageFromText(text string) []UsageWindow {
 		}
 		rem := clampPct(pct)
 		lowerCtx := strings.ToLower(m[0])
+		// i18n-exempt: 解析上游文本“已用”关键字。
 		if strings.Contains(lowerCtx, "used") || strings.Contains(lowerCtx, "已用") {
 			rem = clampPct(100 - pct)
 		}
 		hours := inferWindowHours(nil, m[1])
 		label := strings.TrimSpace(m[1])
 		if hours == 5 {
-			label = "5 小时配额"
+			label = msgWindowFiveHour
 		} else if hours == 168 {
-			label = "每周配额"
+			label = msgWindowWeekly
 		}
 		out = append(out, UsageWindow{
 			ID:               fmt.Sprintf("text_%d", i),

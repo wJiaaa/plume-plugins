@@ -16,7 +16,7 @@ import (
 func (c *SessionCoordinator) executeTurnOnThread(
 	ctx context.Context, run TurnRun, ensured ensuredThreadResult,
 	cwd, effectiveModel, effort, codexVersion string, turnPolicy policy.TurnPolicy,
-	tierVal string, hasTier, tierNull bool, mcpFP string, mcpNames []string, devInstrHash string, protectedDirs []string,
+	tierVal string, hasTier, tierNull bool, mcpFP string, mcpNames []string, devInstrHash string,
 ) pluginapi.EngineTurnResult {
 	threadID := ensured.threadID
 	req := run.Request()
@@ -236,8 +236,6 @@ func (c *SessionCoordinator) executeTurnOnThread(
 				PermissionMode:    req.PermissionMode,
 				ReadOnly:          req.ReadOnly,
 				CWD:               cwd,
-				ProtectedDirs:     protectedDirs,
-				TrustedMCPServers: mcpNames,
 				LookupFileChanges: fileChanges.LookupWithThread,
 			})
 		},

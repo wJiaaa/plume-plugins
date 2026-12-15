@@ -37,7 +37,7 @@ func TestToEngineSlashCommandsSanitizesForV21Schema(t *testing.T) {
 		})
 	}
 
-	got := toEngineSlashCommands(cmds)
+	got := toEngineSlashCommands(antigravity.EngineID, antigravity.DefaultDialect, cmds)
 	if len(got) != pluginapi.MaxEngineSlashCommands {
 		t.Fatalf("expected capped %d commands, got %d", pluginapi.MaxEngineSlashCommands, len(got))
 	}

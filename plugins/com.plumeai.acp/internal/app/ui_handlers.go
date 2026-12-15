@@ -1,13 +1,15 @@
-// ui_handlers.go 实现纯 Go 原生 UI（native_settings 与 rail_meter）的挂载、卸载、
-// 动作交互处理与纯手动配额查询调度（零后台自动轮询、零回合末自动刷配额）。
+// ui_handlers.go 实现 5 槽位原生 UI（native_settings 与条件化 Antigravity rail_meter）的挂载、卸载、
+// 动作交互处理与纯手动配额查询调度（零后台自动轮询、零回合末自动刷配额、保存设置仅退休受影响单一引擎池）。
 package app
 
 import (
 	"context"
 	"encoding/json"
-	"fmt"
+	"strings"
+	"sync"
 	"time"
 
+	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/presets"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/quota"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.acp/internal/ui"
 	"github.com/wJiaaa/plume/pkg/pluginapi"
@@ -39,7 +41,7 @@ func (p *Plugin) handleUIMount(ctx context.Context, req pluginapi.UIMountRequest
 		if err := p.publishNativeSettings(ctx, host); err != nil {
 			return err
 		}
-		p.probeCLIAsync(host, settings.OverridePath)
+		p.probeAllSlotsAsync(host, settings, false)
 		return nil
 	}
 
@@ -60,20 +62,41 @@ func (p *Plugin) handleUIMount(ctx context.Context, req pluginapi.UIMountRequest
 		if err := p.publishRailMeter(host); err != nil {
 			return err
 		}
-		p.probeCLIAsync(host, settings.OverridePath)
+		p.probeAntigravityAsync(host, settings.OverridePath, false)
 		return nil
 	}
 	return nil
 }
 
-func (p *Plugin) probeCLIAsync(host *pluginsdk.Host, overridePath string) {
+func (p *Plugin) probeAntigravityAsync(host *pluginsdk.Host, overridePath string, force bool) {
 	if host == nil {
 		return
 	}
 	go func() {
 		probeCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
-		_, _ = p.checkCLIVersion(probeCtx, host, overridePath, false)
+		_, _ = p.checkCLIVersionFor(probeCtx, host, presets.Default(), overridePath, force)
+		p.publishAllMountedUI(probeCtx, host)
+	}()
+}
+
+func (p *Plugin) probeAllSlotsAsync(host *pluginsdk.Host, settings NormalizedSettings, force bool) {
+	if host == nil {
+		return
+	}
+	go func() {
+		probeCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		var wg sync.WaitGroup
+		for _, preset := range presets.All() {
+			preset := preset
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				_, _ = p.checkCLIVersionFor(probeCtx, host, preset, settings.OverridePathFor(preset.ID), force)
+			}()
+		}
+		wg.Wait()
 		p.publishAllMountedUI(probeCtx, host)
 	}()
 }
@@ -123,18 +146,30 @@ func (p *Plugin) handleUIAction(ctx context.Context, req pluginapi.UIActionReque
 			if host != nil {
 				quota.ResetUsageCircuitState(bgCtx, newHostStoreAdapter(host))
 			}
-			_, _ = p.checkCLIVersion(bgCtx, host, settings.OverridePath, true)
+			var wg sync.WaitGroup
+			for _, preset := range presets.All() {
+				preset := preset
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					_, _ = p.checkCLIVersionFor(bgCtx, host, preset, settings.OverridePathFor(preset.ID), true)
+				}()
+			}
+			wg.Wait()
 			p.publishAllMountedUI(bgCtx, host)
 		}()
 		return nil
 
 	case ui.ActionRefreshModels:
 		p.mu.Lock()
-		if p.modelsLoading {
+		esAgy := p.engineState(presets.EngineAntigravity)
+		if esAgy.modelsLoading {
 			p.mu.Unlock()
 			return nil
 		}
-		p.modelsLoading = true
+		for _, es := range p.engines {
+			es.modelsLoading = true
+		}
 		p.formError = ""
 		p.formSuccess = ""
 		p.mu.Unlock()
@@ -143,11 +178,13 @@ func (p *Plugin) handleUIAction(ctx context.Context, req pluginapi.UIActionReque
 		go func() {
 			bgCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
-			_, err := p.runDiscovery(bgCtx, host, true)
+			_, err := p.listModels(bgCtx, pluginapi.EngineModelsRequest{Force: true}, host)
 			p.mu.Lock()
-			p.modelsLoading = false
+			for _, es := range p.engines {
+				es.modelsLoading = false
+			}
 			p.mu.Unlock()
-			if err == nil {
+			if err == nil && host != nil {
 				_ = host.NotifyProviderChanged(bgCtx, "models_refreshed")
 			}
 			_ = p.publishNativeSettings(bgCtx, host)
@@ -156,42 +193,70 @@ func (p *Plugin) handleUIAction(ctx context.Context, req pluginapi.UIActionReque
 
 	case ui.ActionSaveSettings:
 		cur := p.getSettings(ctx, host)
-		rawOverride := stringFromMap(values, ui.FieldOverridePath, "overridePath")
-		rawSandbox := stringFromMap(values, ui.FieldSandboxMode, "sandboxMode")
-		rawPolicy := stringFromMap(values, ui.FieldPermissionPolicy, "permissionPolicy")
+		rawOverride := cur.OverridePath
+		if v, ok := firstPresent(values, ui.FieldOverridePath, "overridePath"); ok {
+			if s, ok2 := v.(string); ok2 {
+				rawOverride = s
+			}
+		}
+		rawGemini := cur.OverridePathGemini
+		if v, ok := firstPresent(values, ui.FieldOverridePathGemini, "overridePathGemini"); ok {
+			if s, ok2 := v.(string); ok2 {
+				rawGemini = s
+			}
+		}
+		rawOpenCode := cur.OverridePathOpenCode
+		if v, ok := firstPresent(values, ui.FieldOverridePathOpenCode, "overridePathOpenCode"); ok {
+			if s, ok2 := v.(string); ok2 {
+				rawOpenCode = s
+			}
+		}
+		rawKiro := cur.OverridePathKiro
+		if v, ok := firstPresent(values, ui.FieldOverridePathKiro, "overridePathKiro"); ok {
+			if s, ok2 := v.(string); ok2 {
+				rawKiro = s
+			}
+		}
+		rawQwen := cur.OverridePathQwen
+		if v, ok := firstPresent(values, ui.FieldOverridePathQwen, "overridePathQwen"); ok {
+			if s, ok2 := v.(string); ok2 {
+				rawQwen = s
+			}
+		}
 		rawAutoTitle := cur.AutoTitleMode
 		if v, ok := firstPresent(values, ui.FieldAutoTitleMode, "autoTitleMode"); ok {
-			if s, ok := v.(string); ok {
+			if s, ok2 := v.(string); ok2 {
 				rawAutoTitle = s
 			}
 		}
-		rawBlocked := stringFromMap(values, ui.FieldExtraBlockedRoots, "extraBlockedRoots")
 
 		saved, retired, err := p.applySaveSettings(ctx, host, saveSettingsInput{
-			OverridePath:      rawOverride,
-			SandboxMode:       rawSandbox,
-			PermissionPolicy:  rawPolicy,
-			AutoTitleMode:     rawAutoTitle,
-			ExtraBlockedRoots: rawBlocked,
+			OverridePath:         rawOverride,
+			OverridePathGemini:   rawGemini,
+			OverridePathOpenCode: rawOpenCode,
+			OverridePathKiro:     rawKiro,
+			OverridePathQwen:     rawQwen,
+			AutoTitleMode:        rawAutoTitle,
 		})
 		if err != nil {
 			p.mu.Lock()
 			p.formDraft = &ui.SettingsFormValues{
-				OverridePath:      rawOverride,
-				SandboxMode:       rawSandbox,
-				PermissionPolicy:  rawPolicy,
-				AutoTitleMode:     rawAutoTitle,
-				ExtraBlockedRoots: rawBlocked,
+				OverridePath:         rawOverride,
+				OverridePathGemini:   rawGemini,
+				OverridePathOpenCode: rawOpenCode,
+				OverridePathKiro:     rawKiro,
+				OverridePathQwen:     rawQwen,
+				AutoTitleMode:        rawAutoTitle,
 			}
-			p.formError = err.Error()
+			p.formError = msgFormSaveFailedPrefix + err.Error()
 			p.formSuccess = ""
 			p.mu.Unlock()
 			return p.publishNativeSettings(ctx, host)
 		}
 
-		msg := "配置已保存并立即生效。"
+		msg := msgFormSettingsSaved
 		if retired > 0 {
-			msg = fmt.Sprintf("配置已保存，并已重建 %d 个受影响的共享进程池。", retired)
+			msg = msgFormSettingsSavedRetire
 		}
 		p.mu.Lock()
 		p.formDraft = nil
@@ -200,12 +265,13 @@ func (p *Plugin) handleUIAction(ctx context.Context, req pluginapi.UIActionReque
 		p.mu.Unlock()
 
 		_ = p.publishNativeSettings(ctx, host)
-		p.probeCLIAsync(host, saved.OverridePath)
-		// 宿主通知失败不影响设置持久化结果。
-		_ = host.HostAction(ctx, uischema.HostAction{
-			Kind:    uischema.HostActionNotify,
-			Payload: map[string]any{"message": "Antigravity 设置已保存", "tone": string(uischema.ToneSuccess)},
-		})
+		p.probeAllSlotsAsync(host, saved, false)
+		if host != nil {
+			_ = host.HostAction(ctx, uischema.HostAction{
+				Kind:    uischema.HostActionNotify,
+				Payload: map[string]any{"message": msgFormSettingsSaved, "tone": string(uischema.ToneSuccess)},
+			})
+		}
 		return nil
 	}
 	return nil
@@ -235,7 +301,7 @@ func (p *Plugin) executeManualUsageQuery(ctx context.Context, host *pluginsdk.Ho
 	p.mu.Lock()
 	if p.usageLoading {
 		p.mu.Unlock()
-		return quota.UsageResult{Error: "配额查询正在进行中，请稍候。"}
+		return quota.UsageResult{Error: "usage query already in progress"}
 	}
 	p.usageLoading = true
 	p.usageError = ""
@@ -247,19 +313,19 @@ func (p *Plugin) executeManualUsageQuery(ctx context.Context, host *pluginsdk.Ho
 func (p *Plugin) runManualUsageQueryBody(ctx context.Context, host *pluginsdk.Host) quota.UsageResult {
 	p.bindHost(host)
 	settings := p.getSettings(ctx, host)
-	cli, cliErr := p.checkCLIVersion(ctx, host, settings.OverridePath, false)
+	cli, cliErr := p.checkCLIVersionFor(ctx, host, presets.Default(), settings.OverridePath, false)
 	var cliVersion, cliFingerprint string
 	if cliErr == nil && cli.Found {
 		cliVersion = cli.Version
 		cliFingerprint = cli.Fingerprint
 	}
 	res := quota.QueryUsageManual(ctx, quota.QueryUsageOptions{
-		Bridge:       p.bridge,
 		Store:        newHostStoreAdapter(host),
 		OverridePath: settings.OverridePath,
 		CLIVersion:   cliVersion,
 		Fingerprint:  cliFingerprint,
 		Timeout:      p.opts.UsageTimeout,
+		Spawn:        p.spawnProcessFn(),
 	})
 
 	p.mu.Lock()
@@ -354,7 +420,7 @@ func stringFromMap(m map[string]any, keys ...string) string {
 	for _, k := range keys {
 		if v, ok := m[k]; ok {
 			if s, ok := v.(string); ok {
-				return s
+				return strings.TrimSpace(s)
 			}
 		}
 	}

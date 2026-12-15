@@ -1,5 +1,5 @@
 // dialect.go 实现 Antigravity (agy) ACP 薄方言扩展（嵌入 acpkit.BaseDialect）：
-// 启动规格构造、SemVer 版本比较、systemPrompt.append 元数据、中继子代理与 AGY 安全警告/MCP 策略补充。
+// 直跑进程规格构造、Plan/Default 模式提示、systemPrompt.append 元数据、中继子代理与 AGY 安全警告提取。
 package antigravity
 
 import (
@@ -9,19 +9,17 @@ import (
 
 	"github.com/wJiaaa/plume-plugins/pkg/acpkit"
 	"github.com/wJiaaa/plume-plugins/pkg/enginekit"
-	"github.com/wJiaaa/plume/pkg/pluginsdk"
 )
 
 const (
-	BinaryName              = "agy"
-	EngineID                = "antigravity"
-	DisplayName             = "Antigravity"
-	MinVersion              = "1.5.22"
-	PromptBudgetBytes       = 176 * 1024
-	DiffMaxBytes            = acpkit.MaxTurnEventDiffBytes
-	DiffMaxJSONBytes        = 240 * 1024
-	AgyAppDataAllowWriteDir = "~/.gemini/antigravity-cli"
-	HostTempDirPlaceholder  = "${PLUME_TEMP_DIR}"
+	BinaryName             = "agy"
+	EngineID               = "antigravity"
+	DisplayName            = "Antigravity"
+	MinVersion             = "1.5.22"
+	PromptBudgetBytes      = 176 * 1024
+	DiffMaxBytes           = acpkit.MaxTurnEventDiffBytes
+	DiffMaxJSONBytes       = 240 * 1024
+	HostTempDirPlaceholder = enginekit.TempDirArgPlaceholder
 )
 
 var (
@@ -39,22 +37,27 @@ type Dialect struct {
 	acpkit.BaseDialect
 }
 
+var (
+	_ acpkit.Dialect           = Dialect{}
+	_ acpkit.ModeHintDialect   = Dialect{}
+	_ acpkit.MCPPolicyDialect  = Dialect{}
+	_ acpkit.CompactionDialect = Dialect{}
+)
+
 // DefaultDialect 是全局无状态的 Antigravity 方言实例。
 var DefaultDialect = Dialect{
 	BaseDialect: acpkit.BaseDialect{ProviderName: EngineID},
 }
 
-// LaunchOptions 配置 agy 受控子进程启动选项。
+// LaunchOptions 配置直跑 agy 子进程启动选项。
 type LaunchOptions struct {
 	OverridePath     string
-	CWDMode          string
-	SandboxMode      string
-	AllowWriteDirs   []string
+	CWD              string
 	ExtraArgs        []string
 	Env              map[string]string
-	TempDir          bool
+	IsolatedTempDir  bool
 	TempDirEnvKey    string
-	TempDirSeedFiles []pluginsdk.ProcessTempDirSeedFile
+	TempDirSeedFiles []enginekit.TempDirSeedFile
 	GeminiDir        string
 }
 
@@ -66,8 +69,8 @@ func SanitizeLaunchArgs(extraArgs []string) []string {
 	return enginekit.StripDangerousCLIArgs(extraArgs)
 }
 
-// BuildLaunchSpec 构造受控 agy acp 子进程启动规格（强制 AGY_CLI_DISABLE_AUTO_UPDATE="true"）。
-func BuildLaunchSpec(opts LaunchOptions) acpkit.LaunchSpec {
+// BuildProcessSpec 构造直跑 agy acp 子进程启动规格（强制 AGY_CLI_DISABLE_AUTO_UPDATE="true"）。
+func BuildProcessSpec(opts LaunchOptions) enginekit.ProcessSpec {
 	args := append([]string(nil), FixedLaunchArgs...)
 	fixedSet := map[string]bool{"acp": true, "--process-per-session": true, "--disable-telemetry": true}
 	for _, a := range SanitizeLaunchArgs(opts.ExtraArgs) {
@@ -94,35 +97,39 @@ func BuildLaunchSpec(opts LaunchOptions) acpkit.LaunchSpec {
 	// 必须是字符串 "true" 而非 "1"，否则 agy 仍会尝试自动更新。
 	env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
 
-	cwdMode := opts.CWDMode
-	if cwdMode == "" {
-		cwdMode = "isolated-empty"
-	}
-	sandboxMode := opts.SandboxMode
-	if sandboxMode == "" {
-		sandboxMode = "workspace-write"
-	}
-	spec := acpkit.LaunchSpec{
+	spec := enginekit.ProcessSpec{
 		Binary:       BinaryName,
 		OverridePath: strings.TrimSpace(opts.OverridePath),
+		SearchHints:  BinarySearchHints(),
 		Args:         args,
+		CWD:          strings.TrimSpace(opts.CWD),
 		Env:          env,
 		StripEnv:     append([]string(nil), StripEnvPatterns...),
-		CWDMode:      cwdMode,
-		SandboxMode:  sandboxMode,
 	}
-	if len(opts.AllowWriteDirs) > 0 {
-		spec.AllowWriteDirs = append([]string(nil), opts.AllowWriteDirs...)
-	}
-	if opts.TempDir {
-		spec.TempDir = true
+	if opts.IsolatedTempDir {
+		spec.IsolatedTempDir = true
 		spec.TempDirEnvKey = strings.TrimSpace(opts.TempDirEnvKey)
 		if len(opts.TempDirSeedFiles) > 0 {
-			spec.TempDirSeedFiles = append([]pluginsdk.ProcessTempDirSeedFile(nil), opts.TempDirSeedFiles...)
+			spec.TempDirSeedFiles = append([]enginekit.TempDirSeedFile(nil), opts.TempDirSeedFiles...)
 		}
 	}
 	return spec
 }
+
+// PlanModeID 返回 Antigravity 的只读 Plan 模式标识。
+func (Dialect) PlanModeID() string { return "plan" }
+
+// AcceptsUnadvertisedHTTPMCP 仅 Antigravity 允许在未显式宣告 http 能力时直连 HTTP MCP，避免退化 Stdio Bridge。
+func (Dialect) AcceptsUnadvertisedHTTPMCP() bool { return true }
+
+// CompactMethod 返回空串（Antigravity 使用斜杠命令 /compact）。
+func (Dialect) CompactMethod() string { return "" }
+
+// CompactSlashCommand 返回 Antigravity 原生上下文压缩命令。
+func (Dialect) CompactSlashCommand() string { return "/compact" }
+
+// DefaultModeID 返回 Antigravity 的默认非 Plan 模式标识。
+func (Dialect) DefaultModeID() string { return "default" }
 
 // IsInteractionPermission 判定 AGY 入站权限请求是否属于 interaction_* 问答卡。
 func (Dialect) IsInteractionPermission(req acpkit.PermissionRequest) bool {
@@ -222,10 +229,11 @@ func SupportsSystemPromptAppend(initResult *acpkit.InitializeResult) bool {
 	if agy, ok := initResult.Meta["antigravity"].(map[string]any); ok && checkAgyMeta(agy) {
 		return true
 	}
-	if capsMeta, ok := initResult.AgentCapabilities["_meta"].(map[string]any); ok {
-		if agy, ok := capsMeta["antigravity"].(map[string]any); ok && checkAgyMeta(agy) {
-			return true
-		}
+	if agy, ok := initResult.Capabilities.Meta["antigravity"].(map[string]any); ok && checkAgyMeta(agy) {
+		return true
+	}
+	if agy, ok := initResult.Capabilities.Session.Meta["antigravity"].(map[string]any); ok && checkAgyMeta(agy) {
+		return true
 	}
 	return false
 }
@@ -242,56 +250,6 @@ func BuildSessionMeta(initResult *acpkit.InitializeResult, systemPromptAppend st
 			},
 		},
 	}
-}
-
-// EvaluatePermission 在 acpkit.EvaluatePermission 基础上补齐 AGY 的 option._meta 安全警告与 Run mcp_<server>_* 识别。
-func EvaluatePermission(req acpkit.PermissionRequest, evalCtx acpkit.PermissionEvalContext) acpkit.PermissionDecision {
-	if evalCtx.Dialect == nil {
-		evalCtx.Dialect = DefaultDialect
-	}
-	if HasSecurityWarning(req) {
-		if evalCtx.ReadOnly {
-			if base := acpkit.EvaluatePermission(req, evalCtx); base.Decision == "deny" {
-				return base
-			}
-		}
-		return acpkit.PermissionDecision{
-			Decision: "ask",
-			Reason:   "security_warning",
-			Risk:     "high",
-		}
-	}
-	dec := acpkit.EvaluatePermission(req, evalCtx)
-	if dec.Decision != "ask" || dec.Reason != "Manual approval required" {
-		return dec
-	}
-	mode := strings.ToLower(strings.TrimSpace(evalCtx.PermissionMode))
-	if (mode == "auto" || mode == "full") &&
-		!hasAnyCommandInput(req.ToolCall) &&
-		isTrustedAGYMCPCall(req.ToolCall, evalCtx.TrustedMCPServers) {
-		if optID, ok := findAllowOptionID(req.Options); ok {
-			return acpkit.PermissionDecision{
-				Decision: "auto_approve",
-				OptionID: optID,
-				Reason:   "auto_approve_host_mcp",
-			}
-		}
-	}
-	return dec
-}
-
-func findAllowOptionID(options []acpkit.PermissionOption) (string, bool) {
-	for _, opt := range options {
-		if opt.OptionID != "" && strings.EqualFold(strings.TrimSpace(opt.Kind), "allow_once") {
-			return opt.OptionID, true
-		}
-	}
-	for _, opt := range options {
-		if opt.OptionID != "" && strings.HasPrefix(strings.ToLower(strings.TrimSpace(opt.Kind)), "allow") {
-			return opt.OptionID, true
-		}
-	}
-	return "", false
 }
 
 // HasSecurityWarning 检测 req._meta、toolCall._meta 或任一 option._meta 是否携带 agy.security.warning。
@@ -327,46 +285,6 @@ func hasWarningKey(meta map[string]any, depth int) bool {
 			}
 		}
 		if sub, ok := v.(map[string]any); ok && hasWarningKey(sub, depth+1) {
-			return true
-		}
-	}
-	return false
-}
-
-func hasAnyCommandInput(tc *acpkit.PermissionToolCall) bool {
-	if tc == nil || len(tc.RawInput) == 0 {
-		return false
-	}
-	for k, v := range tc.RawInput {
-		switch strings.ToLower(strings.TrimSpace(k)) {
-		case "command", "cmd", "commandline", "command_line", "script", "shellcommand":
-			if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func isTrustedAGYMCPCall(tc *acpkit.PermissionToolCall, trusted []string) bool {
-	if tc == nil || len(trusted) == 0 {
-		return false
-	}
-	title := strings.TrimSpace(tc.Title)
-	if stripped, ok := stripRunToolPrefix(title); ok {
-		title = stripped
-	}
-	lowerTitle := strings.ToLower(title)
-	serverName := strings.ToLower(strings.TrimSpace(firstString(tc.RawInput, "ServerName", "serverName", "server_name")))
-	for _, srv := range trusted {
-		ts := strings.ToLower(strings.TrimSpace(srv))
-		if ts == "" {
-			continue
-		}
-		if strings.HasPrefix(lowerTitle, "mcp_"+ts+"_") || strings.HasPrefix(lowerTitle, "mcp__"+ts+"__") {
-			return true
-		}
-		if serverName == ts && (strings.Contains(lowerTitle, "mcp") || strings.EqualFold(tc.Kind, "other")) {
 			return true
 		}
 	}

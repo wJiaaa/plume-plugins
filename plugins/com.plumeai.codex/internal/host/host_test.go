@@ -2,115 +2,146 @@
 package host
 
 import (
+	"bufio"
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
 	"reflect"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/wJiaaa/plume-plugins/pkg/enginekit"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.codex/internal/protocol"
-	"github.com/wJiaaa/plume/pkg/pluginapi"
-	"github.com/wJiaaa/plume/pkg/pluginsdk"
 )
 
-type mockHostStdio struct {
-	mu          sync.Mutex
-	spawnCalls  []pluginsdk.ProcessSpawnRequest
-	nextProc    int
-	handlers    map[string][]func(pluginapi.ProcessStdioEvent)
-	anyHandlers []func(pluginapi.ProcessStdioEvent)
-	onSpawn     func(procID string, req pluginsdk.ProcessSpawnRequest)
-	onWrite     func(procID string, line []byte)
-	killed      []string
-	closedStdin []string
+type mockExitError struct {
+	code   int
+	signal string
 }
 
-func newMockHostStdio() *mockHostStdio {
-	return &mockHostStdio{handlers: make(map[string][]func(pluginapi.ProcessStdioEvent))}
+func (e mockExitError) Error() string  { return fmt.Sprintf("exit code=%d signal=%s", e.code, e.signal) }
+func (e mockExitError) ExitCode() int  { return e.code }
+func (e mockExitError) Signal() string { return e.signal }
+
+type mockDirectProcess struct {
+	id      string
+	pid     int
+	stdinR  *io.PipeReader
+	stdinW  *io.PipeWriter
+	stdoutR *io.PipeReader
+	stdoutW *io.PipeWriter
+	stderrR *io.PipeReader
+	stderrW *io.PipeWriter
+
+	exitOnce sync.Once
+	exitCh   chan struct{}
+	exitErr  error
 }
 
-func (m *mockHostStdio) Resolve(context.Context, pluginsdk.ProcessResolveRequest) (protocol.ResolveResult, error) {
-	return protocol.ResolveResult{Found: true, Path: "/usr/local/bin/codex", Fingerprint: "fp"}, nil
-}
-
-func (m *mockHostStdio) Spawn(_ context.Context, req pluginsdk.ProcessSpawnRequest) (pluginsdk.ProcessSpawnResult, error) {
-	m.mu.Lock()
-	m.nextProc++
-	pid := 1000 + m.nextProc
-	procID := fmt.Sprintf("proc-%d", m.nextProc)
-	m.spawnCalls = append(m.spawnCalls, req)
-	cb := m.onSpawn
-	m.mu.Unlock()
-	if cb != nil {
-		cb(procID, req)
+func newMockDirectProcess(id string, pid int, onWrite func(p *mockDirectProcess, line []byte)) *mockDirectProcess {
+	stdinR, stdinW := io.Pipe()
+	stdoutR, stdoutW := io.Pipe()
+	stderrR, stderrW := io.Pipe()
+	p := &mockDirectProcess{
+		id:      id,
+		pid:     pid,
+		stdinR:  stdinR,
+		stdinW:  stdinW,
+		stdoutR: stdoutR,
+		stdoutW: stdoutW,
+		stderrR: stderrR,
+		stderrW: stderrW,
+		exitCh:  make(chan struct{}),
 	}
-	return pluginsdk.ProcessSpawnResult{ProcID: procID, PID: pid}, nil
+	go func() {
+		defer func() { _ = stdinR.Close() }()
+		sc := bufio.NewScanner(stdinR)
+		sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+		for sc.Scan() {
+			if onWrite != nil {
+				onWrite(p, append([]byte(nil), sc.Bytes()...))
+			}
+		}
+	}()
+	return p
 }
 
-func (m *mockHostStdio) Write(_ context.Context, procID string, data []byte) (pluginsdk.ProcessWriteResult, error) {
-	m.mu.Lock()
-	cb := m.onWrite
-	m.mu.Unlock()
-	if cb != nil {
-		cb(procID, append([]byte(nil), data...))
-	}
-	return pluginsdk.ProcessWriteResult{BytesWritten: len(data)}, nil
+func (p *mockDirectProcess) Stdin() io.WriteCloser { return p.stdinW }
+func (p *mockDirectProcess) Stdout() io.ReadCloser { return p.stdoutR }
+func (p *mockDirectProcess) Stderr() io.ReadCloser { return p.stderrR }
+func (p *mockDirectProcess) PID() int              { return p.pid }
+func (p *mockDirectProcess) ResolvedCWD() string   { return "/tmp/isolated" }
+func (p *mockDirectProcess) TempDir() string       { return "" }
+func (p *mockDirectProcess) Wait() error {
+	<-p.exitCh
+	return p.exitErr
 }
-
-func (m *mockHostStdio) CloseStdin(_ context.Context, procID string) error {
-	m.mu.Lock()
-	m.closedStdin = append(m.closedStdin, procID)
-	m.mu.Unlock()
-	go m.emit(pluginapi.ProcessStdioEvent{ProcID: procID, Kind: "exit", ExitCode: 0})
+func (p *mockDirectProcess) CloseStdin() error { return p.stdinW.Close() }
+func (p *mockDirectProcess) Terminate(time.Duration) error {
+	p.finish(nil)
+	return nil
+}
+func (p *mockDirectProcess) Kill() error {
+	p.finish(mockExitError{code: -1, signal: "SIGKILL"})
 	return nil
 }
 
-func (m *mockHostStdio) Kill(_ context.Context, procID string, _ bool) (pluginsdk.ProcessKillResult, error) {
-	m.mu.Lock()
-	m.killed = append(m.killed, procID)
-	m.mu.Unlock()
-	return pluginsdk.ProcessKillResult{}, nil
-}
-
-func (m *mockHostStdio) OnEvent(procID string, fn func(pluginapi.ProcessStdioEvent)) func() {
-	m.mu.Lock()
-	m.handlers[procID] = append(m.handlers[procID], fn)
-	m.mu.Unlock()
-	return func() {}
-}
-
-func (m *mockHostStdio) OnAnyEvent(fn func(pluginapi.ProcessStdioEvent)) func() {
-	m.mu.Lock()
-	m.anyHandlers = append(m.anyHandlers, fn)
-	m.mu.Unlock()
-	return func() {}
-}
-
-func (m *mockHostStdio) emit(ev pluginapi.ProcessStdioEvent) {
-	m.mu.Lock()
-	list := append([]func(pluginapi.ProcessStdioEvent){}, m.handlers[ev.ProcID]...)
-	anyList := append([]func(pluginapi.ProcessStdioEvent){}, m.anyHandlers...)
-	m.mu.Unlock()
-	for _, fn := range list {
-		fn(ev)
-	}
-	for _, fn := range anyList {
-		fn(ev)
-	}
-}
-
-func (m *mockHostStdio) emitJSON(procID string, obj any) {
+func (p *mockDirectProcess) emitJSON(obj any) {
 	raw, _ := json.Marshal(obj)
-	raw = append(raw, '\n')
-	m.emit(pluginapi.ProcessStdioEvent{
-		ProcID:     procID,
-		Kind:       "stdout",
-		DataBase64: base64.StdEncoding.EncodeToString(raw),
+	_, _ = p.stdoutW.Write(append(raw, '\n'))
+}
+
+func (p *mockDirectProcess) emitStderr(text string) {
+	_, _ = p.stderrW.Write([]byte(text))
+}
+
+func (p *mockDirectProcess) finish(err error) {
+	p.exitOnce.Do(func() {
+		p.exitErr = err
+		_ = p.stdoutW.Close()
+		_ = p.stderrW.Close()
+		_ = p.stdinW.Close()
+		close(p.exitCh)
 	})
+}
+
+type mockHostSpawner struct {
+	mu         sync.Mutex
+	spawnCalls []enginekit.ProcessSpec
+	procs      []*mockDirectProcess
+	onSpawn    func(p *mockDirectProcess, spec enginekit.ProcessSpec)
+	onWrite    func(p *mockDirectProcess, line []byte)
+}
+
+func newMockHostSpawner() *mockHostSpawner { return &mockHostSpawner{} }
+
+func (m *mockHostSpawner) Spawn(_ context.Context, spec enginekit.ProcessSpec) (enginekit.Process, error) {
+	m.mu.Lock()
+	idx := len(m.procs) + 1
+	id := fmt.Sprintf("proc-%d", idx)
+	pid := 1000 + idx
+	onWrite := m.onWrite
+	onSpawn := m.onSpawn
+	p := newMockDirectProcess(id, pid, onWrite)
+	m.spawnCalls = append(m.spawnCalls, spec)
+	m.procs = append(m.procs, p)
+	m.mu.Unlock()
+	if onSpawn != nil {
+		onSpawn(p, spec)
+	}
+	return p, nil
+}
+
+func (m *mockHostSpawner) latestProc() *mockDirectProcess {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(m.procs) == 0 {
+		return nil
+	}
+	return m.procs[len(m.procs)-1]
 }
 
 func TestFilterSafeExtraArgs(t *testing.T) {
@@ -133,10 +164,10 @@ func TestFilterSafeExtraArgs(t *testing.T) {
 }
 
 func TestAppServerHostSingleflightSqliteRetryAndLineage(t *testing.T) {
-	stdio := newMockHostStdio()
+	spawner := newMockHostSpawner()
 	var attempts atomic.Int32
 
-	stdio.onWrite = func(procID string, data []byte) {
+	spawner.onWrite = func(p *mockDirectProcess, data []byte) {
 		var frame map[string]any
 		if json.Unmarshal(data, &frame) != nil {
 			return
@@ -147,12 +178,12 @@ func TestAppServerHostSingleflightSqliteRetryAndLineage(t *testing.T) {
 			if n == 1 {
 				// 首次启动模拟 sqlite 初始化失败，应自动退避重试。
 				go func() {
-					stdio.emit(pluginapi.ProcessStdioEvent{ProcID: procID, Kind: "stderr", Text: "failed to initialize sqlite state runtime: locked"})
-					stdio.emit(pluginapi.ProcessStdioEvent{ProcID: procID, Kind: "exit", ExitCode: 1})
+					p.emitStderr("failed to initialize sqlite state runtime: locked")
+					p.finish(mockExitError{code: 1})
 				}()
 				return
 			}
-			go stdio.emitJSON(procID, map[string]any{
+			go p.emitJSON(map[string]any{
 				"id":     frame["id"],
 				"result": map[string]any{"userAgent": "codex/0.155.0", "codexHome": "/tmp/codex"},
 			})
@@ -161,8 +192,9 @@ func TestAppServerHostSingleflightSqliteRetryAndLineage(t *testing.T) {
 
 	var rlMu sync.Mutex
 	var lastRL *protocol.AccountRateLimitSnapshot
+	rlUpdated := make(chan struct{}, 4)
 	h := New(Options{
-		ProcessStdio: stdio,
+		Spawn: spawner.Spawn,
 		GetSettings: func(context.Context) (protocol.PluginSettings, error) {
 			return protocol.PluginSettings{ExtraArgs: []string{"--profile", "dev", "--yolo"}}, nil
 		},
@@ -171,6 +203,10 @@ func TestAppServerHostSingleflightSqliteRetryAndLineage(t *testing.T) {
 			rlMu.Lock()
 			lastRL = s
 			rlMu.Unlock()
+			select {
+			case rlUpdated <- struct{}{}:
+			default:
+			}
 		},
 	})
 	defer h.Shutdown("test_done")
@@ -201,15 +237,15 @@ func TestAppServerHostSingleflightSqliteRetryAndLineage(t *testing.T) {
 		t.Fatalf("expected 2 spawn attempts (1 sqlite retry + 1 success), got %d", attempts.Load())
 	}
 
-	stdio.mu.Lock()
-	req := stdio.spawnCalls[1]
-	stdio.mu.Unlock()
-	if req.CWDMode != "isolated-empty" || req.SandboxMode != "none" {
-		t.Fatalf("unexpected spawn modes: cwd=%q sandbox=%q", req.CWDMode, req.SandboxMode)
+	spawner.mu.Lock()
+	spec := spawner.spawnCalls[1]
+	spawner.mu.Unlock()
+	if spec.CWD != "" || len(spec.SearchHints) == 0 {
+		t.Fatalf("expected empty isolated CWD and non-empty SearchHints, got cwd=%q hints=%d", spec.CWD, len(spec.SearchHints))
 	}
 	wantArgs := []string{"app-server", "-c", "thread_unload_delay_secs=0", "--profile", "dev"}
-	if !reflect.DeepEqual(req.Args, wantArgs) {
-		t.Fatalf("unexpected spawn args: got %v want %v", req.Args, wantArgs)
+	if !reflect.DeepEqual(spec.Args, wantArgs) {
+		t.Fatalf("unexpected spawn args: got %v want %v", spec.Args, wantArgs)
 	}
 
 	// 验证子线程血缘隔离：子线程普通通知不泄露给主线程，但子线程 ServerRequest 回流主线程。
@@ -224,8 +260,8 @@ func TestAppServerHostSingleflightSqliteRetryAndLineage(t *testing.T) {
 	})
 	defer dispose()
 
-	procID := *h.GetStatus().ProcID
-	stdio.emitJSON(procID, map[string]any{
+	proc := spawner.latestProc()
+	proc.emitJSON(map[string]any{
 		"method": "thread/started",
 		"params": map[string]any{
 			"thread": map[string]any{
@@ -235,12 +271,12 @@ func TestAppServerHostSingleflightSqliteRetryAndLineage(t *testing.T) {
 		},
 	})
 	// 子线程的普通 delta 应被隔离丢弃。
-	stdio.emitJSON(procID, map[string]any{
+	proc.emitJSON(map[string]any{
 		"method": "item/agentMessage/delta",
 		"params": map[string]any{"threadId": "child-thr", "delta": "secret child"},
 	})
 	// 子线程的审批请求应回流至主线程。
-	stdio.emitJSON(procID, map[string]any{
+	proc.emitJSON(map[string]any{
 		"id":     "sr-1",
 		"method": protocol.MethodCommandExecutionRequestApproval,
 		"params": map[string]any{"threadId": "child-thr"},
@@ -260,18 +296,29 @@ func TestAppServerHostSingleflightSqliteRetryAndLineage(t *testing.T) {
 	}
 
 	// 验证 rolling rateLimits 稀疏合并不会清空已有字段。
-	stdio.emitJSON(procID, map[string]any{
+	proc.emitJSON(map[string]any{
 		"method": "account/rateLimits/updated",
 		"params": map[string]any{"rateLimits": map[string]any{"planType": "pro", "primary": map[string]any{"usedPercent": 20}}},
 	})
-	stdio.emitJSON(procID, map[string]any{
+	proc.emitJSON(map[string]any{
 		"method": "account/rateLimits/updated",
 		"params": map[string]any{"rateLimits": map[string]any{"secondary": map[string]any{"usedPercent": 50}}},
 	})
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		rlMu.Lock()
+		snap := lastRL
+		rlMu.Unlock()
+		if snap != nil && snap.PlanType != nil && *snap.PlanType == "pro" && snap.Primary != nil && snap.Secondary != nil {
+			return
+		}
+		select {
+		case <-rlUpdated:
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
 	rlMu.Lock()
 	snap := lastRL
 	rlMu.Unlock()
-	if snap == nil || snap.PlanType == nil || *snap.PlanType != "pro" || snap.Primary == nil || snap.Secondary == nil {
-		t.Fatalf("expected sparse rate limit merge to preserve planType & primary: %+v", snap)
-	}
+	t.Fatalf("expected sparse rate limit merge to preserve planType & primary: %+v", snap)
 }
