@@ -13,7 +13,7 @@ import (
 )
 
 // Dialect 封装不同 ACP Agent 之间的协议方言差异；
-// 具体插件（如 com.plumeai.acp）可嵌入 BaseDialect 并按需覆盖特定方言行为。
+// 具体插件（如 com.plumeai.antigravity）可嵌入 BaseDialect 并按需覆盖特定方言行为。
 type Dialect interface {
 	// Name 返回方言标识名称（如 "acp"、"antigravity"），用于子代理 provider 标注与诊断。
 	Name() string
