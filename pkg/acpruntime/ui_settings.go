@@ -18,22 +18,26 @@ const (
 	ActionRefreshModels = "refresh_models"
 	ActionSaveSettings  = "save_settings"
 
-	FieldOverridePath            = "override_path"
-	FieldAutoTitleMode           = "auto_title_mode"
-	FieldSSEStallRecoveryEnabled = "sse_stall_recovery_enabled"
-	FieldSSEStallThresholdSec    = "sse_stall_threshold_sec"
-	FieldSSEStallMaxRetries      = "sse_stall_max_retries"
+	FieldOverridePath              = "override_path"
+	FieldAutoTitleMode             = "auto_title_mode"
+	FieldDisconnectRecoveryEnabled = "disconnect_recovery_enabled"
+	FieldDisconnectMaxRetries      = "disconnect_max_retries"
+	FieldSSEStallRecoveryEnabled   = "sse_stall_recovery_enabled"
+	FieldSSEStallThresholdSec      = "sse_stall_threshold_sec"
+	FieldSSEStallMaxRetries        = "sse_stall_max_retries"
 
 	maxDisplayModels = 24
 )
 
 // SettingsFormValues 表示单引擎原生设置页表单的当前展示值。
 type SettingsFormValues struct {
-	OverridePath            string
-	AutoTitleMode           string
-	SSEStallRecoveryEnabled bool
-	SSEStallThresholdSec    string
-	SSEStallMaxRetries      string
+	OverridePath              string
+	AutoTitleMode             string
+	DisconnectRecoveryEnabled bool
+	DisconnectMaxRetries      string
+	SSEStallRecoveryEnabled   bool
+	SSEStallThresholdSec      string
+	SSEStallMaxRetries        string
 }
 
 // NativeSettingsState 聚合生成单引擎 native_settings 原生 UI 文档所需的全部状态。
@@ -241,6 +245,34 @@ func buildSingleEnginePreferenceNodes(m uiMessages, st NativeSettingsState) []ui
 			},
 		})
 	}
+
+	if len(nodes) > 0 {
+		nodes = append(nodes, uischema.Node{Kind: uischema.NodeDivider})
+	}
+	disconnectRetriesVal := normalizeSelectValue(st.Form.DisconnectMaxRetries, []string{"retry_1", "retry_2", "retry_3", "retry_4", "retry_5"}, "retry_2")
+	nodes = append(nodes,
+		uischema.Node{
+			Kind:    uischema.NodeToggle,
+			ID:      FieldDisconnectRecoveryEnabled,
+			Label:   m.fieldDisconnectEnabled,
+			Value:   st.Form.DisconnectRecoveryEnabled,
+			Tooltip: m.tipDisconnectEnabled,
+		},
+		uischema.Node{
+			Kind:    uischema.NodeSelect,
+			ID:      FieldDisconnectMaxRetries,
+			Label:   m.fieldDisconnectMaxRetries,
+			Value:   disconnectRetriesVal,
+			Tooltip: m.tipDisconnectMaxRetries,
+			Options: []uischema.Option{
+				{ID: "retry_1", Label: m.optSSEStallRetry1},
+				{ID: "retry_2", Label: m.optSSEStallRetry2},
+				{ID: "retry_3", Label: m.optSSEStallRetry3},
+				{ID: "retry_4", Label: m.optRetry4},
+				{ID: "retry_5", Label: m.optRetry5},
+			},
+		},
+	)
 
 	if st.Engine.SupportsSSEStallRecovery {
 		if len(nodes) > 0 {

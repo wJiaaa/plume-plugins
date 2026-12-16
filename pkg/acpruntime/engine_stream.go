@@ -36,32 +36,34 @@ type turnStreamState struct {
 	terminal         *acpkit.TerminalStreamDecoder
 	subagent         *acpkit.SubagentTranslator
 
-	mu                  sync.Mutex
-	textBuf             strings.Builder
-	thinkingBuf         strings.Builder
-	compactDraft        strings.Builder
-	noticeBuf           strings.Builder
-	tools               map[string]*trackedToolCall
-	oversizedToolCalls  map[string]bool
-	latestCfgOpts       []acpkit.ConfigOption
-	planSeq             int
-	currentMode         string
-	lastSessionTitle    string
-	knownContextWindow  int
-	peakContextTokens   int
-	sawUsageAfterText   bool
-	compacted           bool
-	poisoned            bool
-	fatalNoticeErr      string
-	verificationReq     bool
-	verificationURL     string
-	verNoticeOffset     int
-	hasVerOffset        bool
-	replaying           bool
-	pendingPermissions  int
-	pendingElicitations int
-	onLiveActivity      func()
-	bgGuard             *BackgroundTaskGuard
+	mu                     sync.Mutex
+	textBuf                strings.Builder
+	thinkingBuf            strings.Builder
+	compactDraft           strings.Builder
+	noticeBuf              strings.Builder
+	tools                  map[string]*trackedToolCall
+	oversizedToolCalls     map[string]bool
+	latestCfgOpts          []acpkit.ConfigOption
+	planSeq                int
+	currentMode            string
+	lastSessionTitle       string
+	knownContextWindow     int
+	peakContextTokens      int
+	sawUsageAfterText      bool
+	compacted              bool
+	poisoned               bool
+	fatalNoticeErr         string
+	verificationReq        bool
+	verificationURL        string
+	verNoticeOffset        int
+	hasVerOffset           bool
+	replaying              bool
+	sawLiveProgress        bool
+	pendingPermissions     int
+	pendingElicitations    int
+	interactionInterrupted bool
+	onLiveActivity         func()
+	bgGuard                *BackgroundTaskGuard
 }
 
 func newTurnStreamState(
@@ -149,11 +151,32 @@ func (s *turnStreamState) isReplaying() bool {
 func (s *turnStreamState) touchActivity() {
 	s.mu.Lock()
 	replaying := s.replaying
+	if !replaying {
+		s.sawLiveProgress = true
+	}
 	fn := s.onLiveActivity
 	s.mu.Unlock()
 	if !replaying && fn != nil {
 		fn()
 	}
+}
+
+func (s *turnStreamState) hasLiveProgress() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.sawLiveProgress
+}
+
+func (s *turnStreamState) markInteractionInterrupted() {
+	s.mu.Lock()
+	s.interactionInterrupted = true
+	s.mu.Unlock()
+}
+
+func (s *turnStreamState) hasPendingOrInterruptedInteraction() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.pendingPermissions > 0 || s.pendingElicitations > 0 || s.interactionInterrupted
 }
 
 func (s *turnStreamState) activeForegroundToolCount() int {

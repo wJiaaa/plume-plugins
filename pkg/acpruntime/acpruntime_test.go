@@ -47,6 +47,15 @@ func TestSettingsValidationAndSingleEngineUI(t *testing.T) {
 	if _, err := ValidateAutoTitleMode("invalid"); err == nil {
 		t.Fatal("expected invalid auto title mode rejected")
 	}
+	if _, err := ValidateDisconnectMaxRetries(9); err == nil {
+		t.Fatal("expected disconnect max retries > 5 rejected")
+	}
+	if got, err := ValidateDisconnectMaxRetries(0); err != nil || got != DefaultDisconnectMaxRetries {
+		t.Fatalf("expected 0 normalized to default %d, got %d err=%v", DefaultDisconnectMaxRetries, got, err)
+	}
+	if !defaultSettings().DisconnectRecoveryEnabled || defaultSettings().DisconnectMaxRetries != DefaultDisconnectMaxRetries {
+		t.Fatalf("unexpected default disconnect recovery settings: %+v", defaultSettings())
+	}
 	if _, err := ValidateSSEStallThresholdSec(30); err == nil {
 		t.Fatal("expected threshold < 60 rejected")
 	}
@@ -73,6 +82,9 @@ func TestSettingsValidationAndSingleEngineUI(t *testing.T) {
 	thinStr := string(rawThin)
 	if !strings.Contains(thinStr, FieldOverridePath) {
 		t.Fatalf("expected override_path field in thin engine settings: %s", thinStr)
+	}
+	if !strings.Contains(thinStr, FieldDisconnectRecoveryEnabled) || !strings.Contains(thinStr, FieldDisconnectMaxRetries) {
+		t.Fatalf("expected disconnect recovery fields in all ACP engine settings: %s", thinStr)
 	}
 	if strings.Contains(thinStr, FieldAutoTitleMode) {
 		t.Fatalf("unexpected auto_title_mode field in Gemini settings")

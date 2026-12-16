@@ -1,6 +1,6 @@
 // engine_turn.go 实现单引擎 ACP 回合动作路由（default/oneshot/title/compact/fork）与主回合调度：
-// 连接池复用、回放防污染建联、首轮真实模型目录热替换、模式/配置项下发、SSE 静默看门狗恢复、
-// 可选验证续跑钩子、标准真实用量上报（绝不伪造 InputTokens）与会话持久化。
+// 连接池复用、回放防污染建联、原会话失效回落告警、首轮真实模型目录热替换、模式/配置项下发、
+// 断连自动续连与 SSE 静默看门狗恢复、可选验证续跑钩子、标准真实用量上报与会话持久化。
 package acpruntime
 
 import (
@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/wJiaaa/plume-plugins/pkg/acpkit"
@@ -218,131 +217,178 @@ func (p *Plugin) executeTurnAttempt(
 		OnOversizedToolCall:  stream.markOversizedToolCall,
 	}
 
-	endSetup, err := pool.BeginSessionSetup(profileKey)
-	if err != nil {
-		close(promptDone)
-		return pluginapi.EngineTurnResult{StopReason: "error", ErrorMessage: err.Error()}, false
-	}
-	defer endSetup()
-
-	sessCWD := canonicalCWD
-	if sessCWD == "" {
-		sessCWD = entry.TempDir
-	}
-	estOut, err := establishSession(ctx, establishSessionParams{
-		Engine:       engine,
-		Hooks:        p.cfg.Hooks,
-		Pool:         pool,
-		ProfileKey:   profileKey,
-		Conn:         entry.Conn,
-		Handlers:     handlers,
-		LaunchFP:     launchFP,
-		Persisted:    persisted,
-		SessionCWD:   sessCWD,
-		ExtraRoots:   extraRoots,
-		HostMCP:      req.MCPServers,
-		SelfExec:     p.selfExecutable(),
-		SysDelivery:  sysDelivery,
-		ResetSession: req.ResetSession,
-		OnReplaying:  stream.setReplaying,
-	})
-	if err != nil {
-		close(promptDone)
-		return p.classifyTurnError(err, cli.SSHEnvVar, canonicalCWD), false
-	}
-	sessRes := estOut.Result.Session
-	isNewSession := estOut.Result.Action == "created"
-	rec.mu.Lock()
-	rec.nativeSessionID = sessRes.SessionID
-	rec.mu.Unlock()
-	stream.nativeSessionID = sessRes.SessionID
-	stream.seedPeakTokens(persistedPeak(persisted, isNewSession))
-
-	unreg := estOut.Unregister
-	if !estOut.PreRegistered {
-		unreg, err = pool.RegisterSession(profileKey, sessRes.SessionID, handlers)
-	}
-	endSetup()
-	if err != nil {
-		close(promptDone)
-		return pluginapi.EngineTurnResult{StopReason: "error", ErrorMessage: err.Error()}, false
-	}
+	var (
+		sessCWD          string
+		estOut           establishSessionOutcome
+		sessRes          acpkit.SessionNewResult
+		isNewSession     bool
+		unreg            func()
+		optOut           applyOptionsOutcome
+		effectiveModelID string
+	)
 	defer func() {
 		if unreg != nil {
 			unreg()
 		}
 	}()
-	if g := stream.backgroundGuard(); g != nil {
-		g.OnTurnStart(sessRes.SessionID)
+
+	reacquireAfterSetupDisconnect := func() bool {
+		if unreg != nil {
+			unreg()
+			unreg = nil
+		}
+		pool.Retire(profileKey, acpkit.CloseReasonDisconnectRecovery)
+		nextEntry, acqErr := pool.Acquire(ctx, profileKey, engine.ProcessSpec(settings.OverridePath, canonicalCWD))
+		if acqErr != nil || nextEntry == nil || nextEntry.Conn == nil {
+			return false
+		}
+		entry = nextEntry
+		sysDelivery = ResolveSystemPromptDelivery(engine.Dialect, &entry.InitResult, req.SystemPromptAppend)
+		rec.mu.Lock()
+		rec.conn = entry.Conn
+		rec.mu.Unlock()
+		stream.setCodec(entry.Conn.Codec())
+		stream.setMCPBridge(entry.Conn.MCPBridge())
+		stream.setBackgroundGuard(p.backgroundGuardFor(entry.Conn))
+		return true
 	}
 
-	p.rememberSessionProfile(req.SessionID, profileKey)
+	for setupAttempt := 0; ; setupAttempt++ {
+		endSetup, setupErr := pool.BeginSessionSetup(profileKey)
+		if setupErr != nil {
+			if setupAttempt == 0 && p.canRetrySetupDisconnect(ctx, rec, settings, profileKey, req.TurnID, setupErr, entry.Conn, stream) && reacquireAfterSetupDisconnect() {
+				continue
+			}
+			close(promptDone)
+			return pluginapi.EngineTurnResult{StopReason: "error", ErrorMessage: setupErr.Error()}, false
+		}
 
-	p.ingestSessionDiscoveredModels(ctx, run.Host, cli, sessRes, stream.latestConfigOptions())
+		sessCWD = canonicalCWD
+		if sessCWD == "" {
+			sessCWD = entry.TempDir
+		}
+		estOut, err = establishSession(ctx, establishSessionParams{
+			Engine:       engine,
+			Hooks:        p.cfg.Hooks,
+			Pool:         pool,
+			ProfileKey:   profileKey,
+			Conn:         entry.Conn,
+			Handlers:     handlers,
+			LaunchFP:     launchFP,
+			Persisted:    persisted,
+			SessionCWD:   sessCWD,
+			ExtraRoots:   extraRoots,
+			HostMCP:      req.MCPServers,
+			SelfExec:     p.selfExecutable(),
+			SysDelivery:  sysDelivery,
+			ResetSession: req.ResetSession,
+			OnReplaying:  stream.setReplaying,
+		})
+		if err != nil {
+			endSetup()
+			if setupAttempt == 0 && p.canRetrySetupDisconnect(ctx, rec, settings, profileKey, req.TurnID, err, entry.Conn, stream) && reacquireAfterSetupDisconnect() {
+				continue
+			}
+			close(promptDone)
+			return p.classifyTurnError(err, cli.SSHEnvVar, canonicalCWD), false
+		}
+		sessRes = estOut.Result.Session
+		isNewSession = estOut.Result.Action == "created"
+		rec.mu.Lock()
+		rec.nativeSessionID = sessRes.SessionID
+		rec.mu.Unlock()
+		stream.nativeSessionID = sessRes.SessionID
+		stream.seedPeakTokens(persistedPeak(persisted, isNewSession))
 
-	optOut, optErr := applySessionOptions(ctx, applyOptionsInput{
-		Engine:           engine,
-		Hooks:            p.cfg.Hooks,
-		Conn:             entry.Conn,
-		SessionRes:       &sessRes,
-		LatestConfigOpts: stream.latestConfigOptions(),
-		LatestModeID:     stream.latestModeID(),
-		PreferredDefMode: estOut.Result.DefaultModeID,
-		PermissionMode:   req.PermissionMode,
-		ReadOnly:         req.ReadOnly,
-		ModelID:          modelID,
-		ThinkingEffort:   req.ThinkingEffort,
-	})
-	effectiveModelID := optOut.EffectiveModelID
-	if optErr != nil {
-		if IsModelRejectedErr(optErr) {
-			if modelID != "" && p.cfg.Hooks.IsUnknownModelRetryable != nil && p.cfg.Hooks.IsUnknownModelRetryable(optErr) {
-				fbOut, fbErr := applySessionOptions(ctx, applyOptionsInput{
-					Engine:           engine,
-					Hooks:            p.cfg.Hooks,
-					Conn:             entry.Conn,
-					SessionRes:       &sessRes,
-					LatestConfigOpts: stream.latestConfigOptions(),
-					LatestModeID:     stream.latestModeID(),
-					PreferredDefMode: estOut.Result.DefaultModeID,
-					PermissionMode:   req.PermissionMode,
-					ReadOnly:         req.ReadOnly,
-					ModelID:          "",
-					ThinkingEffort:   req.ThinkingEffort,
-				})
-				if fbErr != nil {
-					close(promptDone)
-					return p.classifyTurnError(fbErr, cli.SSHEnvVar, canonicalCWD), false
-				}
-				optOut = fbOut
-				effectiveModelID = ""
-			} else {
-				if persisted != nil && persisted.NativeSessionID != "" {
-					preserved := *persisted
-					preserved.Poisoned = false
-					preserved.UpdatedAt = p.Now().UnixMilli()
-					p.saveSessionState(req.SessionID, run.SessionStore(), preserved)
-				} else if sessRes.SessionID != "" {
-					p.saveSessionState(req.SessionID, run.SessionStore(), acpkit.PersistedSessionState{
-						EngineID:                engine.ID,
-						LaunchConfigFingerprint: launchFP,
-						NativeSessionID:         sessRes.SessionID,
-						CanonicalCWD:            canonicalCWD,
-						AdditionalDirectories:   extraRoots,
-						Poisoned:                false,
-						SupportsPlanMode:        engine.SupportsPlanMode,
-						MCPFingerprint:          acpkit.ComputeMCPFingerprint(req.MCPServers),
-						MCPServerKeys:           acpkit.CollectMCPServerKeys(req.MCPServers),
-						UpdatedAt:               p.Now().UnixMilli(),
+		unreg = estOut.Unregister
+		if !estOut.PreRegistered {
+			unreg, err = pool.RegisterSession(profileKey, sessRes.SessionID, handlers)
+		}
+		endSetup()
+		if err != nil {
+			if setupAttempt == 0 && p.canRetrySetupDisconnect(ctx, rec, settings, profileKey, req.TurnID, err, entry.Conn, stream) && reacquireAfterSetupDisconnect() {
+				continue
+			}
+			close(promptDone)
+			return pluginapi.EngineTurnResult{StopReason: "error", ErrorMessage: err.Error()}, false
+		}
+		if g := stream.backgroundGuard(); g != nil {
+			g.OnTurnStart(sessRes.SessionID)
+		}
+
+		p.rememberSessionProfile(req.SessionID, profileKey)
+
+		p.ingestSessionDiscoveredModels(ctx, run.Host, cli, sessRes, stream.latestConfigOptions())
+
+		var optErr error
+		optOut, optErr = applySessionOptions(ctx, applyOptionsInput{
+			Engine:           engine,
+			Hooks:            p.cfg.Hooks,
+			Conn:             entry.Conn,
+			SessionRes:       &sessRes,
+			LatestConfigOpts: stream.latestConfigOptions(),
+			LatestModeID:     stream.latestModeID(),
+			PreferredDefMode: estOut.Result.DefaultModeID,
+			PermissionMode:   req.PermissionMode,
+			ReadOnly:         req.ReadOnly,
+			ModelID:          modelID,
+			ThinkingEffort:   req.ThinkingEffort,
+		})
+		effectiveModelID = optOut.EffectiveModelID
+		if optErr != nil {
+			if IsModelRejectedErr(optErr) {
+				if modelID != "" && p.cfg.Hooks.IsUnknownModelRetryable != nil && p.cfg.Hooks.IsUnknownModelRetryable(optErr) {
+					fbOut, fbErr := applySessionOptions(ctx, applyOptionsInput{
+						Engine:           engine,
+						Hooks:            p.cfg.Hooks,
+						Conn:             entry.Conn,
+						SessionRes:       &sessRes,
+						LatestConfigOpts: stream.latestConfigOptions(),
+						LatestModeID:     stream.latestModeID(),
+						PreferredDefMode: estOut.Result.DefaultModeID,
+						PermissionMode:   req.PermissionMode,
+						ReadOnly:         req.ReadOnly,
+						ModelID:          "",
+						ThinkingEffort:   req.ThinkingEffort,
 					})
+					if fbErr != nil {
+						close(promptDone)
+						return p.classifyTurnError(fbErr, cli.SSHEnvVar, canonicalCWD), false
+					}
+					optOut = fbOut
+					effectiveModelID = ""
+				} else {
+					if persisted != nil && persisted.NativeSessionID != "" {
+						preserved := *persisted
+						preserved.Poisoned = false
+						preserved.UpdatedAt = p.Now().UnixMilli()
+						p.saveSessionState(req.SessionID, run.SessionStore(), preserved)
+					} else if sessRes.SessionID != "" {
+						p.saveSessionState(req.SessionID, run.SessionStore(), acpkit.PersistedSessionState{
+							EngineID:                engine.ID,
+							LaunchConfigFingerprint: launchFP,
+							NativeSessionID:         sessRes.SessionID,
+							CanonicalCWD:            canonicalCWD,
+							AdditionalDirectories:   extraRoots,
+							Poisoned:                false,
+							SupportsPlanMode:        engine.SupportsPlanMode,
+							MCPFingerprint:          acpkit.ComputeMCPFingerprint(req.MCPServers),
+							MCPServerKeys:           acpkit.CollectMCPServerKeys(req.MCPServers),
+							UpdatedAt:               p.Now().UnixMilli(),
+						})
+					}
+					close(promptDone)
+					return p.classifyTurnError(optErr, cli.SSHEnvVar, canonicalCWD), false
+				}
+			} else {
+				if setupAttempt == 0 && p.canRetrySetupDisconnect(ctx, rec, settings, profileKey, req.TurnID, optErr, entry.Conn, stream) && reacquireAfterSetupDisconnect() {
+					continue
 				}
 				close(promptDone)
 				return p.classifyTurnError(optErr, cli.SSHEnvVar, canonicalCWD), false
 			}
-		} else {
-			close(promptDone)
-			return p.classifyTurnError(optErr, cli.SSHEnvVar, canonicalCWD), false
 		}
+		break
 	}
 	stream.setNativeAutoActive(optOut.ModeResult.NativeAutoActive)
 	if w := p.knownContextWindow(effectiveModelID); w > 0 {
@@ -350,6 +396,7 @@ func (p *Plugin) executeTurnAttempt(
 	}
 
 	knownCmds := p.resolveKnownSlashCommands()
+	effectiveUserText := resolveEffectiveTurnUserText(req)
 	briefingAlreadyDelivered := !isNewSession && persisted != nil && persisted.BriefingDelivered
 	pendingReinject := persisted != nil && persisted.PendingCompactionReinject && !isNewSession
 	prevSysHash := ""
@@ -361,7 +408,7 @@ func (p *Plugin) executeTurnAttempt(
 		prevSysText = p.lastSystemPromptFor(req.SessionID)
 	}
 	assembled := AssembleTurnPrompt(enginekit.PromptAssemblyInput{
-		UserText:                      req.Text,
+		UserText:                      effectiveUserText,
 		Briefing:                      req.Briefing,
 		SystemPromptAppend:            req.SystemPromptAppend,
 		PreviousSystemPromptAppend:    prevSysText,
@@ -379,7 +426,7 @@ func (p *Plugin) executeTurnAttempt(
 	promptCaps := ResolvePromptCapabilities(&entry.InitResult)
 	blocks, err := BuildPromptBlocksWithOptions(ctx, PromptBuildOptions{
 		Host:              run.Host,
-		UserText:          req.Text,
+		UserText:          effectiveUserText,
 		PrefixText:        prefixText,
 		Attachments:       req.Attachments,
 		Caps:              promptCaps,
@@ -394,9 +441,18 @@ func (p *Plugin) executeTurnAttempt(
 		return pluginapi.EngineTurnResult{StopReason: "error", ErrorMessage: err.Error()}, false
 	}
 
+	rebuiltFromLostSession := estOut.Result.FallbackFromRecovery ||
+		(persisted != nil && persisted.Poisoned && strings.TrimSpace(persisted.NativeSessionID) != "")
+	if rebuiltFromLostSession && !req.ResetSession && isNewSession {
+		stream.emit(pluginapi.EngineTurnEvent{
+			Kind: "warning",
+			Text: msgSessionFallbackRebuilt(engine.DisplayName, deliveredBriefing),
+		})
+	}
+
 	currentConn := entry.Conn
 	currentSessID := sessRes.SessionID
-	promptRes, promptErr, stalled, stallMsg := p.runPromptWithStallWatchdog(
+	promptRes, promptErr, stalled, stallMsg := p.runPromptWithRecovery(
 		ctx, promptCtx, run, settings, pool, profileKey, launchFP,
 		canonicalCWD, extraRoots, sessCWD, sysDelivery, effectiveModelID, estOut.Result.DefaultModeID,
 		rec, stream, handlers, &currentConn, &unreg, currentSessID, blocks,
@@ -444,7 +500,8 @@ func (p *Plugin) executeTurnAttempt(
 			g.MarkTurnClearOnNextStart(currentSessID)
 		}
 	}
-	nextBriefingDelivered := deliveredBriefing || briefingAlreadyDelivered || turnSucceeded
+	// 仅在回合成功或已有实时流式推进时标记新注入的 Briefing 已送达，防止新建会话首帧写败后下次续聊丢失摘要。
+	nextBriefingDelivered := briefingAlreadyDelivered || turnSucceeded || (deliveredBriefing && stream.hasLiveProgress())
 	nextSysHash := prevSysHash
 	if turnSucceeded {
 		nextSysHash = assembled.NextSystemPromptHash
@@ -514,312 +571,6 @@ func (p *Plugin) executeTurnAttempt(
 		out.CacheWriteTokens = promptRes.Usage.CachedWriteTokens
 	}
 	return SanitizeTurnResult(out), false
-}
-
-func (p *Plugin) runPromptWithStallWatchdog(
-	outerCtx context.Context,
-	turnCtx context.Context,
-	run pluginsdk.EngineTurnRun,
-	settings NormalizedSettings,
-	pool *acpkit.SharedServerPool,
-	profileKey string,
-	launchFP string,
-	canonicalCWD string,
-	extraRoots []string,
-	sessCWD string,
-	sysDelivery acpkit.SystemPromptDelivery,
-	effectiveModelID string,
-	defaultModeID string,
-	rec *activeTurnRecord,
-	stream *turnStreamState,
-	handlers acpkit.SessionHandlers,
-	connPtr **acpkit.Connection,
-	unregPtr *func(),
-	nativeSessionID string,
-	initialBlocks []acpkit.ContentBlock,
-) (acpkit.PromptResult, error, bool, string) {
-	req := run.Request
-	engine := p.cfg.Engine
-
-	var (
-		stateMu          sync.Mutex
-		currentConn      = *connPtr
-		currentFlight    = rec.flight
-		recoveryAttempts = 0
-		activeStallCh    chan stallAction
-		activeCancel     context.CancelFunc
-		activeAbort      func()
-	)
-
-	watchdog := newStallWatchdog(stallWatchdogConfig{
-		PluginID:            p.pluginID(),
-		Clock:               p.opts.WatchdogClock,
-		TickInterval:        p.opts.StallTickInterval,
-		DiagnosticThreshold: p.opts.StallDiagThreshold,
-		RecoveryThreshold:   time.Duration(settings.SSEStallThresholdSec) * time.Second,
-		LogFunc:             p.opts.StallLogFunc,
-		Probe: func() stallProbeState {
-			stateMu.Lock()
-			conn := currentConn
-			fl := currentFlight
-			used := recoveryAttempts
-			stateMu.Unlock()
-
-			perms, elicits := stream.pendingInteractionCounts()
-			bgScope := BackgroundGuardNone
-			if g := stream.backgroundGuard(); g != nil {
-				bgScope = g.Scope(nativeSessionID)
-			}
-			var ws acpkit.WriteStateSnapshot
-			if conn != nil {
-				ws = conn.WriteState()
-			}
-			return stallProbeState{
-				PluginID:            p.pluginID(),
-				EngineID:            engine.ID,
-				SupportsRecovery:    engine.SupportsSSEStallRecovery,
-				ActiveToolCount:     stream.activeForegroundToolCount(),
-				PendingPermissions:  perms,
-				PendingElicitations: elicits,
-				BackgroundScope:     bgScope,
-				WriteState:          ws,
-				InFlightPrompts:     fl.inFlightCount(),
-				Replaying:           stream.isReplaying(),
-				Cancelled:           rec.wasCancelled() || outerCtx.Err() != nil,
-				HasFatalOrVerif:     stream.hasFatalOrVerification(),
-				RecoveryEnabled:     settings.SSEStallRecoveryEnabled,
-				AttemptsUsed:        used,
-				MaxRetries:          settings.SSEStallMaxRetries,
-			}
-		},
-	})
-	stream.setOnLiveActivity(watchdog.TouchActivity)
-	defer stream.setOnLiveActivity(nil)
-
-	watchdog.Start(turnCtx, func(act stallAction) {
-		stateMu.Lock()
-		ch := activeStallCh
-		cancelFn := activeCancel
-		abortFn := activeAbort
-		stateMu.Unlock()
-		if ch != nil {
-			select {
-			case ch <- act:
-			default:
-			}
-		}
-		if cancelFn != nil {
-			cancelFn()
-		}
-		if abortFn != nil {
-			abortFn()
-		}
-	})
-	defer watchdog.Stop()
-
-	currentBlocks := initialBlocks
-	for {
-		attemptCtx, attemptCancel := context.WithCancel(turnCtx)
-		stallCh := make(chan stallAction, 1)
-
-		stateMu.Lock()
-		activeStallCh = stallCh
-		activeCancel = attemptCancel
-		fl := currentFlight
-		activeAbort = fl.forceAbort
-		conn := currentConn
-		stateMu.Unlock()
-
-		attemptDone := fl.startPrimary(attemptCtx, conn, nativeSessionID, currentBlocks)
-		promptRes, promptErr := fl.waitAll(func() bool {
-			return rec.wasCancelled() || attemptCtx.Err() != nil
-		}, func() {
-			stream.insertSteerBoundary()
-		})
-		attemptCancel()
-
-		stateMu.Lock()
-		activeStallCh = nil
-		activeCancel = nil
-		activeAbort = nil
-		stateMu.Unlock()
-
-		if rec.wasCancelled() || outerCtx.Err() != nil {
-			return promptRes, promptErr, false, ""
-		}
-
-		var triggered stallAction
-		select {
-		case triggered = <-stallCh:
-		default:
-			return promptRes, promptErr, false, ""
-		}
-
-		if triggered == stallActionBudgetExhausted {
-			p.cleanupStalledAttempt(turnCtx, pool, profileKey, req.TurnID, nativeSessionID, attemptDone, conn)
-			msg := msgSSEStallExhausted(engine.DisplayName, settings.SSEStallMaxRetries)
-			stream.emit(pluginapi.EngineTurnEvent{Kind: "warning", Text: msg})
-			return promptRes, nil, true, msg
-		}
-
-		stateMu.Lock()
-		recoveryAttempts++
-		attemptNum := recoveryAttempts
-		stateMu.Unlock()
-
-		stream.emit(pluginapi.EngineTurnEvent{
-			Kind:        "retry",
-			Attempt:     attemptNum,
-			MaxAttempts: settings.SSEStallMaxRetries,
-			Text:        msgSSEStallRecovering(engine.DisplayName, attemptNum, settings.SSEStallMaxRetries),
-		})
-
-		softCtx, softCancel := context.WithTimeout(turnCtx, acpkit.CancelWriteTimeout)
-		cancelRes := pool.CancelSessionWithCascade(softCtx, profileKey, nativeSessionID, attemptDone, acpkit.CancelWriteTimeout)
-		softCancel()
-		if rec.wasCancelled() || outerCtx.Err() != nil {
-			return promptRes, context.Canceled, false, ""
-		}
-
-		if !cancelRes.Converged() {
-			if p.otherActiveTurnsOnProfile(profileKey, req.TurnID) > 0 {
-				msg := msgSSEStallSharedProcSkip(engine.DisplayName)
-				stream.emit(pluginapi.EngineTurnEvent{Kind: "warning", Text: msg})
-				return promptRes, nil, true, msg
-			}
-
-			if *unregPtr != nil {
-				(*unregPtr)()
-				*unregPtr = nil
-			}
-			pool.Retire(profileKey, acpkit.CloseReasonSSEStallRecovery)
-
-			newEntry, acqErr := pool.Acquire(turnCtx, profileKey, engine.ProcessSpec(settings.OverridePath, canonicalCWD))
-			if rec.wasCancelled() || outerCtx.Err() != nil {
-				return promptRes, context.Canceled, false, ""
-			}
-			if acqErr != nil || newEntry == nil || newEntry.Conn == nil {
-				msg := msgSSEStallReloadFailed(engine.DisplayName)
-				stream.emit(pluginapi.EngineTurnEvent{Kind: "warning", Text: msg})
-				return promptRes, nil, true, msg
-			}
-
-			endSetup, setupErr := pool.BeginSessionSetup(profileKey)
-			if setupErr != nil {
-				msg := msgSSEStallReloadFailed(engine.DisplayName)
-				stream.emit(pluginapi.EngineTurnEvent{Kind: "warning", Text: msg})
-				return promptRes, nil, true, msg
-			}
-			reloadTarget := &acpkit.PersistedSessionState{
-				EngineID:                engine.ID,
-				LaunchConfigFingerprint: launchFP,
-				NativeSessionID:         nativeSessionID,
-				CanonicalCWD:            canonicalCWD,
-				AdditionalDirectories:   extraRoots,
-				Poisoned:                false,
-				MCPFingerprint:          acpkit.ComputeMCPFingerprint(req.MCPServers),
-				MCPServerKeys:           acpkit.CollectMCPServerKeys(req.MCPServers),
-			}
-			estOut, estErr := establishSession(turnCtx, establishSessionParams{
-				Engine:       engine,
-				Hooks:        p.cfg.Hooks,
-				Pool:         pool,
-				ProfileKey:   profileKey,
-				Conn:         newEntry.Conn,
-				Handlers:     handlers,
-				LaunchFP:     launchFP,
-				Persisted:    reloadTarget,
-				SessionCWD:   sessCWD,
-				ExtraRoots:   extraRoots,
-				HostMCP:      req.MCPServers,
-				SelfExec:     p.selfExecutable(),
-				SysDelivery:  sysDelivery,
-				ResetSession: false,
-				OnReplaying:  stream.setReplaying,
-			})
-			if rec.wasCancelled() || outerCtx.Err() != nil {
-				if estOut.Unregister != nil {
-					estOut.Unregister()
-				}
-				endSetup()
-				return promptRes, context.Canceled, false, ""
-			}
-			if estErr != nil || estOut.Result.Action == "created" || estOut.Result.Session.SessionID != nativeSessionID {
-				if estOut.Unregister != nil {
-					estOut.Unregister()
-				}
-				if estErr == nil && estOut.Result.Session.SessionID != "" && estOut.Result.Session.SessionID != nativeSessionID && newEntry.Conn.SupportsSessionClose() {
-					cctx, ccancel := context.WithTimeout(context.Background(), 2*time.Second)
-					_ = newEntry.Conn.SessionClose(cctx, estOut.Result.Session.SessionID, 2*time.Second)
-					ccancel()
-				}
-				endSetup()
-				msg := msgSSEStallReloadFailed(engine.DisplayName)
-				stream.emit(pluginapi.EngineTurnEvent{Kind: "warning", Text: msg})
-				return promptRes, nil, true, msg
-			}
-
-			newUnreg := estOut.Unregister
-			if !estOut.PreRegistered {
-				var regErr error
-				newUnreg, regErr = pool.RegisterSession(profileKey, nativeSessionID, handlers)
-				if regErr != nil {
-					endSetup()
-					msg := msgSSEStallReloadFailed(engine.DisplayName)
-					stream.emit(pluginapi.EngineTurnEvent{Kind: "warning", Text: msg})
-					return promptRes, nil, true, msg
-				}
-			}
-			*unregPtr = newUnreg
-			endSetup()
-
-			if optOut, optErr := applySessionOptions(turnCtx, applyOptionsInput{
-				Engine:           engine,
-				Hooks:            p.cfg.Hooks,
-				Conn:             newEntry.Conn,
-				SessionRes:       &estOut.Result.Session,
-				LatestConfigOpts: stream.latestConfigOptions(),
-				LatestModeID:     stream.latestModeID(),
-				PreferredDefMode: defaultModeID,
-				PermissionMode:   req.PermissionMode,
-				ReadOnly:         req.ReadOnly,
-				ModelID:          effectiveModelID,
-				ThinkingEffort:   req.ThinkingEffort,
-			}); optErr == nil {
-				stream.setNativeAutoActive(optOut.ModeResult.NativeAutoActive)
-			}
-
-			*connPtr = newEntry.Conn
-			stream.setCodec(newEntry.Conn.Codec())
-			stream.setMCPBridge(newEntry.Conn.MCPBridge())
-			stream.setBackgroundGuard(p.backgroundGuardFor(newEntry.Conn))
-			rec.mu.Lock()
-			rec.conn = newEntry.Conn
-			rec.mu.Unlock()
-			stateMu.Lock()
-			currentConn = newEntry.Conn
-			stateMu.Unlock()
-		}
-
-		if !waitContextDelay(turnCtx, stallBackoffDuration(p.opts.StallBackoffs, attemptNum)) {
-			return promptRes, context.Canceled, false, ""
-		}
-		if rec.wasCancelled() || outerCtx.Err() != nil {
-			return promptRes, context.Canceled, false, ""
-		}
-
-		stream.insertSteerBoundary()
-		nextFlight := newTurnFlight(p.pluginID())
-		rec.mu.Lock()
-		rec.flight = nextFlight
-		rec.mu.Unlock()
-		stateMu.Lock()
-		currentFlight = nextFlight
-		stateMu.Unlock()
-
-		currentBlocks = []acpkit.ContentBlock{{Type: acpkit.ContentTypeText, Text: SSEStallResumePrompt}}
-		watchdog.ResetForNextAttempt()
-	}
 }
 
 func (p *Plugin) cleanupStalledAttempt(

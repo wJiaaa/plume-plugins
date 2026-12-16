@@ -16,11 +16,18 @@ import (
 )
 
 const (
-	SettingKeyOverridePath            = "override_path"
-	SettingKeyAutoTitleMode           = "auto_title_mode"
-	SettingKeySSEStallRecoveryEnabled = "sse_stall_recovery_enabled"
-	SettingKeySSEStallThresholdSec    = "sse_stall_threshold_sec"
-	SettingKeySSEStallMaxRetries      = "sse_stall_max_retries"
+	SettingKeyOverridePath              = "override_path"
+	SettingKeyAutoTitleMode             = "auto_title_mode"
+	SettingKeyDisconnectRecoveryEnabled = "disconnect_recovery_enabled"
+	SettingKeyDisconnectMaxRetries      = "disconnect_max_retries"
+	SettingKeySSEStallRecoveryEnabled   = "sse_stall_recovery_enabled"
+	SettingKeySSEStallThresholdSec      = "sse_stall_threshold_sec"
+	SettingKeySSEStallMaxRetries        = "sse_stall_max_retries"
+
+	DefaultDisconnectRecoveryEnabled = true
+	DefaultDisconnectMaxRetries      = 2
+	MinDisconnectMaxRetries          = 1
+	MaxDisconnectMaxRetries          = 5
 
 	DefaultSSEStallRecoveryEnabled = false
 	DefaultSSEStallThresholdSec    = 180
@@ -38,11 +45,13 @@ const (
 
 // NormalizedSettings 描述校验归一化后的单引擎 ACP 插件设置快照。
 type NormalizedSettings struct {
-	OverridePath            string `json:"overridePath"`
-	AutoTitleMode           string `json:"autoTitleMode"`
-	SSEStallRecoveryEnabled bool   `json:"sseStallRecoveryEnabled"`
-	SSEStallThresholdSec    int    `json:"sseStallThresholdSec"`
-	SSEStallMaxRetries      int    `json:"sseStallMaxRetries"`
+	OverridePath              string `json:"overridePath"`
+	AutoTitleMode             string `json:"autoTitleMode"`
+	DisconnectRecoveryEnabled bool   `json:"disconnectRecoveryEnabled"`
+	DisconnectMaxRetries      int    `json:"disconnectMaxRetries"`
+	SSEStallRecoveryEnabled   bool   `json:"sseStallRecoveryEnabled"`
+	SSEStallThresholdSec      int    `json:"sseStallThresholdSec"`
+	SSEStallMaxRetries        int    `json:"sseStallMaxRetries"`
 }
 
 // ValidateOverridePath 校验可选 CLI 覆盖路径（空串允许，非空须为绝对路径且不含控制字符/相对穿越）。
@@ -77,6 +86,17 @@ func ValidateAutoTitleMode(raw string) (string, error) {
 	default:
 		return "", errors.New(msgUnsupportedAutoTitleMode(v))
 	}
+}
+
+// ValidateDisconnectMaxRetries 校验单回合最大断连自动续连次数（0 归为默认值 2 次，允许 1–5 次）。
+func ValidateDisconnectMaxRetries(n int) (int, error) {
+	if n == 0 {
+		return DefaultDisconnectMaxRetries, nil
+	}
+	if n < MinDisconnectMaxRetries || n > MaxDisconnectMaxRetries {
+		return 0, errors.New(msgInvalidDisconnectMaxRetries(n))
+	}
+	return n, nil
 }
 
 // ValidateSSEStallThresholdSec 校验 SSE 静默自动恢复阈值（0 归为默认值 180 秒，允许 60–600 秒）。
@@ -165,10 +185,12 @@ func BuildProfileKey(engineID, launchFingerprint, canonicalCWD string, extraRoot
 
 func defaultSettings() NormalizedSettings {
 	return NormalizedSettings{
-		AutoTitleMode:           DefaultAutoTitleMode,
-		SSEStallRecoveryEnabled: DefaultSSEStallRecoveryEnabled,
-		SSEStallThresholdSec:    DefaultSSEStallThresholdSec,
-		SSEStallMaxRetries:      DefaultSSEStallMaxRetries,
+		AutoTitleMode:             DefaultAutoTitleMode,
+		DisconnectRecoveryEnabled: DefaultDisconnectRecoveryEnabled,
+		DisconnectMaxRetries:      DefaultDisconnectMaxRetries,
+		SSEStallRecoveryEnabled:   DefaultSSEStallRecoveryEnabled,
+		SSEStallThresholdSec:      DefaultSSEStallThresholdSec,
+		SSEStallMaxRetries:        DefaultSSEStallMaxRetries,
 	}
 }
 
@@ -240,6 +262,14 @@ func (p *Plugin) getSettings(ctx context.Context, host *pluginsdk.Host) Normaliz
 				}
 			}
 		}
+		if enabled, ok := readBoolSetting(ctx, host, SettingKeyDisconnectRecoveryEnabled); ok {
+			s.DisconnectRecoveryEnabled = enabled
+		}
+		if retries, ok := readIntSetting(ctx, host, SettingKeyDisconnectMaxRetries); ok {
+			if v, err := ValidateDisconnectMaxRetries(retries); err == nil {
+				s.DisconnectMaxRetries = v
+			}
+		}
 		if p.cfg.Engine.SupportsSSEStallRecovery {
 			if enabled, ok := readBoolSetting(ctx, host, SettingKeySSEStallRecoveryEnabled); ok {
 				s.SSEStallRecoveryEnabled = enabled
@@ -273,6 +303,12 @@ func (p *Plugin) saveSettings(ctx context.Context, host *pluginsdk.Host, next No
 			if err := host.Settings().Set(ctx, SettingKeyAutoTitleMode, next.AutoTitleMode); err != nil {
 				return false, err
 			}
+		}
+		if err := host.Settings().Set(ctx, SettingKeyDisconnectRecoveryEnabled, next.DisconnectRecoveryEnabled); err != nil {
+			return false, err
+		}
+		if err := host.Settings().Set(ctx, SettingKeyDisconnectMaxRetries, next.DisconnectMaxRetries); err != nil {
+			return false, err
 		}
 		if p.cfg.Engine.SupportsSSEStallRecovery {
 			if err := host.Settings().Set(ctx, SettingKeySSEStallRecoveryEnabled, next.SSEStallRecoveryEnabled); err != nil {

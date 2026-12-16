@@ -5,6 +5,7 @@ package acpruntime
 import (
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/wJiaaa/plume-plugins/pkg/acpkit"
@@ -363,6 +364,65 @@ func firstExplicitToolName(upd map[string]any) string {
 		}
 	}
 	return metaNamespacedToolName(meta)
+}
+
+type abortedToolSnapshot struct {
+	id       string
+	toolName string
+	rawIn    json.RawMessage
+	output   string
+}
+
+// abortInFlightToolsForRecovery 在进程断连/静默重启续跑前收口旧进程遗留的在途前台工具与子代理，
+// 避免宿主工具卡长期停留在运行态、阻塞中间步落盘或令 activeForegroundToolCount 永久大于 0。
+func (s *turnStreamState) abortInFlightToolsForRecovery(reason string) {
+	s.flushNoticeBuffer()
+
+	s.mu.Lock()
+	ids := make([]string, 0, len(s.tools))
+	for id, tc := range s.tools {
+		if tc != nil && !tc.done {
+			ids = append(ids, id)
+		}
+	}
+	sort.Strings(ids)
+	aborted := make([]abortedToolSnapshot, 0, len(ids))
+	for _, id := range ids {
+		tc := s.tools[id]
+		tc.done = true
+		rawIn, _ := json.Marshal(tc.rawInput)
+		out := reason
+		if tc.hasOutput && strings.TrimSpace(tc.lastOutput) != "" {
+			out = tc.lastOutput + "\n[" + reason + "]"
+		}
+		aborted = append(aborted, abortedToolSnapshot{
+			id:       id,
+			toolName: tc.toolName,
+			rawIn:    rawIn,
+			output:   out,
+		})
+	}
+	// 清空旧进程工具索引，防止重启后的新 CLI 从相同 toolCallId 计数器重新编号时与已终态记录冲突。
+	s.tools = make(map[string]*trackedToolCall)
+	s.oversizedToolCalls = make(map[string]bool)
+	s.mu.Unlock()
+
+	for _, item := range aborted {
+		s.emit(pluginapi.EngineTurnEvent{
+			Kind:       "tool_done",
+			ToolCallID: item.id,
+			ToolName:   item.toolName,
+			ToolInput:  item.rawIn,
+			ToolOutput: item.output,
+			IsError:    true,
+		})
+	}
+	s.subagent.FinishAll(true, reason)
+	s.terminal.Reset()
+	if len(aborted) > 0 {
+		// 显式切分步骤，使宿主立即落盘旧进程已收口步骤并开启干净的新步骤。
+		s.emit(pluginapi.EngineTurnEvent{Kind: "step_start"})
+	}
 }
 
 func hasNumericExitCodeInUpdate(upd map[string]any) bool {

@@ -47,7 +47,12 @@ func (s *turnStreamState) isTurnCancelled() bool {
 }
 
 func (s *turnStreamState) handlePermission(ctx context.Context, req acpkit.PermissionRequest) acpkit.PermissionOutcome {
-	if s.isTurnCancelled() || (ctx != nil && ctx.Err() != nil) {
+	if s.isTurnCancelled() {
+		return acpkit.PermissionOutcome{Outcome: "cancelled"}
+	}
+	if ctx != nil && ctx.Err() != nil {
+		// 因为连接中断可能在审批回调刚进入时就已取消入站 ctx，所以提前退出前也必须留痕阻止误自动续跑。
+		s.markInteractionInterrupted()
 		return acpkit.PermissionOutcome{Outcome: "cancelled"}
 	}
 	s.mu.Lock()
@@ -78,6 +83,10 @@ func (s *turnStreamState) handlePermission(ctx context.Context, req acpkit.Permi
 	}
 
 	out := acpkit.BridgePermission(ictx, s.run, req, bridgeCtx)
+	if ctx != nil && ctx.Err() != nil && !s.isTurnCancelled() {
+		// 因为连接中断会取消入站交互 ctx 并触发 defer 归零计数，所以显式留痕阻止误自动续跑。
+		s.markInteractionInterrupted()
+	}
 	if s.isTurnCancelled() {
 		return acpkit.PermissionOutcome{Outcome: "cancelled"}
 	}
@@ -85,7 +94,11 @@ func (s *turnStreamState) handlePermission(ctx context.Context, req acpkit.Permi
 }
 
 func (s *turnStreamState) handleElicitation(ctx context.Context, req acpkit.ElicitationRequest) acpkit.ElicitationResult {
-	if s.isTurnCancelled() || (ctx != nil && ctx.Err() != nil) {
+	if s.isTurnCancelled() {
+		return acpkit.ElicitationResult{Action: "cancel"}
+	}
+	if ctx != nil && ctx.Err() != nil {
+		s.markInteractionInterrupted()
 		return acpkit.ElicitationResult{Action: "cancel"}
 	}
 	s.mu.Lock()
@@ -105,6 +118,9 @@ func (s *turnStreamState) handleElicitation(ctx context.Context, req acpkit.Elic
 	defer cleanup()
 
 	res := acpkit.BridgeElicitation(ictx, s.run, req)
+	if ctx != nil && ctx.Err() != nil && !s.isTurnCancelled() {
+		s.markInteractionInterrupted()
+	}
 	if s.isTurnCancelled() {
 		return acpkit.ElicitationResult{Action: "cancel"}
 	}

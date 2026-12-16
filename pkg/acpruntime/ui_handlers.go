@@ -170,6 +170,18 @@ func (p *Plugin) handleUIAction(ctx context.Context, req pluginapi.UIActionReque
 				}
 			}
 		}
+		rawDisconnectEnabled := cur.DisconnectRecoveryEnabled
+		if v, ok := values[FieldDisconnectRecoveryEnabled]; ok {
+			if b, ok2 := parseActionBool(v); ok2 {
+				rawDisconnectEnabled = b
+			}
+		}
+		rawDisconnectRetries := cur.DisconnectMaxRetries
+		if v, ok := values[FieldDisconnectMaxRetries]; ok {
+			if n, ok2 := parseActionInt(v); ok2 {
+				rawDisconnectRetries = n
+			}
+		}
 		rawStallEnabled := cur.SSEStallRecoveryEnabled
 		rawStallThreshold := cur.SSEStallThresholdSec
 		rawStallRetries := cur.SSEStallMaxRetries
@@ -192,20 +204,24 @@ func (p *Plugin) handleUIAction(ctx context.Context, req pluginapi.UIActionReque
 		}
 
 		saved, retired, err := p.applySaveSettings(ctx, host, saveSettingsInput{
-			OverridePath:            rawOverride,
-			AutoTitleMode:           rawAutoTitle,
-			SSEStallRecoveryEnabled: rawStallEnabled,
-			SSEStallThresholdSec:    rawStallThreshold,
-			SSEStallMaxRetries:      rawStallRetries,
+			OverridePath:              rawOverride,
+			AutoTitleMode:             rawAutoTitle,
+			DisconnectRecoveryEnabled: rawDisconnectEnabled,
+			DisconnectMaxRetries:      rawDisconnectRetries,
+			SSEStallRecoveryEnabled:   rawStallEnabled,
+			SSEStallThresholdSec:      rawStallThreshold,
+			SSEStallMaxRetries:        rawStallRetries,
 		})
 		if err != nil {
 			p.mu.Lock()
 			p.formDraft = &SettingsFormValues{
-				OverridePath:            rawOverride,
-				AutoTitleMode:           rawAutoTitle,
-				SSEStallRecoveryEnabled: rawStallEnabled,
-				SSEStallThresholdSec:    "sec_" + strconv.Itoa(rawStallThreshold),
-				SSEStallMaxRetries:      "retry_" + strconv.Itoa(rawStallRetries),
+				OverridePath:              rawOverride,
+				AutoTitleMode:             rawAutoTitle,
+				DisconnectRecoveryEnabled: rawDisconnectEnabled,
+				DisconnectMaxRetries:      "retry_" + strconv.Itoa(rawDisconnectRetries),
+				SSEStallRecoveryEnabled:   rawStallEnabled,
+				SSEStallThresholdSec:      "sec_" + strconv.Itoa(rawStallThreshold),
+				SSEStallMaxRetries:        "retry_" + strconv.Itoa(rawStallRetries),
 			}
 			p.formError = msgFormSaveFailedPrefix + err.Error()
 			p.formSuccess = ""
@@ -314,11 +330,13 @@ func (p *Plugin) buildSettingsState(ctx context.Context, host *pluginsdk.Host) N
 	authWarning := p.authWarning
 
 	form := SettingsFormValues{
-		OverridePath:            settings.OverridePath,
-		AutoTitleMode:           settings.AutoTitleMode,
-		SSEStallRecoveryEnabled: settings.SSEStallRecoveryEnabled,
-		SSEStallThresholdSec:    "sec_" + strconv.Itoa(settings.SSEStallThresholdSec),
-		SSEStallMaxRetries:      "retry_" + strconv.Itoa(settings.SSEStallMaxRetries),
+		OverridePath:              settings.OverridePath,
+		AutoTitleMode:             settings.AutoTitleMode,
+		DisconnectRecoveryEnabled: settings.DisconnectRecoveryEnabled,
+		DisconnectMaxRetries:      "retry_" + strconv.Itoa(settings.DisconnectMaxRetries),
+		SSEStallRecoveryEnabled:   settings.SSEStallRecoveryEnabled,
+		SSEStallThresholdSec:      "sec_" + strconv.Itoa(settings.SSEStallThresholdSec),
+		SSEStallMaxRetries:        "retry_" + strconv.Itoa(settings.SSEStallMaxRetries),
 	}
 	if p.formDraft != nil {
 		form = *p.formDraft
@@ -369,11 +387,13 @@ func (p *Plugin) buildSettingsState(ctx context.Context, host *pluginsdk.Host) N
 }
 
 type saveSettingsInput struct {
-	OverridePath            string
-	AutoTitleMode           string
-	SSEStallRecoveryEnabled bool
-	SSEStallThresholdSec    int
-	SSEStallMaxRetries      int
+	OverridePath              string
+	AutoTitleMode             string
+	DisconnectRecoveryEnabled bool
+	DisconnectMaxRetries      int
+	SSEStallRecoveryEnabled   bool
+	SSEStallThresholdSec      int
+	SSEStallMaxRetries        int
 }
 
 func (p *Plugin) applySaveSettings(ctx context.Context, host *pluginsdk.Host, in saveSettingsInput) (NormalizedSettings, int, error) {
@@ -387,6 +407,10 @@ func (p *Plugin) applySaveSettings(ctx context.Context, host *pluginsdk.Host, in
 		if err != nil {
 			return NormalizedSettings{}, 0, err
 		}
+	}
+	disconnectRetries, err := ValidateDisconnectMaxRetries(in.DisconnectMaxRetries)
+	if err != nil {
+		return NormalizedSettings{}, 0, err
 	}
 	thresholdSec := DefaultSSEStallThresholdSec
 	maxRetries := DefaultSSEStallMaxRetries
@@ -404,11 +428,13 @@ func (p *Plugin) applySaveSettings(ctx context.Context, host *pluginsdk.Host, in
 	}
 
 	next := NormalizedSettings{
-		OverridePath:            vOver,
-		AutoTitleMode:           autoTitleMode,
-		SSEStallRecoveryEnabled: stallEnabled,
-		SSEStallThresholdSec:    thresholdSec,
-		SSEStallMaxRetries:      maxRetries,
+		OverridePath:              vOver,
+		AutoTitleMode:             autoTitleMode,
+		DisconnectRecoveryEnabled: in.DisconnectRecoveryEnabled,
+		DisconnectMaxRetries:      disconnectRetries,
+		SSEStallRecoveryEnabled:   stallEnabled,
+		SSEStallThresholdSec:      thresholdSec,
+		SSEStallMaxRetries:        maxRetries,
 	}
 	pathChanged, err := p.saveSettings(ctx, host, next)
 	if err != nil {

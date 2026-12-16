@@ -408,6 +408,18 @@ func (c *Connection) runPromptTurnOnce(
 		}
 		return PromptResult{}, ctx.Err(), true
 	}
+	// 因为读循环的断连回调可能早于 writeAllBytes 返回写错，所以这里短暂等待 promptWritten 确认帧是否未完整写出。
+	if !IsRequestWriteError(err) {
+		timer := time.NewTimer(200 * time.Millisecond)
+		select {
+		case werr := <-promptWritten:
+			timer.Stop()
+			if werr != nil {
+				err = wrapRequestWriteErr("session/prompt", err)
+			}
+		case <-timer.C:
+		}
+	}
 	return res, err, false
 }
 

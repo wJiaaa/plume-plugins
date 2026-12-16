@@ -129,14 +129,16 @@ type EstablishSessionInput struct {
 	OnBeforeRecovery func(nativeSessionID string) (finishReplay func())
 }
 
-// EstablishSessionResult 描述会话建立状态机最终结果、采用的动作（"resumed"/"loaded"/"created"）与 MCP 传输层级。
+// EstablishSessionResult 描述会话建立状态机最终结果、采用的动作（"resumed"/"loaded"/"created"）、
+// 是否因远端恢复失败而回落新建以及 MCP 传输层级。
 type EstablishSessionResult struct {
-	Session        SessionNewResult
-	Action         string
-	DefaultModeID  string
-	MCPTier        MCPTransportTier
-	MCPServerIDs   []string
-	AppliedServers []MCPServer
+	Session              SessionNewResult
+	Action               string
+	FallbackFromRecovery bool
+	DefaultModeID        string
+	MCPTier              MCPTransportTier
+	MCPServerIDs         []string
+	AppliedServers       []MCPServer
 }
 
 // BuildMCPServerConfigs 按「1. Direct HTTP -> 2. MCP-over-ACP -> 3. 纯 Go Stdio Bridge」优先级生成 mcpServers 线格式。
@@ -383,15 +385,16 @@ func EstablishSession(ctx context.Context, conn *Connection, in EstablishSession
 	}
 
 	for {
-		res, action, authRetryErr, err := establishSessionOnce(ctx, conn, in, dialect, canReuse, extraDirs, mcpServers)
+		res, action, fallbackFromRecovery, authRetryErr, err := establishSessionOnce(ctx, conn, in, dialect, canReuse, extraDirs, mcpServers)
 		if err == nil {
 			return EstablishSessionResult{
-				Session:        res,
-				Action:         action,
-				DefaultModeID:  DetectDefaultNonPlanMode(&res, dialect),
-				MCPTier:        mcpTier,
-				MCPServerIDs:   mcpServerIDs,
-				AppliedServers: mcpServers,
+				Session:              res,
+				Action:               action,
+				FallbackFromRecovery: fallbackFromRecovery,
+				DefaultModeID:        DetectDefaultNonPlanMode(&res, dialect),
+				MCPTier:              mcpTier,
+				MCPServerIDs:         mcpServerIDs,
+				AppliedServers:       mcpServers,
 			}, nil
 		}
 		if authRetryErr != nil && !disableAutoAuth && !authAttempted && ctx.Err() == nil {
@@ -417,7 +420,8 @@ func establishSessionOnce(
 	canReuse bool,
 	extraDirs []string,
 	mcpServers []MCPServer,
-) (res SessionNewResult, action string, authRetryErr error, err error) {
+) (res SessionNewResult, action string, fallbackFromRecovery bool, authRetryErr error, err error) {
+	attemptedRecovery := false
 	if canReuse {
 		prevID := strings.TrimSpace(in.PrevState.NativeSessionID)
 		resumeParams := SessionResumeParams{
@@ -430,6 +434,7 @@ func establishSessionOnce(
 			Meta:                  in.Meta,
 		}
 		for _, method := range SelectSessionRecoveryMethods(conn.agentCapabilities()) {
+			attemptedRecovery = true
 			res, err = invokeSessionOpWithBusyRetry(ctx, conn, func() (SessionNewResult, error) {
 				var finishReplay func()
 				if in.OnBeforeRecovery != nil {
@@ -452,19 +457,19 @@ func establishSessionOnce(
 					res.SessionID = prevID
 				}
 				if method == "session/resume" {
-					return res, "resumed", nil, nil
+					return res, "resumed", false, nil, nil
 				}
-				return res, "loaded", nil, nil
+				return res, "loaded", false, nil, nil
 			}
 			if isAuthRequiredError(err, dialect) {
-				return SessionNewResult{}, "", err, err
+				return SessionNewResult{}, "", false, err, err
 			}
 			if ctx.Err() != nil || (in.IsFatalAuthErr != nil && in.IsFatalAuthErr(err)) {
-				return SessionNewResult{}, "", nil, err
+				return SessionNewResult{}, "", false, nil, err
 			}
 			if !shouldFallbackToNewSession(err, dialect) {
 				// 瞬态恢复保护：超时、session_busy、断连等非会话失效错误严禁回落 session/new 清空原历史。
-				return SessionNewResult{}, "", nil, err
+				return SessionNewResult{}, "", false, nil, err
 			}
 		}
 	}
@@ -480,11 +485,11 @@ func establishSessionOnce(
 	})
 	if err != nil {
 		if isAuthRequiredError(err, dialect) {
-			return SessionNewResult{}, "", err, err
+			return SessionNewResult{}, "", false, err, err
 		}
-		return SessionNewResult{}, "", nil, err
+		return SessionNewResult{}, "", false, nil, err
 	}
-	return res, "created", nil, nil
+	return res, "created", attemptedRecovery, nil, nil
 }
 
 func invokeSessionOpWithBusyRetry(ctx context.Context, conn *Connection, fn func() (SessionNewResult, error)) (SessionNewResult, error) {

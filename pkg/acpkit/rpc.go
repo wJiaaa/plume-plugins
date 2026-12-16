@@ -43,6 +43,7 @@ const (
 	CloseReasonCancelWriteTimeout = "cancel_write_timeout"
 	CloseReasonCancelGraceTimeout = "cancel_grace_timeout"
 	CloseReasonSSEStallRecovery   = "sse_stall_recovery"
+	CloseReasonDisconnectRecovery = "disconnect_recovery"
 )
 
 // WriteStateSnapshot 描述 RPCClient 当前出站 stdin 写入的瞬时只读状态。
@@ -51,6 +52,43 @@ type WriteStateSnapshot struct {
 	Method    string
 	StartedAt time.Time
 	Bytes     int
+}
+
+// RequestWriteError 表示出站 JSON-RPC 请求在完整写入子进程 stdin 之前即发生传输失败（含写前已关闭、0 字节 EPIPE 与半帧写败）。
+type RequestWriteError struct {
+	Method string
+	Err    error
+}
+
+func (e *RequestWriteError) Error() string {
+	if e == nil || e.Err == nil {
+		return "ACP JSON-RPC request write failed"
+	}
+	return e.Err.Error()
+}
+
+func (e *RequestWriteError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
+// IsRequestWriteError 报告错误是否发生在出站请求帧完整写入 stdin 之前。
+func IsRequestWriteError(err error) bool {
+	var werr *RequestWriteError
+	return errors.As(err, &werr)
+}
+
+func wrapRequestWriteErr(method string, err error) error {
+	if err == nil || IsRequestWriteError(err) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	var rpcErr *RPCError
+	if errors.As(err, &rpcErr) {
+		return err
+	}
+	return &RequestWriteError{Method: method, Err: err}
 }
 
 // RPCError 表示标准 JSON-RPC 2.0 错误响应。
@@ -369,7 +407,7 @@ func (c *RPCClient) requestWithWriteHooks(
 
 	c.mu.Lock()
 	if c.closed {
-		err := c.closedErrLocked()
+		err := wrapRequestWriteErr(method, c.closedErrLocked())
 		c.mu.Unlock()
 		notifyWritten(err)
 		return nil, err
@@ -392,8 +430,9 @@ func (c *RPCClient) requestWithWriteHooks(
 	}
 	if err := c.writeMessageWithHook(ctx, method, frame, beforeWrite); err != nil {
 		c.takePending(id)
-		notifyWritten(err)
-		return nil, err
+		wrapped := wrapRequestWriteErr(method, err)
+		notifyWritten(wrapped)
+		return nil, wrapped
 	}
 	notifyWritten(nil)
 

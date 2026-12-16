@@ -191,6 +191,7 @@ type Options struct {
 	StallDiagThreshold time.Duration
 	StallBackoffs      []time.Duration
 	StallLogFunc       func(line string)
+	DisconnectBackoffs []time.Duration
 }
 
 // ResolveBinarySpec 构造该引擎对应的零子进程二进制解析规格。
