@@ -321,7 +321,7 @@ func TestSettingsPackagesTwoStepInstallRemoveAndUpdate(t *testing.T) {
 		t.Fatalf("TriggerUIAction(confirm install): %v", err)
 	}
 	waitUntil(t, 2*time.Second, "install finished and new package listed", func() bool {
-		if fake.countCmd("install") != 1 {
+		if fake.countCmd("install") != 1 || p.isPkgOpRunning() {
 			return false
 		}
 		pubs := h.PublishedUIs()
@@ -342,6 +342,10 @@ func TestSettingsPackagesTwoStepInstallRemoveAndUpdate(t *testing.T) {
 	if fake.countCmd("remove") != 0 {
 		t.Fatal("remove button must require confirmation")
 	}
+	waitUntil(t, 2*time.Second, "pending remove confirm callout rendered", func() bool {
+		pubs := h.PublishedUIs()
+		return len(pubs) > 0 && strings.Contains(string(pubs[len(pubs)-1].Document), ActionConfirmPackageOp)
+	})
 	if err := h.TriggerUIAction(pluginapi.UIActionRequest{
 		SlotID: NativeSettingsID, SurfaceID: NativeSettingsID, ActionID: ActionConfirmPackageOp,
 		Payload: makeActionPayload(t, ActionConfirmPackageOp, nil),
