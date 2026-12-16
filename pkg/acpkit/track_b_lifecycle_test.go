@@ -69,10 +69,13 @@ func TestCancelPendingPermissionUnblocksAndRejectsNewInCancelling(t *testing.T) 
 				cancelSawPromptWritten.Store(promptSeen.Load())
 				// 在 cancelling 宽限期内故意再推送一条新审批弹窗，必须直接被拒收而不触发 OnPermission。
 				_, _ = io.WriteString(proc.stdoutW, `{"jsonrpc":"2.0","id":"p-2","method":"session/request_permission","params":{"sessionId":"s-cancel","options":[{"optionId":"allow_once","name":"Allow","kind":"allow_once"}]}}`+"\n")
-				_, _ = io.WriteString(proc.stdoutW, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-cancel","update":{"sessionUpdate":"state_update","state":"idle"}}}`+"\n")
 			default:
 				if method == "" {
 					permReplies <- frame
+					// 收到 cancelling 期拒收的 p-2 回包后再推送 state=idle 收敛回合，避免抢在 p-2 入站协程前清空活跃回合。
+					if strFromAny(frame["id"]) == "p-2" {
+						_, _ = io.WriteString(proc.stdoutW, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-cancel","update":{"sessionUpdate":"state_update","state":"idle"}}}`+"\n")
+					}
 				}
 			}
 		}

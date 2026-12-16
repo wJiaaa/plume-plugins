@@ -136,17 +136,21 @@ func (p *SharedServerPool) CancelSessionWithCascade(
 	}
 
 	var childWG sync.WaitGroup
-	if len(children) > 0 && !st.conn.WriteState().InFlight {
+	var cancelChildren context.CancelFunc
+	if len(children) > 0 {
 		baseCtx := context.Background()
 		if ctx != nil {
 			baseCtx = context.WithoutCancel(ctx)
 		}
+		var childParentCtx context.Context
+		childParentCtx, cancelChildren = context.WithCancel(baseCtx)
+		defer cancelChildren()
 		for _, cid := range children {
 			childID := cid
 			childWG.Add(1)
 			go func() {
 				defer childWG.Done()
-				cctx, ccancel := context.WithTimeout(baseCtx, cascadeChildCloseTimeout)
+				cctx, ccancel := context.WithTimeout(childParentCtx, cascadeChildCloseTimeout)
 				defer ccancel()
 				// 子会话级联关闭属 best-effort，单子会话已提前结束或传输销毁时安全忽略错误。
 				_ = st.conn.SessionClose(cctx, childID, cascadeChildCloseTimeout)
@@ -155,6 +159,9 @@ func (p *SharedServerPool) CancelSessionWithCascade(
 	}
 
 	res := st.conn.CancelWithGrace(ctx, parentSessionID, turnDone, grace)
+	if (res.Kind == CancelOutcomeWriteBlocked || res.Kind == CancelOutcomeUnavailable) && cancelChildren != nil {
+		cancelChildren()
+	}
 	childWG.Wait()
 	return res
 }
