@@ -23,9 +23,10 @@ import (
 )
 
 const (
-	PluginID           = "com.plumeai.acp"
-	PluginVersion      = "0.3.0"
-	ToolConcurrencyMax = 8
+	PluginID                 = "com.plumeai.acp"
+	PluginVersion            = "0.3.0"
+	ToolConcurrencyMax       = 8
+	DefaultUsageAutoCooldown = 5 * time.Minute
 )
 
 // Options 允许测试覆写直跑子进程构造器、二进制解析器、池空闲超时、探测等待时长或静默看门狗参数。
@@ -34,6 +35,7 @@ type Options struct {
 	CommandsWait       time.Duration
 	UsageWait          time.Duration
 	UsageTimeout       time.Duration
+	UsageAutoCooldown  time.Duration
 	TitleTimeout       time.Duration
 	StallTickInterval  time.Duration
 	StallDiagThreshold time.Duration
@@ -87,7 +89,8 @@ type engineRuntimeState struct {
 	remoteDeleteSessions map[string]bool   // 仅由 session.deleted 置位，授权 WithOnEvicted 调远端 Delete/CloseSession
 }
 
-// Plugin 持有 com.plumeai.acp 的 5 槽位运行时状态，支持并发回合、按引擎隔离池与缓存、手动配额查询及分组原生 UI。
+// Plugin 持有 com.plumeai.acp 的 5 槽位运行时状态，支持并发回合、按引擎隔离池与缓存、
+// 按冷却自动与手动配额查询及分组原生 UI。
 type Plugin struct {
 	opts Options
 
@@ -95,25 +98,31 @@ type Plugin struct {
 	catalogCaches map[string]*enginekit.ModelCatalogCache
 	router        enginekit.ActionRouter
 
-	mu               sync.Mutex
-	host             *pluginsdk.Host
-	pools            map[string]*acpkit.SharedServerPool
-	engines          map[string]*engineRuntimeState
-	activeTurns      map[string]*activeTurnRecord
-	bgGuards         map[*acpkit.Connection]*antigravity.BackgroundTaskGuard
-	cachedSettings   *NormalizedSettings
-	lastUsage        *quota.UsageSnapshot
-	usageError       string
-	usageLoading     bool
-	recheckRunning   bool
-	usageCircuitOpen bool
-	usageCircuitMsg  string
-	hadActiveMeter   bool
-	formDraft        *ui.SettingsFormValues
-	formError        string
-	formSuccess      string
-	settingsUI       uiSurfaceBinding
-	railMeterUI      uiSurfaceBinding
+	mu                   sync.Mutex
+	disposed             bool
+	host                 *pluginsdk.Host
+	pools                map[string]*acpkit.SharedServerPool
+	engines              map[string]*engineRuntimeState
+	activeTurns          map[string]*activeTurnRecord
+	bgGuards             map[*acpkit.Connection]*antigravity.BackgroundTaskGuard
+	cachedSettings       *NormalizedSettings
+	lastUsage            *quota.UsageSnapshot
+	lastUsageAttemptAt   time.Time
+	usageRetryAfter      time.Time
+	usageSignInHold      bool
+	usageManualRequested bool
+	usageAutoTimer       *time.Timer
+	usageError           string
+	usageLoading         bool
+	recheckRunning       bool
+	usageCircuitOpen     bool
+	usageCircuitMsg      string
+	hadActiveMeter       bool
+	formDraft            *ui.SettingsFormValues
+	formError            string
+	formSuccess          string
+	settingsUI           uiSurfaceBinding
+	railMeterUI          uiSurfaceBinding
 
 	settingsRev  atomic.Uint64
 	railMeterRev atomic.Uint64
@@ -212,6 +221,11 @@ func NewServer(opts Options) (*pluginsdk.Server, *Plugin, error) {
 // DisposeAll 关闭全部 5 个引擎槽位的共享常驻子进程并清理活跃状态。
 func (p *Plugin) DisposeAll() {
 	p.mu.Lock()
+	p.disposed = true
+	if p.usageAutoTimer != nil {
+		p.usageAutoTimer.Stop()
+		p.usageAutoTimer = nil
+	}
 	pools := make([]*acpkit.SharedServerPool, 0, len(p.pools))
 	for id, pool := range p.pools {
 		if pool != nil {

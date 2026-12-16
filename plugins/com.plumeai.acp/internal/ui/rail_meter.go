@@ -1,5 +1,5 @@
 // Package ui 将 Antigravity 插件运行态映射为符合 pkg/uischema v2 契约的纯 Go 原生界面文档
-// （native_settings 设置页与纯手动刷新的 rail_meter 侧栏配额表盘），底层复用 pkg/enginekit UI 构建器。
+// （native_settings 设置页与支持冷却自动及手动刷新的 rail_meter 侧栏配额表盘），底层复用 pkg/enginekit UI 构建器。
 //
 // rail_meter.go 构建侧栏配额环文档。
 package ui
@@ -34,7 +34,7 @@ type RailMeterInput struct {
 // BuiltRailMeter 复用 enginekit.BuiltRailMeter，包含合法原生文档及隐藏标记。
 type BuiltRailMeter = enginekit.BuiltRailMeter
 
-// BuildRailMeterDocument 委托 enginekit.BuildRailMeterDocument 生成纯手动刷新的 Antigravity 侧栏配额文档。
+// BuildRailMeterDocument 委托 enginekit.BuildRailMeterDocument 生成 Antigravity 侧栏配额文档。
 func BuildRailMeterDocument(in RailMeterInput) BuiltRailMeter {
 	m := messagesFor(in.Locale)
 	now := in.Now

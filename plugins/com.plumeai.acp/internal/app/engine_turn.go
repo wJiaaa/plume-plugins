@@ -75,6 +75,9 @@ func (p *Plugin) runStandardTurn(ctx context.Context, run pluginsdk.EngineTurnRu
 	if retryDefaultModel && req.ModelID != "" && ctx.Err() == nil {
 		res, _ = p.executeTurnAttempt(ctx, run, preset, settings, cli, "")
 	}
+	if preset.ID == presets.EngineAntigravity && res.StopReason != "aborted" && res.StopReason != "stalled" {
+		p.scheduleAutoUsageRefreshAfterTurn(ctx, run.Host, res.StopReason == "done")
+	}
 	return res, nil
 }
 

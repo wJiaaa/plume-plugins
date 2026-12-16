@@ -1,5 +1,5 @@
 // ui_handlers.go 实现 5 槽位原生 UI（native_settings 与条件化 Antigravity rail_meter）的挂载、卸载、
-// 动作交互处理与纯手动配额查询调度（零后台自动轮询、零回合末自动刷配额、保存设置仅退休受影响单一引擎池）。
+// 动作交互处理与事件驱动配额查询调度（挂载/回合末按冷却自动刷新、零空闲轮询、手动刷新跳过冷却、保存设置仅退休受影响单一引擎池）。
 package app
 
 import (
@@ -76,8 +76,12 @@ func (p *Plugin) probeAntigravityAsync(host *pluginsdk.Host, overridePath string
 	go func() {
 		probeCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
-		_, _ = p.checkCLIVersionFor(probeCtx, host, presets.Default(), overridePath, force)
+		cli, err := p.checkCLIVersionFor(probeCtx, host, presets.Default(), overridePath, force)
 		p.publishAllMountedUI(probeCtx, host)
+		// 仅确认 Antigravity CLI 可用后，才在快照缺失或超过冷却期时自动拉一次配额，避免未安装 agy 时误报。
+		if err == nil && cli.Found && cli.Supported {
+			p.maybeAutoRefreshUsageAsync(probeCtx, host, false)
+		}
 	}()
 }
 
@@ -110,6 +114,9 @@ func (p *Plugin) handleUIUnmount(_ context.Context, body pluginapi.UIUnmountBody
 	if body.SurfaceID == p.railMeterUI.surfaceID || body.SurfaceID == ui.RailMeterSlotID {
 		p.railMeterUI.mounted = false
 	}
+	if !p.hasMountedUsageUILocked() {
+		p.stopUsageAutoTimerLocked()
+	}
 	p.mu.Unlock()
 	return nil
 }
@@ -133,6 +140,8 @@ func (p *Plugin) handleUIAction(ctx context.Context, req pluginapi.UIActionReque
 		p.recheckRunning = true
 		p.usageCircuitOpen = false
 		p.usageCircuitMsg = ""
+		p.usageSignInHold = false
+		p.usageRetryAfter = time.Time{}
 		p.formError = ""
 		p.formSuccess = ""
 		p.mu.Unlock()
@@ -302,22 +311,142 @@ func (p *Plugin) handleUIAction(ctx context.Context, req pluginapi.UIActionReque
 	return nil
 }
 
-func (p *Plugin) triggerManualUsageQueryAsync(ctx context.Context, host *pluginsdk.Host) {
+func (p *Plugin) usageAutoCooldown() time.Duration {
+	if p.opts.UsageAutoCooldown > 0 {
+		return p.opts.UsageAutoCooldown
+	}
+	return DefaultUsageAutoCooldown
+}
+
+func (p *Plugin) latestUsageFreshnessLocked() time.Time {
+	latest := p.lastUsageAttemptAt
+	if p.lastUsage != nil && p.lastUsage.FetchedAtMs > 0 {
+		fetched := time.UnixMilli(p.lastUsage.FetchedAtMs)
+		if latest.IsZero() || fetched.After(latest) {
+			latest = fetched
+		}
+	}
+	return latest
+}
+
+func (p *Plugin) stopUsageAutoTimerLocked() {
+	if p.usageAutoTimer != nil {
+		p.usageAutoTimer.Stop()
+		p.usageAutoTimer = nil
+	}
+}
+
+func (p *Plugin) hasMountedUsageUILocked() bool {
+	return p.railMeterUI.mounted || p.settingsUI.mounted
+}
+
+func (p *Plugin) hasActiveAntigravityTurnLocked() bool {
+	for _, rec := range p.activeTurns {
+		if rec != nil && rec.engineID == presets.EngineAntigravity {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *Plugin) scheduleAutoUsageRefreshAfterTurn(ctx context.Context, host *pluginsdk.Host, turnSucceeded bool) {
+	if host == nil {
+		return
+	}
+	if turnSucceeded {
+		// 回合成功说明 Antigravity 登录态正常，解除此前的交互登录挂起标记。
+		p.mu.Lock()
+		p.usageSignInHold = false
+		p.mu.Unlock()
+	}
+	p.maybeAutoRefreshUsageAsync(ctx, host, true)
+}
+
+func (p *Plugin) maybeAutoRefreshUsageAsync(ctx context.Context, host *pluginsdk.Host, allowDefer bool) {
+	if host == nil {
+		return
+	}
 	p.hydrateUsageFromStore(ctx, host)
+
 	p.mu.Lock()
-	if p.usageLoading {
+	// 仅在存在可见配额 UI 且无其他 Antigravity 活跃回合时自动拉起 agy usage，避免无界面空跑或与兄弟回合争抢资源。
+	if p.disposed || p.usageLoading || p.usageCircuitOpen || p.usageSignInHold || !p.hasMountedUsageUILocked() || p.hasActiveAntigravityTurnLocked() {
 		p.mu.Unlock()
 		return
 	}
+	now := p.now()
+	if !p.usageRetryAfter.IsZero() && now.Before(p.usageRetryAfter) {
+		p.mu.Unlock()
+		return
+	}
+	cooldown := p.usageAutoCooldown()
+	if latest := p.latestUsageFreshnessLocked(); !latest.IsZero() {
+		elapsed := now.Sub(latest)
+		// 仅在系统时钟未回拨且仍在冷却窗口内时节流；回合末允许安排单次尾部补刷，冷却到期后补齐最新配额即停止。
+		if elapsed >= 0 && elapsed < cooldown {
+			if allowDefer && p.usageAutoTimer == nil {
+				wait := cooldown - elapsed
+				var timer *time.Timer
+				timer = time.AfterFunc(wait, func() {
+					p.mu.Lock()
+					if p.usageAutoTimer == timer {
+						p.usageAutoTimer = nil
+					}
+					if p.disposed {
+						p.mu.Unlock()
+						return
+					}
+					h := p.host
+					p.mu.Unlock()
+					if h != nil {
+						p.maybeAutoRefreshUsageAsync(context.Background(), h, false)
+					}
+				})
+				p.usageAutoTimer = timer
+			}
+			p.mu.Unlock()
+			return
+		}
+	}
+	p.stopUsageAutoTimerLocked()
 	p.usageLoading = true
-	p.usageError = ""
+	p.usageManualRequested = false
+	p.lastUsageAttemptAt = now
 	p.mu.Unlock()
 	p.publishAllMountedUI(ctx, host)
 
 	go func() {
 		bgCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		p.runManualUsageQueryBody(bgCtx, host)
+		p.runUsageQueryBody(bgCtx, host, false)
+	}()
+}
+
+func (p *Plugin) triggerManualUsageQueryAsync(ctx context.Context, host *pluginsdk.Host) {
+	p.hydrateUsageFromStore(ctx, host)
+	p.mu.Lock()
+	if p.disposed {
+		p.mu.Unlock()
+		return
+	}
+	p.stopUsageAutoTimerLocked()
+	p.usageSignInHold = false
+	p.usageRetryAfter = time.Time{}
+	p.usageManualRequested = true
+	if p.usageLoading {
+		p.mu.Unlock()
+		return
+	}
+	p.usageLoading = true
+	p.usageError = ""
+	p.lastUsageAttemptAt = p.now()
+	p.mu.Unlock()
+	p.publishAllMountedUI(ctx, host)
+
+	go func() {
+		bgCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		p.runUsageQueryBody(bgCtx, host, true)
 	}()
 }
 
@@ -328,14 +457,19 @@ func (p *Plugin) executeManualUsageQuery(ctx context.Context, host *pluginsdk.Ho
 		p.mu.Unlock()
 		return quota.UsageResult{Error: "usage query already in progress"}
 	}
+	p.stopUsageAutoTimerLocked()
+	p.usageSignInHold = false
+	p.usageRetryAfter = time.Time{}
+	p.usageManualRequested = true
 	p.usageLoading = true
 	p.usageError = ""
+	p.lastUsageAttemptAt = p.now()
 	p.mu.Unlock()
 	p.publishAllMountedUI(ctx, host)
-	return p.runManualUsageQueryBody(ctx, host)
+	return p.runUsageQueryBody(ctx, host, true)
 }
 
-func (p *Plugin) runManualUsageQueryBody(ctx context.Context, host *pluginsdk.Host) quota.UsageResult {
+func (p *Plugin) runUsageQueryBody(ctx context.Context, host *pluginsdk.Host, manual bool) quota.UsageResult {
 	p.bindHost(host)
 	settings := p.getSettings(ctx, host)
 	cli, cliErr := p.checkCLIVersionFor(ctx, host, presets.Default(), settings.OverridePath, false)
@@ -354,35 +488,54 @@ func (p *Plugin) runManualUsageQueryBody(ctx context.Context, host *pluginsdk.Ho
 	})
 
 	p.mu.Lock()
-	p.applyUsageResultLocked(res)
+	persisted := p.applyUsageResultLocked(res, manual)
 	p.mu.Unlock()
 
-	if res.OK && res.Snapshot != nil && host != nil {
+	if persisted != nil && host != nil {
 		// 快照持久化失败不阻断界面展示。
-		_ = host.Store().Set(ctx, StoreKeyUsageSnapshot, res.Snapshot)
+		_ = host.Store().Set(ctx, StoreKeyUsageSnapshot, persisted)
 	}
 	p.publishAllMountedUI(ctx, host)
 	return res
 }
 
-func (p *Plugin) applyUsageResultLocked(res quota.UsageResult) {
+func (p *Plugin) applyUsageResultLocked(res quota.UsageResult, manual bool) *quota.UsageSnapshot {
+	now := p.now()
+	wasManual := manual || p.usageManualRequested
 	p.usageLoading = false
+	p.usageManualRequested = false
+	p.lastUsageAttemptAt = now
+
 	if res.CircuitBroken {
 		p.usageCircuitOpen = true
 		p.usageCircuitMsg = res.CircuitReason
 		p.usageError = ""
-		return
+		return nil
 	}
 	if res.OK && res.Snapshot != nil {
 		cp := *res.Snapshot
+		if p.opts.NowFunc != nil {
+			cp.FetchedAtMs = now.UnixMilli()
+		}
 		p.lastUsage = &cp
 		p.hadActiveMeter = true
 		p.usageError = ""
-		return
+		p.usageSignInHold = false
+		p.usageRetryAfter = time.Time{}
+		out := cp
+		return &out
 	}
-	if res.Error != "" {
+	if res.SignInHold {
+		p.usageSignInHold = true
+	}
+	if res.RetryAfterSec > 0 {
+		p.usageRetryAfter = now.Add(time.Duration(res.RetryAfterSec) * time.Second)
+	}
+	// 静默自动刷新若遇瞬态失败且已有缓存快照，则保留现有配额显示不覆盖告警条；手动刷新始终暴露具体错误。
+	if res.Error != "" && (wasManual || p.lastUsage == nil) {
 		p.usageError = res.Error
 	}
+	return nil
 }
 
 func (p *Plugin) hydrateUsageFromStore(ctx context.Context, host *pluginsdk.Host) {
