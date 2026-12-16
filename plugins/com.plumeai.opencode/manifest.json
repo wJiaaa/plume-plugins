@@ -1,0 +1,129 @@
+{
+  "manifestVersion": 2,
+  "id": "com.plumeai.opencode",
+  "version": "0.1.0",
+  "displayName": "OpenCode (ACP)",
+  "description": "Trusted direct-execution ACP v2 engine plugin for OpenCode CLI with Build/Plan modes, child session updates, fork, and @path file mentions.",
+  "api": {
+    "major": 2,
+    "minMinor": 3,
+    "maxMinor": 3
+  },
+  "runtime": "native-bin",
+  "artifacts": {
+    "darwin-arm64": {
+      "path": "bin/darwin-arm64/plugin",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "size": 0
+    }
+  },
+  "events": [
+    "session.deleted"
+  ],
+  "engines": [
+    {
+      "id": "opencode",
+      "displayName": "OpenCode (ACP)",
+      "description": "OpenCode CLI via ACP with Build/Plan modes, child session updates, and @path file mentions.",
+      "icon": "code",
+      "modelMode": "own_models",
+      "capabilities": {
+        "compact": true,
+        "autoTitle": true,
+        "oneshotText": true,
+        "revert": false,
+        "fork": true,
+        "steer": false,
+        "cwdCommands": false,
+        "mcpBridge": true,
+        "nativeSubagents": true,
+        "contextEstimate": true,
+        "idleCompaction": false,
+        "sessionLock": false,
+        "approvalGranularity": "step"
+      },
+      "nativeTools": [
+        "fs",
+        "shell",
+        "search",
+        "subagents",
+        "web"
+      ]
+    }
+  ],
+  "capabilities": [
+    {
+      "name": "approval.request",
+      "reason": "Route OpenCode ACP step permission requests to Plume native approval cards."
+    },
+    {
+      "name": "human.request",
+      "reason": "Bridge OpenCode ACP elicitations and interactive prompts to Plume UI."
+    },
+    {
+      "name": "media.rw",
+      "reason": "Read host media attachments and process tool output images."
+    },
+    {
+      "name": "session_store.read",
+      "reason": "Read persisted Plume-to-OpenCode ACP session bindings."
+    },
+    {
+      "name": "session_store.write",
+      "reason": "Persist Plume-to-OpenCode ACP session bindings."
+    },
+    {
+      "name": "store.read",
+      "reason": "Read OpenCode model catalog caches."
+    },
+    {
+      "name": "store.write",
+      "reason": "Persist OpenCode model catalog caches."
+    },
+    {
+      "name": "settings.read",
+      "reason": "Read OpenCode CLI override path and auto-title preferences."
+    },
+    {
+      "name": "settings.write",
+      "reason": "Save OpenCode CLI override path and auto-title preferences."
+    },
+    {
+      "name": "ui.publish",
+      "reason": "Publish OpenCode native settings page."
+    },
+    {
+      "name": "ui.host_action",
+      "reason": "Trigger controlled host notifications from the OpenCode settings page."
+    }
+  ],
+  "uiSlots": [
+    {
+      "kind": "native_settings",
+      "id": "opencode-settings",
+      "title": "OpenCode (ACP)"
+    },
+    {
+      "kind": "tool_line",
+      "id": "opencode-tool-subagent",
+      "title": "Subagent",
+      "tools": [
+        "subagent"
+      ],
+      "toolLine": {
+        "tool": "subagent",
+        "verb": "Subagent",
+        "verbByLang": {
+          "zh": "子代理"
+        },
+        "targetExpr": "args.label"
+      }
+    }
+  ],
+  "limits": {
+    "maxToolConcurrency": 8
+  },
+  "activation": {
+    "mode": "onDemand"
+  }
+}

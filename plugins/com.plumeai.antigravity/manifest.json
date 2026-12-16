@@ -1,0 +1,218 @@
+{
+  "manifestVersion": 2,
+  "id": "com.plumeai.antigravity",
+  "version": "0.1.0",
+  "displayName": "Antigravity (ACP)",
+  "description": "Trusted direct-execution ACP v2 engine plugin for Antigravity CLI (agy) with native tools, Plan/Auto modes, steer, fork, subagents, SSE stall recovery, and quota telemetry.",
+  "api": {
+    "major": 2,
+    "minMinor": 3,
+    "maxMinor": 3
+  },
+  "runtime": "native-bin",
+  "artifacts": {
+    "darwin-arm64": {
+      "path": "bin/darwin-arm64/plugin",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "size": 0
+    }
+  },
+  "events": [
+    "session.deleted"
+  ],
+  "engines": [
+    {
+      "id": "antigravity",
+      "displayName": "Antigravity (ACP)",
+      "description": "Antigravity CLI (agy) via ACP with native tools, Plan/Auto modes, subagents, and quota telemetry.",
+      "icon": "gemini",
+      "modelMode": "own_models",
+      "capabilities": {
+        "compact": true,
+        "autoTitle": true,
+        "oneshotText": true,
+        "revert": false,
+        "fork": true,
+        "steer": true,
+        "cwdCommands": false,
+        "mcpBridge": true,
+        "nativeSubagents": true,
+        "contextEstimate": true,
+        "idleCompaction": false,
+        "sessionLock": false,
+        "approvalGranularity": "step"
+      },
+      "nativeTools": [
+        "fs",
+        "shell",
+        "search",
+        "monitor",
+        "subagents",
+        "web",
+        "interaction",
+        "schedule"
+      ]
+    }
+  ],
+  "capabilities": [
+    {
+      "name": "approval.request",
+      "reason": "Route Antigravity ACP step permission requests to Plume native approval cards."
+    },
+    {
+      "name": "human.request",
+      "reason": "Bridge Antigravity ACP elicitations, interactive prompts, and #3501 verification links to Plume UI."
+    },
+    {
+      "name": "media.rw",
+      "reason": "Read host media attachments and process tool output images."
+    },
+    {
+      "name": "session_store.read",
+      "reason": "Read persisted Plume-to-Antigravity ACP session bindings."
+    },
+    {
+      "name": "session_store.write",
+      "reason": "Persist Plume-to-Antigravity ACP session bindings."
+    },
+    {
+      "name": "store.read",
+      "reason": "Read Antigravity model catalog caches and quota snapshots."
+    },
+    {
+      "name": "store.write",
+      "reason": "Persist Antigravity model catalog caches and quota snapshots."
+    },
+    {
+      "name": "settings.read",
+      "reason": "Read Antigravity CLI override path, auto-title, and SSE stall recovery settings."
+    },
+    {
+      "name": "settings.write",
+      "reason": "Save Antigravity CLI override path, auto-title, and SSE stall recovery settings."
+    },
+    {
+      "name": "ui.publish",
+      "reason": "Publish Antigravity native settings page and sidebar quota meter."
+    },
+    {
+      "name": "ui.host_action",
+      "reason": "Trigger controlled host notifications from the Antigravity settings page."
+    }
+  ],
+  "uiSlots": [
+    {
+      "kind": "native_settings",
+      "id": "antigravity-settings",
+      "title": "Antigravity (ACP)"
+    },
+    {
+      "kind": "rail_meter",
+      "id": "antigravity-quota",
+      "title": "Antigravity Quota",
+      "icon": "gemini",
+      "order": 20
+    },
+    {
+      "kind": "tool_line",
+      "id": "antigravity-tool-subagent",
+      "title": "Subagent",
+      "tools": [
+        "subagent"
+      ],
+      "toolLine": {
+        "tool": "subagent",
+        "verb": "Subagent",
+        "verbByLang": {
+          "zh": "子代理"
+        },
+        "targetExpr": "args.label"
+      }
+    },
+    {
+      "kind": "tool_line",
+      "id": "antigravity-tool-invoke-subagent",
+      "title": "Invoke subagent",
+      "tools": [
+        "invoke_subagent"
+      ],
+      "toolLine": {
+        "tool": "invoke_subagent",
+        "verb": "Invoke subagent",
+        "verbByLang": {
+          "zh": "调用子代理"
+        },
+        "targetExpr": "args.Role"
+      }
+    },
+    {
+      "kind": "tool_line",
+      "id": "antigravity-tool-schedule",
+      "title": "Schedule",
+      "tools": [
+        "schedule"
+      ],
+      "toolLine": {
+        "tool": "schedule",
+        "verb": "Schedule",
+        "verbByLang": {
+          "zh": "定时任务"
+        },
+        "targetExpr": "args.Prompt"
+      }
+    },
+    {
+      "kind": "tool_line",
+      "id": "antigravity-tool-ask-question",
+      "title": "Ask user",
+      "tools": [
+        "ask_question"
+      ],
+      "toolLine": {
+        "tool": "ask_question",
+        "verb": "Ask user",
+        "verbByLang": {
+          "zh": "向用户提问"
+        }
+      }
+    },
+    {
+      "kind": "tool_line",
+      "id": "antigravity-tool-manage-task",
+      "title": "Manage task",
+      "tools": [
+        "manage_task"
+      ],
+      "toolLine": {
+        "tool": "manage_task",
+        "verb": "Manage task",
+        "verbByLang": {
+          "zh": "管理任务"
+        },
+        "targetExpr": "args.Action"
+      }
+    },
+    {
+      "kind": "tool_line",
+      "id": "antigravity-tool-swarm",
+      "title": "Swarm",
+      "tools": [
+        "swarm"
+      ],
+      "toolLine": {
+        "tool": "swarm",
+        "verb": "Swarm",
+        "verbByLang": {
+          "zh": "协作集群"
+        },
+        "targetExpr": "args.action"
+      }
+    }
+  ],
+  "limits": {
+    "maxToolConcurrency": 8
+  },
+  "activation": {
+    "mode": "onDemand"
+  }
+}

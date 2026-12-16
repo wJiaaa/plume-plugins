@@ -35,14 +35,11 @@ func TestV22ManifestContractAndIdentityParity(t *testing.T) {
 		t.Fatalf("manifest.Validate() failed: %v", err)
 	}
 
-	if m.ID != PluginID || m.Version != "0.5.0" || PluginVersion != "0.5.0" {
+	if m.ID != PluginID || m.Version != "0.1.0" || PluginVersion != "0.1.0" {
 		t.Fatalf("unexpected manifest identity: id=%q version=%q const=%q", m.ID, m.Version, PluginVersion)
 	}
 	if m.API != PluginAPIRange {
 		t.Fatalf("expected manifest API=%+v, got %+v", PluginAPIRange, m.API)
-	}
-	if m.Execution != pluginapi.ExecutionDirect || m.EffectiveExecution() != pluginapi.ExecutionDirect {
-		t.Fatalf("expected manifest execution=direct, got raw=%q effective=%q", m.Execution, m.EffectiveExecution())
 	}
 
 	rt := newFakeCodexRuntime()

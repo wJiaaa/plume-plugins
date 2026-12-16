@@ -10,7 +10,6 @@
     "maxMinor": 4
   },
   "runtime": "native-bin",
-  "execution": "direct",
   "providers": true,
   "artifacts": {
     "darwin-arm64": {

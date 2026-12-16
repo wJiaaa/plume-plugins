@@ -1,0 +1,128 @@
+{
+  "manifestVersion": 2,
+  "id": "com.plumeai.kiro",
+  "version": "0.1.0",
+  "displayName": "Kiro CLI (ACP)",
+  "description": "Trusted direct-execution ACP v2 engine plugin for Kiro CLI v3 with explicit autopilot safety, effortLevel control, and _kiro/session/compact.",
+  "api": {
+    "major": 2,
+    "minMinor": 3,
+    "maxMinor": 3
+  },
+  "runtime": "native-bin",
+  "artifacts": {
+    "darwin-arm64": {
+      "path": "bin/darwin-arm64/plugin",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "size": 0
+    }
+  },
+  "events": [
+    "session.deleted"
+  ],
+  "engines": [
+    {
+      "id": "kiro",
+      "displayName": "Kiro CLI (ACP)",
+      "description": "Kiro CLI v3 agent engine via ACP with explicit autopilot safety and effortLevel control.",
+      "icon": "sparkles",
+      "modelMode": "own_models",
+      "capabilities": {
+        "compact": true,
+        "autoTitle": true,
+        "oneshotText": true,
+        "revert": false,
+        "fork": false,
+        "steer": false,
+        "cwdCommands": false,
+        "mcpBridge": true,
+        "nativeSubagents": true,
+        "contextEstimate": true,
+        "idleCompaction": false,
+        "sessionLock": false,
+        "approvalGranularity": "step"
+      },
+      "nativeTools": [
+        "fs",
+        "shell",
+        "search",
+        "subagents"
+      ]
+    }
+  ],
+  "capabilities": [
+    {
+      "name": "approval.request",
+      "reason": "Route Kiro CLI ACP step permission requests to Plume native approval cards."
+    },
+    {
+      "name": "human.request",
+      "reason": "Bridge Kiro CLI ACP elicitations and interactive prompts to Plume UI."
+    },
+    {
+      "name": "media.rw",
+      "reason": "Read host media attachments and process tool output images."
+    },
+    {
+      "name": "session_store.read",
+      "reason": "Read persisted Plume-to-Kiro ACP session bindings."
+    },
+    {
+      "name": "session_store.write",
+      "reason": "Persist Plume-to-Kiro ACP session bindings."
+    },
+    {
+      "name": "store.read",
+      "reason": "Read Kiro CLI model catalog caches."
+    },
+    {
+      "name": "store.write",
+      "reason": "Persist Kiro CLI model catalog caches."
+    },
+    {
+      "name": "settings.read",
+      "reason": "Read Kiro CLI override path and auto-title preferences."
+    },
+    {
+      "name": "settings.write",
+      "reason": "Save Kiro CLI override path and auto-title preferences."
+    },
+    {
+      "name": "ui.publish",
+      "reason": "Publish Kiro CLI native settings page."
+    },
+    {
+      "name": "ui.host_action",
+      "reason": "Trigger controlled host notifications from the Kiro CLI settings page."
+    }
+  ],
+  "uiSlots": [
+    {
+      "kind": "native_settings",
+      "id": "kiro-settings",
+      "title": "Kiro CLI (ACP)"
+    },
+    {
+      "kind": "tool_line",
+      "id": "kiro-tool-subagent",
+      "title": "Subagent",
+      "tools": [
+        "subagent"
+      ],
+      "toolLine": {
+        "tool": "subagent",
+        "verb": "Subagent",
+        "verbByLang": {
+          "zh": "子代理"
+        },
+        "targetExpr": "args.label"
+      }
+    }
+  ],
+  "limits": {
+    "maxToolConcurrency": 8
+  },
+  "activation": {
+    "mode": "onDemand"
+  }
+}

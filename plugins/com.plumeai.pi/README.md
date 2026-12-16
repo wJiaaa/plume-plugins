@@ -1,6 +1,6 @@
 # Pi Coding Agent（`com.plumeai.pi`）
 
-Plume v2.3 原生可信直跑外部引擎插件（`execution: "direct"`），直接通过本机 **Pi Coding Agent**（`@earendil-works/pi-coding-agent`）的 `--mode rpc` 协议和强制加载的内嵌桥接扩展接入 Plume 对话主流程与宿主统一权限裁决。
+Plume v2.3 原生外部引擎插件，直接通过本机 **Pi Coding Agent**（`@earendil-works/pi-coding-agent`）的 `--mode rpc` 协议和强制加载的内嵌桥接扩展接入 Plume 对话主流程与宿主统一权限裁决。
 
 ## 核心能力
 

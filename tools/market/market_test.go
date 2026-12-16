@@ -102,7 +102,7 @@ func TestCheckImmutability(t *testing.T) {
 	live := &RegistryV2{
 		RegistryVersion: 2,
 		Entries: []RegistryV2Entry{{
-			ID:      "com.plumeai.acp",
+			ID:      "com.plumeai.antigravity",
 			Version: "0.1.0",
 			Builds: map[string]RegistryV2Build{
 				"darwin-arm64": {Fingerprint: "aaa"},
@@ -110,7 +110,7 @@ func TestCheckImmutability(t *testing.T) {
 		}},
 	}
 	same := RegistryV2Entry{
-		ID:      "com.plumeai.acp",
+		ID:      "com.plumeai.antigravity",
 		Version: "0.1.0",
 		Builds: map[string]RegistryV2Build{
 			"darwin-arm64": {Fingerprint: "aaa"},
@@ -120,7 +120,7 @@ func TestCheckImmutability(t *testing.T) {
 		t.Fatalf("unchanged fingerprint should pass: %v", errs)
 	}
 	changed := RegistryV2Entry{
-		ID:      "com.plumeai.acp",
+		ID:      "com.plumeai.antigravity",
 		Version: "0.1.0",
 		Builds: map[string]RegistryV2Build{
 			"darwin-arm64": {Fingerprint: "bbb"},
@@ -130,7 +130,7 @@ func TestCheckImmutability(t *testing.T) {
 		t.Fatalf("changed fingerprint at same version must fail: %v", errs)
 	}
 	bumped := RegistryV2Entry{
-		ID:      "com.plumeai.acp",
+		ID:      "com.plumeai.antigravity",
 		Version: "0.1.1",
 		Builds: map[string]RegistryV2Build{
 			"darwin-arm64": {Fingerprint: "bbb"},
@@ -394,7 +394,7 @@ func fixture() any { return pluginapi.Identity{ID: "com.example.p", Version: "9.
 	})
 }
 
-func TestValidateV23DirectExecutionManifest(t *testing.T) {
+func TestValidateV23EngineManifest(t *testing.T) {
 	root := t.TempDir()
 	sha := strings.Repeat("b", 64)
 	catRaw := `{
@@ -403,33 +403,32 @@ func TestValidateV23DirectExecutionManifest(t *testing.T) {
   "description": "test",
   "owner": {"name": "test", "url": "https://example.com"},
   "entries": [
-    {"id": "com.example.direct23", "kind": "plugin", "source": "./plugins/com.example.direct23"}
+    {"id": "com.example.engine23", "kind": "plugin", "source": "./plugins/com.example.engine23"}
   ]
 }`
 	if err := os.WriteFile(filepath.Join(root, "catalog.json"), []byte(catRaw), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	plugDir := filepath.Join(root, "plugins", "com.example.direct23")
+	plugDir := filepath.Join(root, "plugins", "com.example.engine23")
 	if err := os.MkdirAll(plugDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	v23Manifest := `{
   "manifestVersion": 2,
-  "id": "com.example.direct23",
-  "version": "1.0.0",
-  "displayName": "Direct Engine v2.3",
-  "description": "v2.3 direct execution engine test",
+  "id": "com.example.engine23",
+  "version": "0.1.0",
+  "displayName": "Engine v2.3",
+  "description": "v2.3 external engine test",
   "api": {"major": 2, "minMinor": 3, "maxMinor": 3},
   "runtime": "native-bin",
-  "execution": "direct",
   "artifacts": {
     "darwin-arm64": {"path": "bin/darwin-arm64/plugin", "sha256": "` + sha + `"}
   },
   "engines": [
     {
-      "id": "direct-eng",
-      "displayName": "Direct Engine",
-      "description": "runs directly under trusted host approval",
+      "id": "eng-23",
+      "displayName": "Engine 2.3",
+      "description": "external engine under unified launcher",
       "icon": "terminal",
       "modelMode": "own_models",
       "capabilities": {
@@ -443,10 +442,10 @@ func TestValidateV23DirectExecutionManifest(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(plugDir, "manifest.json"), []byte(v23Manifest), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(plugDir, "README.md"), []byte("# direct\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(plugDir, "README.md"), []byte("# engine23\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(plugDir, "go.mod"), []byte("module example.com/direct23\n\ngo 1.22.0\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(plugDir, "go.mod"), []byte("module example.com/engine23\n\ngo 1.22.0\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -455,38 +454,22 @@ func TestValidateV23DirectExecutionManifest(t *testing.T) {
 		t.Fatalf("validateRepository err: %v", err)
 	}
 	if len(problems) != 0 || count != 1 {
-		t.Fatalf("expected clean v2.3 direct repo, got count=%d problems=%v", count, problems)
+		t.Fatalf("expected clean v2.3 engine repo, got count=%d problems=%v", count, problems)
 	}
 
-	// 验证构建写回 manifest.json 时完整保留 execution="direct" 且可通过 ParseManifest 复验。
+	// 验证构建写回 manifest.json 时无损往返且不写出废弃 execution 字段。
 	m, err := readPluginManifest(plugDir)
 	if err != nil {
 		t.Fatalf("readPluginManifest: %v", err)
-	}
-	if m.Execution != pluginapi.ExecutionDirect || m.EffectiveExecution() != pluginapi.ExecutionDirect {
-		t.Fatalf("unexpected execution mode: raw=%q effective=%q", m.Execution, m.EffectiveExecution())
 	}
 	encoded, err := marshalUpdatedManifest(m)
 	if err != nil {
 		t.Fatalf("marshalUpdatedManifest: %v", err)
 	}
-	roundtrip, err := pluginapi.ParseManifest(encoded)
-	if err != nil || roundtrip.Execution != pluginapi.ExecutionDirect {
-		t.Fatalf("roundtrip execution lost: m=%+v err=%v", roundtrip, err)
+	if strings.Contains(string(encoded), `"execution"`) {
+		t.Fatalf("manifest roundtrip must not emit legacy execution field: %s", string(encoded))
 	}
-
-	// 非法或空串 execution 必须被市场校验拦截。
-	for _, bad := range []string{`"execution": "host"`, `"execution": ""`} {
-		badRaw := strings.Replace(v23Manifest, `"execution": "direct"`, bad, 1)
-		if err := os.WriteFile(filepath.Join(plugDir, "manifest.json"), []byte(badRaw), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		problems, _, _, err = validateRepository(root, false)
-		if err != nil {
-			t.Fatalf("validateRepository (%s) err: %v", bad, err)
-		}
-		if len(problems) == 0 {
-			t.Fatalf("expected invalid %s rejected by validateRepository", bad)
-		}
+	if _, err := pluginapi.ParseManifest(encoded); err != nil {
+		t.Fatalf("roundtrip ParseManifest failed: err=%v", err)
 	}
 }

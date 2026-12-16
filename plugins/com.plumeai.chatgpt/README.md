@@ -1,6 +1,6 @@
 # ChatGPT 订阅（`com.plumeai.chatgpt`）
 
-`com.plumeai.chatgpt` 是 Plume 官方**纯 Go 原生二进制（`runtime: "native-bin"`、`execution: "direct"`）**与**零 WebView 原生声明式 UI（`native_settings`）**模型供应商插件，零第三方 Go 依赖、零 cgo。
+`com.plumeai.chatgpt` 是 Plume 官方**纯 Go 原生二进制（`runtime: "native-bin"`）**与**零 WebView 原生声明式 UI（`native_settings`）**模型供应商插件，零第三方 Go 依赖、零 cgo。
 
 ## 功能特性
 

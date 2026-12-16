@@ -34,4 +34,4 @@
 ## 文档与提交约定
 
 - 文档、注释使用简体中文；代码标识符、命令、路径保持英文原样。
-- 提交信息格式：`<type>(<scope>): <中文主题>`（如 `feat(com.plumeai.acp): 支持新模型探测`），规则见 `scripts/check-commit-msg.mjs`。
+- 提交信息格式：`<type>(<scope>): <中文主题>`（如 `feat(com.plumeai.antigravity): 支持新模型探测`），规则见 `scripts/check-commit-msg.mjs`。

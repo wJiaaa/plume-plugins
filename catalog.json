@@ -8,19 +8,78 @@
   },
   "entries": [
     {
-      "id": "com.plumeai.acp",
+      "id": "com.plumeai.antigravity",
       "kind": "plugin",
-      "source": "./plugins/com.plumeai.acp",
+      "source": "./plugins/com.plumeai.antigravity",
       "author": "Plume",
       "category": "引擎",
       "keywords": [
         "acp",
         "antigravity",
         "agy",
-        "gemini",
         "engine"
       ],
-      "homepage": "https://github.com/wJiaaa/plume-plugins/tree/main/plugins/com.plumeai.acp",
+      "homepage": "https://github.com/wJiaaa/plume-plugins/tree/main/plugins/com.plumeai.antigravity",
+      "license": "MIT"
+    },
+    {
+      "id": "com.plumeai.gemini",
+      "kind": "plugin",
+      "source": "./plugins/com.plumeai.gemini",
+      "author": "Plume",
+      "category": "引擎",
+      "keywords": [
+        "acp",
+        "gemini",
+        "gemini-cli",
+        "google",
+        "engine"
+      ],
+      "homepage": "https://github.com/wJiaaa/plume-plugins/tree/main/plugins/com.plumeai.gemini",
+      "license": "MIT"
+    },
+    {
+      "id": "com.plumeai.opencode",
+      "kind": "plugin",
+      "source": "./plugins/com.plumeai.opencode",
+      "author": "Plume",
+      "category": "引擎",
+      "keywords": [
+        "acp",
+        "opencode",
+        "engine"
+      ],
+      "homepage": "https://github.com/wJiaaa/plume-plugins/tree/main/plugins/com.plumeai.opencode",
+      "license": "MIT"
+    },
+    {
+      "id": "com.plumeai.kiro",
+      "kind": "plugin",
+      "source": "./plugins/com.plumeai.kiro",
+      "author": "Plume",
+      "category": "引擎",
+      "keywords": [
+        "acp",
+        "kiro",
+        "kiro-cli",
+        "engine"
+      ],
+      "homepage": "https://github.com/wJiaaa/plume-plugins/tree/main/plugins/com.plumeai.kiro",
+      "license": "MIT"
+    },
+    {
+      "id": "com.plumeai.qwen",
+      "kind": "plugin",
+      "source": "./plugins/com.plumeai.qwen",
+      "author": "Plume",
+      "category": "引擎",
+      "keywords": [
+        "acp",
+        "qwen",
+        "qwen-code",
+        "engine"
+      ],
+      "homepage": "https://github.com/wJiaaa/plume-plugins/tree/main/plugins/com.plumeai.qwen",
       "license": "MIT"
     },
     {

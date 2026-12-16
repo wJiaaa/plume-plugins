@@ -1,0 +1,112 @@
+{
+  "manifestVersion": 2,
+  "id": "com.plumeai.gemini",
+  "version": "0.1.0",
+  "displayName": "Gemini CLI (ACP)",
+  "description": "Trusted direct-execution ACP v2 engine plugin for Google Gemini CLI with @path file mentions and step approvals.",
+  "api": {
+    "major": 2,
+    "minMinor": 3,
+    "maxMinor": 3
+  },
+  "runtime": "native-bin",
+  "artifacts": {
+    "darwin-arm64": {
+      "path": "bin/darwin-arm64/plugin",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "size": 0
+    }
+  },
+  "events": [
+    "session.deleted"
+  ],
+  "engines": [
+    {
+      "id": "gemini",
+      "displayName": "Gemini CLI (ACP)",
+      "description": "Google Gemini CLI via ACP mode with @path file mentions and step approval.",
+      "icon": "gemini",
+      "modelMode": "own_models",
+      "capabilities": {
+        "compact": false,
+        "autoTitle": false,
+        "oneshotText": false,
+        "revert": false,
+        "fork": false,
+        "steer": false,
+        "cwdCommands": false,
+        "mcpBridge": true,
+        "nativeSubagents": false,
+        "contextEstimate": true,
+        "idleCompaction": false,
+        "sessionLock": false,
+        "approvalGranularity": "step"
+      },
+      "nativeTools": [
+        "fs",
+        "shell",
+        "search",
+        "web"
+      ]
+    }
+  ],
+  "capabilities": [
+    {
+      "name": "approval.request",
+      "reason": "Route Gemini CLI ACP step permission requests to Plume native approval cards."
+    },
+    {
+      "name": "human.request",
+      "reason": "Bridge Gemini CLI ACP elicitations and interactive prompts to Plume UI."
+    },
+    {
+      "name": "media.rw",
+      "reason": "Read host media attachments and process tool output images."
+    },
+    {
+      "name": "session_store.read",
+      "reason": "Read persisted Plume-to-Gemini ACP session bindings."
+    },
+    {
+      "name": "session_store.write",
+      "reason": "Persist Plume-to-Gemini ACP session bindings."
+    },
+    {
+      "name": "store.read",
+      "reason": "Read Gemini CLI model catalog caches."
+    },
+    {
+      "name": "store.write",
+      "reason": "Persist Gemini CLI model catalog caches."
+    },
+    {
+      "name": "settings.read",
+      "reason": "Read Gemini CLI override path settings."
+    },
+    {
+      "name": "settings.write",
+      "reason": "Save Gemini CLI override path settings."
+    },
+    {
+      "name": "ui.publish",
+      "reason": "Publish Gemini CLI native settings page."
+    },
+    {
+      "name": "ui.host_action",
+      "reason": "Trigger controlled host notifications from the Gemini CLI settings page."
+    }
+  ],
+  "uiSlots": [
+    {
+      "kind": "native_settings",
+      "id": "gemini-settings",
+      "title": "Gemini CLI (ACP)"
+    }
+  ],
+  "limits": {
+    "maxToolConcurrency": 8
+  },
+  "activation": {
+    "mode": "onDemand"
+  }
+}

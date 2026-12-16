@@ -16,7 +16,7 @@ import (
 
 const (
 	sharedServerPoolKey        = "codex-app-server"
-	defaultClientVersion       = "0.5.0"
+	defaultClientVersion       = "0.1.0"
 	defaultIdleTimeout         = 10 * time.Minute
 	defaultMaxStartAttempts    = 3
 	defaultRequestTimeout      = 30 * time.Second

@@ -39,9 +39,6 @@ func TestManifestMatchesCompiledIdentityAndCapabilities(t *testing.T) {
 	if m.API != wantAPI {
 		t.Fatalf("api range mismatch: manifest=%+v want=%+v", m.API, wantAPI)
 	}
-	if m.Execution != pluginapi.ExecutionDirect {
-		t.Fatalf("expected execution=%q, got %q", pluginapi.ExecutionDirect, m.Execution)
-	}
 	for _, capDecl := range m.Capabilities {
 		if capDecl.Name == "process.stdio" {
 			t.Fatal("v2.3 direct execution plugin must not declare process.stdio capability")

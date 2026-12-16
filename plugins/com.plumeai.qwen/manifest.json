@@ -1,0 +1,130 @@
+{
+  "manifestVersion": 2,
+  "id": "com.plumeai.qwen",
+  "version": "0.1.0",
+  "displayName": "Qwen Code (ACP)",
+  "description": "Trusted direct-execution ACP v2 engine plugin for Qwen Code CLI with interactive user_question cards and /compress support.",
+  "api": {
+    "major": 2,
+    "minMinor": 3,
+    "maxMinor": 3
+  },
+  "runtime": "native-bin",
+  "artifacts": {
+    "darwin-arm64": {
+      "path": "bin/darwin-arm64/plugin",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "size": 0
+    }
+  },
+  "events": [
+    "session.deleted"
+  ],
+  "engines": [
+    {
+      "id": "qwen",
+      "displayName": "Qwen Code (ACP)",
+      "description": "Qwen Code CLI via ACP with interactive user_question cards and /compress support.",
+      "icon": "terminal",
+      "modelMode": "own_models",
+      "capabilities": {
+        "compact": true,
+        "autoTitle": false,
+        "oneshotText": false,
+        "revert": false,
+        "fork": false,
+        "steer": false,
+        "cwdCommands": false,
+        "mcpBridge": true,
+        "nativeSubagents": true,
+        "contextEstimate": true,
+        "idleCompaction": false,
+        "sessionLock": false,
+        "approvalGranularity": "step"
+      },
+      "nativeTools": [
+        "fs",
+        "shell",
+        "search",
+        "subagents",
+        "web",
+        "interaction"
+      ]
+    }
+  ],
+  "capabilities": [
+    {
+      "name": "approval.request",
+      "reason": "Route Qwen Code ACP step permission requests to Plume native approval cards."
+    },
+    {
+      "name": "human.request",
+      "reason": "Bridge Qwen Code user_question prompts and ACP elicitations to Plume UI."
+    },
+    {
+      "name": "media.rw",
+      "reason": "Read host media attachments and process tool output images."
+    },
+    {
+      "name": "session_store.read",
+      "reason": "Read persisted Plume-to-Qwen ACP session bindings."
+    },
+    {
+      "name": "session_store.write",
+      "reason": "Persist Plume-to-Qwen ACP session bindings."
+    },
+    {
+      "name": "store.read",
+      "reason": "Read Qwen Code model catalog caches."
+    },
+    {
+      "name": "store.write",
+      "reason": "Persist Qwen Code model catalog caches."
+    },
+    {
+      "name": "settings.read",
+      "reason": "Read Qwen Code CLI override path settings."
+    },
+    {
+      "name": "settings.write",
+      "reason": "Save Qwen Code CLI override path settings."
+    },
+    {
+      "name": "ui.publish",
+      "reason": "Publish Qwen Code native settings page."
+    },
+    {
+      "name": "ui.host_action",
+      "reason": "Trigger controlled host notifications from the Qwen Code settings page."
+    }
+  ],
+  "uiSlots": [
+    {
+      "kind": "native_settings",
+      "id": "qwen-settings",
+      "title": "Qwen Code (ACP)"
+    },
+    {
+      "kind": "tool_line",
+      "id": "qwen-tool-subagent",
+      "title": "Subagent",
+      "tools": [
+        "subagent"
+      ],
+      "toolLine": {
+        "tool": "subagent",
+        "verb": "Subagent",
+        "verbByLang": {
+          "zh": "子代理"
+        },
+        "targetExpr": "args.label"
+      }
+    }
+  ],
+  "limits": {
+    "maxToolConcurrency": 8
+  },
+  "activation": {
+    "mode": "onDemand"
+  }
+}
