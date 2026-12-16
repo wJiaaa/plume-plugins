@@ -5,6 +5,7 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -229,24 +230,48 @@ func (p *Plugin) handleUIAction(ctx context.Context, req pluginapi.UIActionReque
 				rawAutoTitle = s
 			}
 		}
+		rawStallEnabled := cur.SSEStallRecoveryEnabled
+		if v, ok := firstPresent(values, ui.FieldSSEStallRecoveryEnabled, "sseStallRecoveryEnabled"); ok {
+			if b, ok2 := parseActionBool(v); ok2 {
+				rawStallEnabled = b
+			}
+		}
+		rawStallThreshold := cur.SSEStallThresholdSec
+		if v, ok := firstPresent(values, ui.FieldSSEStallThresholdSec, "sseStallThresholdSec"); ok {
+			if n, ok2 := parseActionInt(v); ok2 {
+				rawStallThreshold = n
+			}
+		}
+		rawStallRetries := cur.SSEStallMaxRetries
+		if v, ok := firstPresent(values, ui.FieldSSEStallMaxRetries, "sseStallMaxRetries"); ok {
+			if n, ok2 := parseActionInt(v); ok2 {
+				rawStallRetries = n
+			}
+		}
 
 		saved, retired, err := p.applySaveSettings(ctx, host, saveSettingsInput{
-			OverridePath:         rawOverride,
-			OverridePathGemini:   rawGemini,
-			OverridePathOpenCode: rawOpenCode,
-			OverridePathKiro:     rawKiro,
-			OverridePathQwen:     rawQwen,
-			AutoTitleMode:        rawAutoTitle,
+			OverridePath:            rawOverride,
+			OverridePathGemini:      rawGemini,
+			OverridePathOpenCode:    rawOpenCode,
+			OverridePathKiro:        rawKiro,
+			OverridePathQwen:        rawQwen,
+			AutoTitleMode:           rawAutoTitle,
+			SSEStallRecoveryEnabled: rawStallEnabled,
+			SSEStallThresholdSec:    rawStallThreshold,
+			SSEStallMaxRetries:      rawStallRetries,
 		})
 		if err != nil {
 			p.mu.Lock()
 			p.formDraft = &ui.SettingsFormValues{
-				OverridePath:         rawOverride,
-				OverridePathGemini:   rawGemini,
-				OverridePathOpenCode: rawOpenCode,
-				OverridePathKiro:     rawKiro,
-				OverridePathQwen:     rawQwen,
-				AutoTitleMode:        rawAutoTitle,
+				OverridePath:            rawOverride,
+				OverridePathGemini:      rawGemini,
+				OverridePathOpenCode:    rawOpenCode,
+				OverridePathKiro:        rawKiro,
+				OverridePathQwen:        rawQwen,
+				AutoTitleMode:           rawAutoTitle,
+				SSEStallRecoveryEnabled: rawStallEnabled,
+				SSEStallThresholdSec:    "sec_" + strconv.Itoa(rawStallThreshold),
+				SSEStallMaxRetries:      "retry_" + strconv.Itoa(rawStallRetries),
 			}
 			p.formError = msgFormSaveFailedPrefix + err.Error()
 			p.formSuccess = ""
@@ -425,4 +450,43 @@ func stringFromMap(m map[string]any, keys ...string) string {
 		}
 	}
 	return ""
+}
+
+func parseActionBool(v any) (bool, bool) {
+	switch x := v.(type) {
+	case bool:
+		return x, true
+	case string:
+		s := strings.ToLower(strings.TrimSpace(x))
+		if s == "true" || s == "1" {
+			return true, true
+		}
+		if s == "false" || s == "0" {
+			return false, true
+		}
+	}
+	return false, false
+}
+
+func parseActionInt(v any) (int, bool) {
+	switch x := v.(type) {
+	case float64:
+		return int(x), true
+	case int:
+		return x, true
+	case int64:
+		return int(x), true
+	case json.Number:
+		if n, err := x.Int64(); err == nil {
+			return int(n), true
+		}
+	case string:
+		trimmed := strings.TrimSpace(x)
+		trimmed = strings.TrimPrefix(trimmed, "sec_")
+		trimmed = strings.TrimPrefix(trimmed, "retry_")
+		if n, err := strconv.Atoi(trimmed); err == nil {
+			return n, true
+		}
+	}
+	return 0, false
 }

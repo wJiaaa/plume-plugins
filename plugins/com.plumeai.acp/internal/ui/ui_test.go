@@ -170,12 +170,15 @@ func TestBuildNativeSettingsDocumentFiveSlotsAndActions(t *testing.T) {
 	}
 
 	formVals := map[string]json.RawMessage{
-		FieldOverridePath:         json.RawMessage(`"/opt/agy/bin/agy"`),
-		FieldOverridePathGemini:   json.RawMessage(`"/opt/bin/gemini"`),
-		FieldOverridePathOpenCode: json.RawMessage(`"/opt/bin/opencode"`),
-		FieldOverridePathKiro:     json.RawMessage(`"/opt/bin/kiro-cli"`),
-		FieldOverridePathQwen:     json.RawMessage(`"/opt/bin/qwen"`),
-		FieldAutoTitleMode:        json.RawMessage(`"dedicated"`),
+		FieldOverridePath:            json.RawMessage(`"/opt/agy/bin/agy"`),
+		FieldOverridePathGemini:      json.RawMessage(`"/opt/bin/gemini"`),
+		FieldOverridePathOpenCode:    json.RawMessage(`"/opt/bin/opencode"`),
+		FieldOverridePathKiro:        json.RawMessage(`"/opt/bin/kiro-cli"`),
+		FieldOverridePathQwen:        json.RawMessage(`"/opt/bin/qwen"`),
+		FieldAutoTitleMode:           json.RawMessage(`"dedicated"`),
+		FieldSSEStallRecoveryEnabled: json.RawMessage(`true`),
+		FieldSSEStallThresholdSec:    json.RawMessage(`"sec_180"`),
+		FieldSSEStallMaxRetries:      json.RawMessage(`"retry_2"`),
 	}
 	for _, actID := range []string{ActionRecheck, ActionQueryUsage, ActionRefreshModels, ActionSaveSettings} {
 		ev := uischema.ActionEvent{

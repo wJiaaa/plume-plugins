@@ -23,10 +23,28 @@ const (
 	msgVerificationContinueOpt = "我已完成浏览器验证，继续任务"
 	msgVerificationCancelOpt   = "取消"
 	msgVerificationActionLabel = "打开 Google 验证页面"
+	msgSSEStallSharedProcSkip  = "检测到 Antigravity 上游长时间无输出，但当前共享进程上存在其他进行中的会话，为避免误杀其他会话未自动重启，请手动停止后重试。"
+	msgSSEStallReloadFailed    = "检测到 Antigravity 上游长时间无输出，重启后未能恢复原原生会话上下文，已安全中止自动续跑。"
 )
 
 func msgUnsupportedAutoTitleMode(v string) string {
 	return fmt.Sprintf("不支持的自动标题模式 %q（可选 native_only / dedicated）。", v)
+}
+
+func msgInvalidSSEStallThreshold(sec int) string {
+	return fmt.Sprintf("静默自动恢复阈值 %d 秒超出允许范围（60–600 秒）。", sec)
+}
+
+func msgInvalidSSEStallMaxRetries(n int) string {
+	return fmt.Sprintf("静默自动恢复最大次数 %d 超出允许范围（1–5 次）。", n)
+}
+
+func msgSSEStallRecovering(attempt, maxRetries int) string {
+	return fmt.Sprintf("检测到 Antigravity 上游响应长时间无输出，正在自动恢复并继续（第 %d/%d 次）…", attempt, maxRetries)
+}
+
+func msgSSEStallExhausted(maxRetries int) string {
+	return fmt.Sprintf("Antigravity 上游响应持续静默，已达到最大自动恢复次数（%d 次），本轮已安全停止并保留已生成内容。", maxRetries)
 }
 
 func msgWithheldSlashCommand(cmdName, authGuide string) string {

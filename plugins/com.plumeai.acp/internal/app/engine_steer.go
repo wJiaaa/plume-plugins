@@ -57,15 +57,37 @@ func (f *turnFlight) forceAbort() {
 	})
 }
 
-func (f *turnFlight) startPrimary(ctx context.Context, conn *acpkit.Connection, sessionID string, blocks []acpkit.ContentBlock) {
+func (f *turnFlight) inFlightCount() int {
+	if f == nil {
+		return 0
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.closed {
+		return 0
+	}
+	n := 0
+	if f.activeCh != nil {
+		n++
+	}
+	if f.steering != nil {
+		n++
+	}
+	return n
+}
+
+func (f *turnFlight) startPrimary(ctx context.Context, conn *acpkit.Connection, sessionID string, blocks []acpkit.ContentBlock) <-chan struct{} {
 	ch := make(chan promptFlightOutcome, 1)
+	done := make(chan struct{})
 	f.mu.Lock()
 	f.activeCh = ch
 	f.mu.Unlock()
 	go func() {
+		defer close(done)
 		res, err := conn.RunPromptTurn(ctx, sessionID, blocks, nil, 0)
 		ch <- promptFlightOutcome{res: res, err: err}
 	}()
+	return done
 }
 
 // launchSteer 在允许的窗口内挂载至多一条并发引导 prompt，返回用于早期探错的通道。
@@ -319,20 +341,35 @@ func (p *Plugin) triggerTurnCancel(rec *activeTurnRecord, pool *acpkit.SharedSer
 			return
 		}
 		go func() {
-			var graceful bool
+			var res acpkit.CancelResult
 			if pool != nil {
-				graceful = pool.CancelSessionWithCascade(context.Background(), profileKey, nativeID, promptDone, turnCancelGrace)
+				res = pool.CancelSessionWithCascade(context.Background(), profileKey, nativeID, promptDone, turnCancelGrace)
 			} else {
-				graceful = conn.CancelWithGrace(context.Background(), nativeID, promptDone, turnCancelGrace)
+				res = conn.CancelWithGrace(context.Background(), nativeID, promptDone, turnCancelGrace)
 			}
-			if graceful {
+			if res.Converged() {
+				return
+			}
+			activeSessions := 1
+			if pool != nil {
+				activeSessions = pool.ActiveSessionCount(profileKey)
+			}
+			if res.Kind == acpkit.CancelOutcomeWriteBlocked {
+				// stdin 写队列已阻塞并触发连接销毁，跳过注定卡死的 SessionClose 直接退休连接池。
+				logCancelForcedRetire(rec.engineID, acpkit.CloseReasonCancelWriteTimeout, res.WriteState, activeSessions)
+				if pool != nil {
+					pool.Retire(profileKey, acpkit.CloseReasonCancelWriteTimeout)
+				}
+				if flight != nil {
+					flight.forceAbort()
+				}
 				return
 			}
 			if pool != nil {
-				// 多会话共享同一 ACP 进程时，先尝试 session/close 单独清理卡死会话，避免连坐杀死兄弟会话。
-				if pool.ActiveSessionCount(profileKey) > 1 && conn.SupportsSessionClose() {
-					closeCtx, closeCancel := context.WithTimeout(context.Background(), 5*time.Second)
-					err := conn.SessionClose(closeCtx, nativeID, 5*time.Second)
+				// 多会话共享同一 ACP 进程且阶段 A 写入正常时，先尝试 3s 有界 session/close 单独清理卡死会话，避免连坐兄弟会话。
+				if res.Kind == acpkit.CancelOutcomeGraceTimeout && activeSessions > 1 && conn.SupportsSessionClose() {
+					closeCtx, closeCancel := context.WithTimeout(context.Background(), acpkit.CancelWriteTimeout)
+					err := conn.SessionClose(closeCtx, nativeID, acpkit.CancelWriteTimeout)
 					closeCancel()
 					if err == nil {
 						if flight != nil {
@@ -341,11 +378,24 @@ func (p *Plugin) triggerTurnCancel(rec *activeTurnRecord, pool *acpkit.SharedSer
 						return
 					}
 				}
-				pool.Retire(profileKey, "cancel_grace_timeout")
+				logCancelForcedRetire(rec.engineID, acpkit.CloseReasonCancelGraceTimeout, res.WriteState, activeSessions)
+				pool.Retire(profileKey, acpkit.CloseReasonCancelGraceTimeout)
 			}
 			if flight != nil {
 				flight.forceAbort()
 			}
 		}()
 	})
+}
+
+func logCancelForcedRetire(engineID, reason string, ws acpkit.WriteStateSnapshot, activeSessions int) {
+	writeAgeMs := int64(0)
+	if ws.InFlight && !ws.StartedAt.IsZero() {
+		writeAgeMs = max(int64(0), time.Since(ws.StartedAt).Milliseconds())
+	}
+	_, _ = fmt.Fprintf(
+		os.Stderr,
+		"[%s] turn cancel forced retire engine=%s reason=%s writeInFlight=%t writeMethod=%s writeAgeMs=%d activeSessions=%d\n",
+		PluginID, engineID, reason, ws.InFlight, ws.Method, writeAgeMs, activeSessions,
+	)
 }

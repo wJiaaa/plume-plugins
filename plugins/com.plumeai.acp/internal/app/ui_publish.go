@@ -4,6 +4,7 @@ package app
 
 import (
 	"context"
+	"strconv"
 	"strings"
 	"time"
 
@@ -153,12 +154,15 @@ func (p *Plugin) buildSettingsState(ctx context.Context, host *pluginsdk.Host) u
 		usageSnap = &cp
 	}
 	form := ui.SettingsFormValues{
-		OverridePath:         settings.OverridePath,
-		OverridePathGemini:   settings.OverridePathGemini,
-		OverridePathOpenCode: settings.OverridePathOpenCode,
-		OverridePathKiro:     settings.OverridePathKiro,
-		OverridePathQwen:     settings.OverridePathQwen,
-		AutoTitleMode:        settings.AutoTitleMode,
+		OverridePath:            settings.OverridePath,
+		OverridePathGemini:      settings.OverridePathGemini,
+		OverridePathOpenCode:    settings.OverridePathOpenCode,
+		OverridePathKiro:        settings.OverridePathKiro,
+		OverridePathQwen:        settings.OverridePathQwen,
+		AutoTitleMode:           settings.AutoTitleMode,
+		SSEStallRecoveryEnabled: settings.SSEStallRecoveryEnabled,
+		SSEStallThresholdSec:    "sec_" + strconv.Itoa(settings.SSEStallThresholdSec),
+		SSEStallMaxRetries:      "retry_" + strconv.Itoa(settings.SSEStallMaxRetries),
 	}
 	if p.formDraft != nil {
 		form = *p.formDraft
@@ -192,12 +196,15 @@ func (p *Plugin) buildSettingsState(ctx context.Context, host *pluginsdk.Host) u
 }
 
 type saveSettingsInput struct {
-	OverridePath         string
-	OverridePathGemini   string
-	OverridePathOpenCode string
-	OverridePathKiro     string
-	OverridePathQwen     string
-	AutoTitleMode        string
+	OverridePath            string
+	OverridePathGemini      string
+	OverridePathOpenCode    string
+	OverridePathKiro        string
+	OverridePathQwen        string
+	AutoTitleMode           string
+	SSEStallRecoveryEnabled bool
+	SSEStallThresholdSec    int
+	SSEStallMaxRetries      int
 }
 
 func (p *Plugin) applySaveSettings(ctx context.Context, host *pluginsdk.Host, in saveSettingsInput) (NormalizedSettings, int, error) {
@@ -225,14 +232,25 @@ func (p *Plugin) applySaveSettings(ctx context.Context, host *pluginsdk.Host, in
 	if err != nil {
 		return NormalizedSettings{}, 0, err
 	}
+	thresholdSec, err := ValidateSSEStallThresholdSec(in.SSEStallThresholdSec)
+	if err != nil {
+		return NormalizedSettings{}, 0, err
+	}
+	maxRetries, err := ValidateSSEStallMaxRetries(in.SSEStallMaxRetries)
+	if err != nil {
+		return NormalizedSettings{}, 0, err
+	}
 
 	next := NormalizedSettings{
-		OverridePath:         vAgy,
-		OverridePathGemini:   vGemini,
-		OverridePathOpenCode: vOpenCode,
-		OverridePathKiro:     vKiro,
-		OverridePathQwen:     vQwen,
-		AutoTitleMode:        autoTitleMode,
+		OverridePath:            vAgy,
+		OverridePathGemini:      vGemini,
+		OverridePathOpenCode:    vOpenCode,
+		OverridePathKiro:        vKiro,
+		OverridePathQwen:        vQwen,
+		AutoTitleMode:           autoTitleMode,
+		SSEStallRecoveryEnabled: in.SSEStallRecoveryEnabled,
+		SSEStallThresholdSec:    thresholdSec,
+		SSEStallMaxRetries:      maxRetries,
 	}
 	changedIDs, err := p.saveSettings(ctx, host, next)
 	if err != nil {

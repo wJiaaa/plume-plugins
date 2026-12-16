@@ -24,25 +24,31 @@ const (
 	ActionRefreshModels = "refresh_models"
 	ActionSaveSettings  = "save_settings"
 
-	FieldOverridePath         = "override_path"
-	FieldOverridePathGemini   = "override_path_gemini"
-	FieldOverridePathOpenCode = "override_path_opencode"
-	FieldOverridePathKiro     = "override_path_kiro"
-	FieldOverridePathQwen     = "override_path_qwen"
-	FieldAutoTitleMode        = "auto_title_mode"
+	FieldOverridePath            = "override_path"
+	FieldOverridePathGemini      = "override_path_gemini"
+	FieldOverridePathOpenCode    = "override_path_opencode"
+	FieldOverridePathKiro        = "override_path_kiro"
+	FieldOverridePathQwen        = "override_path_qwen"
+	FieldAutoTitleMode           = "auto_title_mode"
+	FieldSSEStallRecoveryEnabled = "sse_stall_recovery_enabled"
+	FieldSSEStallThresholdSec    = "sse_stall_threshold_sec"
+	FieldSSEStallMaxRetries      = "sse_stall_max_retries"
 
 	maxDisplayModels       = 24
 	maxDisplayUsageWindows = 8
 )
 
-// SettingsFormValues 表示原生设置页表单的当前展示值（5 固定槽位路径覆盖 + 自动标题模式，无 custom 命令项）。
+// SettingsFormValues 表示原生设置页表单的当前展示值（5 固定槽位路径覆盖、自动标题模式与 Antigravity SSE 静默恢复配置）。
 type SettingsFormValues struct {
-	OverridePath         string
-	OverridePathGemini   string
-	OverridePathOpenCode string
-	OverridePathKiro     string
-	OverridePathQwen     string
-	AutoTitleMode        string
+	OverridePath            string
+	OverridePathGemini      string
+	OverridePathOpenCode    string
+	OverridePathKiro        string
+	OverridePathQwen        string
+	AutoTitleMode           string
+	SSEStallRecoveryEnabled bool
+	SSEStallThresholdSec    string
+	SSEStallMaxRetries      string
 }
 
 // EngineSlotStatus 描述单个固定 ACP 引擎槽位在设置页中的检测与模型状态。
@@ -327,6 +333,8 @@ func buildSettingsAlerts(m uiMessages, st NativeSettingsState, anyReady bool) []
 
 func buildPreferenceNodes(m uiMessages, st NativeSettingsState) []uischema.Node {
 	autoTitleVal := normalizeSelectValue(st.Form.AutoTitleMode, []string{"native_only", "dedicated"}, "native_only")
+	thresholdVal := normalizeSelectValue(st.Form.SSEStallThresholdSec, []string{"sec_120", "sec_180", "sec_300", "sec_600"}, "sec_180")
+	retriesVal := normalizeSelectValue(st.Form.SSEStallMaxRetries, []string{"retry_1", "retry_2", "retry_3"}, "retry_2")
 
 	slotField := func(id, displayName, binary, val string) uischema.Node {
 		return uischema.Node{
@@ -349,6 +357,39 @@ func buildPreferenceNodes(m uiMessages, st NativeSettingsState) []uischema.Node 
 			Options: []uischema.Option{
 				{ID: "native_only", Label: m.optAutoTitleNative},
 				{ID: "dedicated", Label: m.optAutoTitleDedicated},
+			},
+		},
+		{Kind: uischema.NodeDivider},
+		{
+			Kind:    uischema.NodeToggle,
+			ID:      FieldSSEStallRecoveryEnabled,
+			Label:   m.fieldSSEStallEnabled,
+			Value:   st.Form.SSEStallRecoveryEnabled,
+			Tooltip: m.tipSSEStallEnabled,
+		},
+		{
+			Kind:    uischema.NodeSelect,
+			ID:      FieldSSEStallThresholdSec,
+			Label:   m.fieldSSEStallThreshold,
+			Value:   thresholdVal,
+			Tooltip: m.tipSSEStallThreshold,
+			Options: []uischema.Option{
+				{ID: "sec_120", Label: m.optSSEStallSec120},
+				{ID: "sec_180", Label: m.optSSEStallSec180},
+				{ID: "sec_300", Label: m.optSSEStallSec300},
+				{ID: "sec_600", Label: m.optSSEStallSec600},
+			},
+		},
+		{
+			Kind:    uischema.NodeSelect,
+			ID:      FieldSSEStallMaxRetries,
+			Label:   m.fieldSSEStallRetries,
+			Value:   retriesVal,
+			Tooltip: m.tipSSEStallRetries,
+			Options: []uischema.Option{
+				{ID: "retry_1", Label: m.optSSEStallRetry1},
+				{ID: "retry_2", Label: m.optSSEStallRetry2},
+				{ID: "retry_3", Label: m.optSSEStallRetry3},
 			},
 		},
 		{Kind: uischema.NodeDivider},

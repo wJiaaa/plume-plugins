@@ -52,10 +52,23 @@ func (s *turnStreamState) handlePermission(ctx context.Context, req acpkit.Permi
 	if s.isTurnCancelled() || (ctx != nil && ctx.Err() != nil) {
 		return acpkit.PermissionOutcome{Outcome: "cancelled"}
 	}
+	s.mu.Lock()
+	s.pendingPermissions++
+	s.mu.Unlock()
+	s.touchActivity()
+	defer func() {
+		s.mu.Lock()
+		if s.pendingPermissions > 0 {
+			s.pendingPermissions--
+		}
+		s.mu.Unlock()
+		s.touchActivity()
+	}()
+
 	ictx, cleanup := s.interactionContext(ctx)
 	defer cleanup()
 
-	bridgeCtx := s.approvalCtx
+	bridgeCtx := s.snapshotApprovalCtx()
 	bridgeCtx.Dialect = s.preset.Dialect
 	bridgeCtx.Tracker = s.tracker
 	bridgeCtx.IsUnreadableToolCall = s.isOversizedToolCall
@@ -77,6 +90,19 @@ func (s *turnStreamState) handleElicitation(ctx context.Context, req acpkit.Elic
 	if s.isTurnCancelled() || (ctx != nil && ctx.Err() != nil) {
 		return acpkit.ElicitationResult{Action: "cancel"}
 	}
+	s.mu.Lock()
+	s.pendingElicitations++
+	s.mu.Unlock()
+	s.touchActivity()
+	defer func() {
+		s.mu.Lock()
+		if s.pendingElicitations > 0 {
+			s.pendingElicitations--
+		}
+		s.mu.Unlock()
+		s.touchActivity()
+	}()
+
 	ictx, cleanup := s.interactionContext(ctx)
 	defer cleanup()
 

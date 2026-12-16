@@ -226,11 +226,21 @@ func NormalizeToolUpdate(rec map[string]any) NormalizedTool {
 	var hadToolSummaryOnly bool
 	for _, k := range []string{"rawInput", "input", "arguments"} {
 		if m, ok := rec[k].(map[string]any); ok {
-			_, hasSummary := m["toolSummary"]
-			_, hasDesc := m["description"]
-			_, hasDescCap := m["Description"]
+			inputSrc := m
+			if u, unwrapped := acpkit.UnwrapMetaMCPToolCall(toolName, m); unwrapped {
+				toolName = u.CanonicalName
+				if title == "" || acpkit.IsMetaMCPToolName(title) || strings.EqualFold(title, u.CanonicalName) {
+					title = u.DisplayTitle
+				}
+				if u.HasArguments {
+					inputSrc = u.Arguments
+				}
+			}
+			_, hasSummary := inputSrc["toolSummary"]
+			_, hasDesc := inputSrc["description"]
+			_, hasDescCap := inputSrc["Description"]
 			hadToolSummaryOnly = hasSummary && !hasDesc && !hasDescCap
-			rawInput = NormalizeToolInput(m)
+			rawInput = NormalizeToolInput(inputSrc)
 			break
 		}
 	}

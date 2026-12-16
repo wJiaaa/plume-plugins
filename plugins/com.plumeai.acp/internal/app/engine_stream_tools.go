@@ -63,14 +63,31 @@ func (s *turnStreamState) handleToolEvent(upd acpkit.RawSessionUpdate) {
 	}
 
 	// 按连接协商版本 WireCodec 写入 acpkit.ToolCallTracker（v1 null 绝不清空既有字段），供入站审批桥获取完整合并事实。
+	var (
+		trackedTC acpkit.ToolCall
+		hasTC     bool
+	)
 	if s.tracker != nil {
 		s.mu.Lock()
 		codec := s.codec
 		s.mu.Unlock()
-		s.tracker.ApplyRawUpdateWithCodec(codec, upd)
+		trackedTC, hasTC = s.tracker.ApplyRawUpdateWithCodec(codec, upd)
 	}
 
 	norm := antigravity.NormalizeToolUpdate(upd)
+	// 当首帧仅申报 call_mcp_tool、次帧省略 name 仅补传 rawInput（或反之）时，以 ToolCallTracker 合并结果为准完成解包。
+	if hasTC {
+		if u, ok := acpkit.UnwrapToolCallMetaMCP(&trackedTC); ok && norm.ToolName != u.CanonicalName {
+			norm.ToolName = u.CanonicalName
+			if norm.Title == "" || norm.Title == "tool" || acpkit.IsMetaMCPToolName(norm.Title) {
+				norm.Title = u.DisplayTitle
+			}
+			if u.HasArguments {
+				norm.RawInput = antigravity.NormalizeToolInput(u.Arguments)
+				delete(norm.RawInput, "toolSummary")
+			}
+		}
+	}
 	if imgNotes := extractToolOutputImageNotes(upd); imgNotes != "" {
 		if norm.RawOutput != "" {
 			norm.RawOutput += "\n" + imgNotes
@@ -91,7 +108,9 @@ func (s *turnStreamState) handleToolEvent(upd acpkit.RawSessionUpdate) {
 		}
 		s.tools[rawID] = tc
 	}
-	if norm.ToolName != "" && (tc.toolName == "" || tc.toolName == "tool" || tc.toolName == "other") {
+	prevToolName := tc.toolName
+	if norm.ToolName != "" && (tc.toolName == "" || tc.toolName == "tool" || tc.toolName == "other" ||
+		(tc.toolName == "mcp_call" && strings.HasPrefix(norm.ToolName, "mcp__"))) {
 		tc.toolName = norm.ToolName
 	}
 	if norm.Kind != "" && (tc.kind == "" || tc.kind == "other") {
@@ -99,6 +118,10 @@ func (s *turnStreamState) handleToolEvent(upd acpkit.RawSessionUpdate) {
 	}
 	prevPath, _ := tc.rawInput["path"].(string)
 	if len(norm.RawInput) > 0 {
+		// 从泛化 mcp_call 升级为解包后的 mcp__<server>__<tool> 时清空旧外层包装键，只保留真实业务参数。
+		if prevToolName == "mcp_call" && strings.HasPrefix(tc.toolName, "mcp__") {
+			tc.rawInput = make(map[string]any, len(norm.RawInput))
+		}
 		for k, v := range norm.RawInput {
 			tc.rawInput[k] = v
 		}
@@ -138,6 +161,7 @@ func (s *turnStreamState) handleToolEvent(upd acpkit.RawSessionUpdate) {
 
 	nextPath, _ := tc.rawInput["path"].(string)
 	pathNewlyNamed := tc.started && !tc.done && strings.TrimSpace(prevPath) == "" && strings.TrimSpace(nextPath) != ""
+	toolNameUpgraded := tc.started && !tc.done && prevToolName != tc.toolName
 	needStart := !tc.started
 	if needStart {
 		tc.started = true
@@ -174,7 +198,7 @@ func (s *turnStreamState) handleToolEvent(upd acpkit.RawSessionUpdate) {
 	if needStart {
 		s.emit(pluginapi.EngineTurnEvent{Kind: "tool_use_start", ToolCallID: rawID, ToolName: toolName})
 		s.emit(pluginapi.EngineTurnEvent{Kind: "tool_start", ToolCallID: rawID, ToolName: toolName, ToolInput: rawIn})
-	} else if pathNewlyNamed && !needDone {
+	} else if (pathNewlyNamed || toolNameUpgraded) && !needDone {
 		s.emit(pluginapi.EngineTurnEvent{Kind: "tool_start", ToolCallID: rawID, ToolName: toolName, ToolInput: rawIn})
 	}
 	for _, pw := range willWrites {
@@ -217,6 +241,25 @@ func (s *turnStreamState) handleToolEvent(upd acpkit.RawSessionUpdate) {
 			}
 		}
 		s.emit(ev)
+	}
+
+	if guard := s.backgroundGuard(); guard != nil && s.nativeSessionID != "" {
+		rawInMap := rawInputMapFromUpdate(upd)
+		rawName := firstExplicitToolName(upd)
+		if rawName == "" && hasTC {
+			rawName = trackedTC.Name
+		}
+		guard.ObserveToolEvent(s.nativeSessionID, antigravity.BackgroundGuardEvent{
+			ToolCallID:         rawID,
+			RawToolName:        rawName,
+			CanonicalToolName:  toolName,
+			Kind:               norm.Kind,
+			Status:             norm.Status,
+			RawInput:           rawInMap,
+			OutputText:         norm.RawOutput,
+			HasNumericExitCode: hasNumericExitCodeInUpdate(upd),
+			IsReplay:           s.isReplaying() || acpkit.IsMarkedReplayUpdate(upd),
+		})
 	}
 }
 
@@ -327,4 +370,44 @@ func isMutatingFileTool(toolName, kind string) bool {
 	default:
 		return false
 	}
+}
+
+func rawInputMapFromUpdate(upd map[string]any) map[string]any {
+	for _, k := range []string{"rawInput", "input", "arguments"} {
+		if m, ok := upd[k].(map[string]any); ok {
+			return m
+		}
+	}
+	return nil
+}
+
+func firstExplicitToolName(upd map[string]any) string {
+	meta, _ := upd["_meta"].(map[string]any)
+	metaAgy, _ := meta["antigravity"].(map[string]any)
+	for _, cand := range []any{upd["toolName"], upd["name"], meta["toolName"], meta["name"], metaAgy["toolName"]} {
+		if s, ok := cand.(string); ok && strings.TrimSpace(s) != "" {
+			return strings.TrimSpace(s)
+		}
+	}
+	return ""
+}
+
+func hasNumericExitCodeInUpdate(upd map[string]any) bool {
+	for _, k := range []string{"rawOutput", "output"} {
+		m, ok := upd[k].(map[string]any)
+		if !ok {
+			continue
+		}
+		for _, ek := range []string{"exit_code", "exitCode", "ExitCode"} {
+			v, exists := m[ek]
+			if !exists || v == nil {
+				continue
+			}
+			switch v.(type) {
+			case int, int32, int64, uint, uint32, uint64, float32, float64, json.Number:
+				return true
+			}
+		}
+	}
+	return false
 }

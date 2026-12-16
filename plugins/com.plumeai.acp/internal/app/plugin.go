@@ -28,17 +28,22 @@ const (
 	ToolConcurrencyMax = 8
 )
 
-// Options 允许测试覆写直跑子进程构造器、二进制解析器、池空闲超时或探测等待时长。
+// Options 允许测试覆写直跑子进程构造器、二进制解析器、池空闲超时、探测等待时长或静默看门狗参数。
 type Options struct {
-	IdleTimeout    time.Duration
-	CommandsWait   time.Duration
-	UsageWait      time.Duration
-	UsageTimeout   time.Duration
-	TitleTimeout   time.Duration
-	SelfExecutable string
-	NowFunc        func() time.Time
-	Resolve        func(context.Context, enginekit.ResolveBinarySpec) (enginekit.ResolveResult, error)
-	Spawn          func(context.Context, enginekit.ProcessSpec) (enginekit.Process, error)
+	IdleTimeout        time.Duration
+	CommandsWait       time.Duration
+	UsageWait          time.Duration
+	UsageTimeout       time.Duration
+	TitleTimeout       time.Duration
+	StallTickInterval  time.Duration
+	StallDiagThreshold time.Duration
+	StallBackoffs      []time.Duration
+	StallLogFunc       func(string)
+	WatchdogClock      watchdogClock
+	SelfExecutable     string
+	NowFunc            func() time.Time
+	Resolve            func(context.Context, enginekit.ResolveBinarySpec) (enginekit.ResolveResult, error)
+	Spawn              func(context.Context, enginekit.ProcessSpec) (enginekit.Process, error)
 }
 
 type activeTurnRecord struct {
@@ -95,6 +100,7 @@ type Plugin struct {
 	pools            map[string]*acpkit.SharedServerPool
 	engines          map[string]*engineRuntimeState
 	activeTurns      map[string]*activeTurnRecord
+	bgGuards         map[*acpkit.Connection]*antigravity.BackgroundTaskGuard
 	cachedSettings   *NormalizedSettings
 	lastUsage        *quota.UsageSnapshot
 	usageError       string
@@ -123,6 +129,7 @@ func NewPlugin(opts Options) *Plugin {
 		pools:         make(map[string]*acpkit.SharedServerPool, 5),
 		engines:       make(map[string]*engineRuntimeState, 5),
 		activeTurns:   make(map[string]*activeTurnRecord),
+		bgGuards:      make(map[*acpkit.Connection]*antigravity.BackgroundTaskGuard),
 		settingsUI:    uiSurfaceBinding{surfaceID: ui.SettingsSlotID, slotID: ui.SettingsSlotID},
 		railMeterUI:   uiSurfaceBinding{surfaceID: ui.RailMeterSlotID, slotID: ui.RailMeterSlotID},
 	}
@@ -217,6 +224,10 @@ func (p *Plugin) DisposeAll() {
 		turns = append(turns, t)
 	}
 	clear(p.activeTurns)
+	for _, g := range p.bgGuards {
+		g.ResetAll()
+	}
+	clear(p.bgGuards)
 	p.mu.Unlock()
 
 	for _, t := range turns {
@@ -325,6 +336,9 @@ func (p *Plugin) ensurePoolFor(preset presets.Preset) (*acpkit.SharedServerPool,
 		ClientInfo:         acpkit.ClientInfo{Name: PluginID, Version: PluginVersion},
 		ClientCapabilities: preset.BuildClientCapabilities(),
 		IdleTimeout:        p.opts.IdleTimeout,
+		OnRetire: func(_ string, _ string) {
+			p.pruneClosedBackgroundGuards()
+		},
 	})
 	if err != nil {
 		return nil, err
@@ -344,6 +358,52 @@ func (p *Plugin) getPoolFor(engineID string) *acpkit.SharedServerPool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.pools[strings.ToLower(strings.TrimSpace(engineID))]
+}
+
+func (p *Plugin) backgroundGuardFor(conn *acpkit.Connection) *antigravity.BackgroundTaskGuard {
+	if conn == nil {
+		return nil
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for c, g := range p.bgGuards {
+		if c == nil || c.IsClosed() {
+			g.ResetAll()
+			delete(p.bgGuards, c)
+		}
+	}
+	g := p.bgGuards[conn]
+	if g == nil {
+		g = antigravity.NewBackgroundTaskGuard()
+		p.bgGuards[conn] = g
+	}
+	return g
+}
+
+func (p *Plugin) pruneClosedBackgroundGuards() {
+	p.mu.Lock()
+	for c, g := range p.bgGuards {
+		if c == nil || c.IsClosed() {
+			g.ResetAll()
+			delete(p.bgGuards, c)
+		}
+	}
+	p.mu.Unlock()
+}
+
+func (p *Plugin) otherActiveTurnsOnProfile(profileKey, excludeTurnID string) int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	count := 0
+	for id, rec := range p.activeTurns {
+		if id == excludeTurnID || rec == nil {
+			continue
+		}
+		if rec.profileKey == profileKey {
+			count++
+		}
+	}
+	return count
 }
 
 func (p *Plugin) retireEnginePools(engineIDs []string) int {
@@ -426,6 +486,9 @@ func (p *Plugin) onSessionStoreEvicted(engineID, sessionID string, prev acpkit.P
 	entry := pool.Get(profileKey)
 	if entry == nil || entry.Conn == nil || entry.Conn.IsClosed() {
 		return
+	}
+	if guard := p.backgroundGuardFor(entry.Conn); guard != nil {
+		guard.ClearSession(prev.NativeSessionID)
 	}
 	cleanCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()

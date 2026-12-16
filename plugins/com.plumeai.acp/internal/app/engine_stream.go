@@ -37,27 +37,32 @@ type turnStreamState struct {
 	terminal         *acpkit.TerminalStreamDecoder
 	subagent         *acpkit.SubagentTranslator
 
-	mu                 sync.Mutex
-	textBuf            strings.Builder
-	thinkingBuf        strings.Builder
-	compactDraft       strings.Builder
-	noticeBuf          strings.Builder
-	tools              map[string]*trackedToolCall
-	oversizedToolCalls map[string]bool
-	latestCfgOpts      []acpkit.ConfigOption
-	planSeq            int
-	currentMode        string
-	lastSessionTitle   string
-	knownContextWindow int
-	peakContextTokens  int
-	sawUsageAfterText  bool
-	compacted          bool
-	poisoned           bool
-	fatalNoticeErr     string
-	verificationReq    bool
-	verificationURL    string
-	verNoticeOffset    int
-	hasVerOffset       bool
+	mu                  sync.Mutex
+	textBuf             strings.Builder
+	thinkingBuf         strings.Builder
+	compactDraft        strings.Builder
+	noticeBuf           strings.Builder
+	tools               map[string]*trackedToolCall
+	oversizedToolCalls  map[string]bool
+	latestCfgOpts       []acpkit.ConfigOption
+	planSeq             int
+	currentMode         string
+	lastSessionTitle    string
+	knownContextWindow  int
+	peakContextTokens   int
+	sawUsageAfterText   bool
+	compacted           bool
+	poisoned            bool
+	fatalNoticeErr      string
+	verificationReq     bool
+	verificationURL     string
+	verNoticeOffset     int
+	hasVerOffset        bool
+	replaying           bool
+	pendingPermissions  int
+	pendingElicitations int
+	onLiveActivity      func()
+	bgGuard             *antigravity.BackgroundTaskGuard
 }
 
 func newTurnStreamState(
@@ -111,6 +116,70 @@ func (s *turnStreamState) setCodec(codec acpkit.WireCodec) {
 	}
 }
 
+func (s *turnStreamState) setOnLiveActivity(fn func()) {
+	s.mu.Lock()
+	s.onLiveActivity = fn
+	s.mu.Unlock()
+}
+
+func (s *turnStreamState) setBackgroundGuard(g *antigravity.BackgroundTaskGuard) {
+	s.mu.Lock()
+	s.bgGuard = g
+	s.mu.Unlock()
+}
+
+func (s *turnStreamState) backgroundGuard() *antigravity.BackgroundTaskGuard {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.bgGuard
+}
+
+func (s *turnStreamState) setReplaying(v bool) {
+	s.mu.Lock()
+	s.replaying = v
+	s.mu.Unlock()
+}
+
+func (s *turnStreamState) isReplaying() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.replaying
+}
+
+func (s *turnStreamState) touchActivity() {
+	s.mu.Lock()
+	replaying := s.replaying
+	fn := s.onLiveActivity
+	s.mu.Unlock()
+	if !replaying && fn != nil {
+		fn()
+	}
+}
+
+func (s *turnStreamState) activeForegroundToolCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := 0
+	for _, tc := range s.tools {
+		if tc != nil && !tc.done {
+			n++
+		}
+	}
+	return n
+}
+
+func (s *turnStreamState) pendingInteractionCounts() (perms, elicits int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.pendingPermissions, s.pendingElicitations
+}
+
+func (s *turnStreamState) hasFatalOrVerification() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.fatalNoticeErr != "" || s.verificationReq || s.poisoned
+}
+
 func (s *turnStreamState) latestModeID() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -124,6 +193,18 @@ func (s *turnStreamState) setNativeAutoActive(active bool) {
 		s.approvalCtx.Enforcement = pluginsdk.EnforcementNativeAutoEscalated
 	}
 	s.mu.Unlock()
+}
+
+func (s *turnStreamState) setMCPBridge(bridge *acpkit.MCPBridgeRouter) {
+	s.mu.Lock()
+	s.approvalCtx.MCPBridge = bridge
+	s.mu.Unlock()
+}
+
+func (s *turnStreamState) snapshotApprovalCtx() acpkit.ApprovalBridgeContext {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.approvalCtx
 }
 
 func (s *turnStreamState) markOversizedToolCall(toolCallID string) {
@@ -322,6 +403,7 @@ func (s *turnStreamState) handleChildSessionUpdate(childSessionID, label string,
 			}
 		}
 	}
+	s.touchActivity()
 	s.subagent.HandleChildSessionUpdate(childSessionID, label, upd)
 }
 
@@ -352,6 +434,7 @@ func (s *turnStreamState) handleNotification(method string, params json.RawMessa
 	}
 	if s.preset.Dialect != nil {
 		if act, ok := s.preset.Dialect.ParseChildUpdate(method, params); ok {
+			s.touchActivity()
 			s.subagent.HandleActivity(act)
 		}
 	}
@@ -362,23 +445,31 @@ func (s *turnStreamState) handleSessionUpdate(upd acpkit.RawSessionUpdate) {
 	switch kind {
 	case "agent_thought_chunk":
 		if txt := extractChunkText(upd); txt != "" {
+			s.touchActivity()
 			s.mu.Lock()
 			appendBounded(&s.thinkingBuf, txt)
 			s.mu.Unlock()
 			s.emit(pluginapi.EngineTurnEvent{Kind: "thinking", Text: txt})
 		}
 	case "agent_message_chunk":
-		s.handleMessageChunk(extractChunkText(upd))
+		if txt := extractChunkText(upd); txt != "" {
+			s.touchActivity()
+			s.handleMessageChunk(txt)
+		}
 	case "tool_call", "tool_call_update":
+		s.touchActivity()
 		s.mu.Lock()
 		s.sawUsageAfterText = false
 		s.mu.Unlock()
 		s.handleToolEvent(upd)
 	case "plan", "plan_update":
+		s.touchActivity()
 		s.handlePlanUpdate(upd, false)
 	case "plan_removed":
+		s.touchActivity()
 		s.handlePlanUpdate(upd, true)
 	case "notice":
+		s.touchActivity()
 		if notice, ok := acpkit.ExtractNoticeUpdate(upd); ok {
 			text := strings.TrimSpace(notice.Title)
 			if desc := strings.TrimSpace(notice.Description); desc != "" {
@@ -396,6 +487,7 @@ func (s *turnStreamState) handleSessionUpdate(upd acpkit.RawSessionUpdate) {
 			}
 		}
 	case "terminal_update", "terminal_output_chunk":
+		s.touchActivity()
 		if res, ok, err := s.terminal.ConsumeRaw(upd); err == nil && ok && res.Delta != "" {
 			callID := res.TerminalID
 			if callID == "" {
@@ -436,14 +528,17 @@ func (s *turnStreamState) handleSessionUpdate(upd acpkit.RawSessionUpdate) {
 	case "session_info_update":
 		s.handleSessionInfoUpdate(upd)
 	case "usage_update":
+		s.touchActivity()
 		s.handleUsageUpdate(upd)
 	case "compaction_summary_chunk":
 		if txt := extractChunkText(upd); txt != "" {
+			s.touchActivity()
 			s.mu.Lock()
 			appendBounded(&s.compactDraft, txt)
 			s.mu.Unlock()
 		}
 	case "compaction_update":
+		s.touchActivity()
 		s.handleCompactionUpdate(upd)
 	}
 }

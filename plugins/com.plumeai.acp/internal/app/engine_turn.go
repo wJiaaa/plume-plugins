@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/wJiaaa/plume-plugins/pkg/acpkit"
 	"github.com/wJiaaa/plume-plugins/pkg/enginekit"
@@ -215,6 +217,7 @@ func (p *Plugin) executeTurnAttempt(
 	stream.pool = pool
 	stream.profileKey = profileKey
 	stream.setCodec(entry.Conn.Codec())
+	stream.setBackgroundGuard(p.backgroundGuardFor(entry.Conn))
 	stream.seedContextWindow(p.knownContextWindowFor(preset.ID, modelID))
 	stream.onCommandsUpdate = func(cmds []acpkit.SlashCommand) {
 		p.updateCachedSlashCommandsFor(preset.ID, preset.Dialect, cmds)
@@ -255,6 +258,7 @@ func (p *Plugin) executeTurnAttempt(
 		SelfExec:     p.selfExecutable(),
 		SysDelivery:  sysDelivery,
 		ResetSession: req.ResetSession,
+		OnReplaying:  stream.setReplaying,
 	})
 	if err != nil {
 		close(promptDone)
@@ -277,7 +281,14 @@ func (p *Plugin) executeTurnAttempt(
 		close(promptDone)
 		return pluginapi.EngineTurnResult{StopReason: "error", ErrorMessage: err.Error()}, false
 	}
-	defer unreg()
+	defer func() {
+		if unreg != nil {
+			unreg()
+		}
+	}()
+	if g := stream.backgroundGuard(); g != nil {
+		g.OnTurnStart(sessRes.SessionID)
+	}
 
 	p.rememberSessionProfile(preset.ID, req.SessionID, profileKey)
 
@@ -397,15 +408,18 @@ func (p *Plugin) executeTurnAttempt(
 		return pluginapi.EngineTurnResult{StopReason: "error", ErrorMessage: err.Error()}, false
 	}
 
-	flight.startPrimary(promptCtx, entry.Conn, sessRes.SessionID, blocks)
-	promptRes, promptErr := flight.waitAll(rec.wasCancelled, func() {
-		stream.insertSteerBoundary()
-	})
+	currentConn := entry.Conn
+	currentSessID := sessRes.SessionID
+	promptRes, promptErr, stalled, stallMsg := p.runPromptWithStallWatchdog(
+		ctx, promptCtx, run, preset, settings, pool, profileKey, launchFP,
+		canonicalCWD, extraRoots, sessCWD, sysDelivery, effectiveModelID, estOut.Result.DefaultModeID,
+		rec, stream, handlers, &currentConn, &unreg, currentSessID, blocks,
+	)
 
-	if !rec.wasCancelled() && preset.ID == presets.EngineAntigravity {
+	if !stalled && !rec.wasCancelled() && preset.ID == presets.EngineAntigravity {
 		if verURL, needsVer := stream.verificationChallenge(promptErr); needsVer {
 			stream.clearFatalError()
-			promptRes, promptErr = p.handleVerificationRecovery(interactCtx, promptCtx, run, entry.Conn, sessRes.SessionID, verURL, promptRes, promptErr)
+			promptRes, promptErr = p.handleVerificationRecovery(interactCtx, promptCtx, run, currentConn, currentSessID, verURL, promptRes, promptErr)
 		}
 	}
 	close(promptDone)
@@ -413,10 +427,13 @@ func (p *Plugin) executeTurnAttempt(
 	rec.closed = true
 	rec.mu.Unlock()
 
-	unreg()
+	if unreg != nil {
+		unreg()
+		unreg = nil
+	}
 	stream.finishAll()
 
-	if promptErr != nil && !rec.wasCancelled() && !errors.Is(promptErr, context.Canceled) &&
+	if !stalled && promptErr != nil && !rec.wasCancelled() && !errors.Is(promptErr, context.Canceled) &&
 		preset.ID == presets.EngineAntigravity && antigravity.IsUnknownModelError(promptErr.Error()) && modelID != "" {
 		return sanitizeTurnResult(pluginapi.EngineTurnResult{StopReason: "error", ErrorMessage: promptErr.Error()}), true
 	}
@@ -429,9 +446,16 @@ func (p *Plugin) executeTurnAttempt(
 	if persisted != nil && !isNewSession {
 		completedTurns = persisted.CompletedTurns
 	}
-	turnSucceeded := !rec.wasCancelled() && promptErr == nil && stream.fatalError() == "" && !errors.Is(promptErr, context.Canceled)
+	turnSucceeded := !stalled && !rec.wasCancelled() && promptErr == nil && stream.fatalError() == "" && !errors.Is(promptErr, context.Canceled)
 	if turnSucceeded {
 		completedTurns++
+		if g := stream.backgroundGuard(); g != nil {
+			g.OnCleanTurnEnd(currentSessID)
+		}
+	} else if rec.wasCancelled() {
+		if g := stream.backgroundGuard(); g != nil {
+			g.MarkTurnClearOnNextStart(currentSessID)
+		}
 	}
 	// 新会话 Turn 1 成功即标记 BriefingDelivered=true，同时持久化动态 SystemPromptAppend 摘要与内存原文供 Turn 2+ 增量计算。
 	nextBriefingDelivered := deliveredBriefing || briefingAlreadyDelivered || turnSucceeded
@@ -443,10 +467,10 @@ func (p *Plugin) executeTurnAttempt(
 	nextState := acpkit.PersistedSessionState{
 		EngineID:                  preset.ID,
 		LaunchConfigFingerprint:   launchFP,
-		NativeSessionID:           sessRes.SessionID,
+		NativeSessionID:           currentSessID,
 		CanonicalCWD:              canonicalCWD,
 		AdditionalDirectories:     extraRoots,
-		Poisoned:                  stream.isPoisoned(promptErr),
+		Poisoned:                  !stalled && stream.isPoisoned(promptErr),
 		ModelID:                   effectiveModelID,
 		SupportsPlanMode:          preset.SupportsPlanMode && (optOut.ModeResult.PlanActive || acpkit.ResolveDesiredACPMode(&sessRes, acpkit.ResolveModeOptions{Dialect: preset.Dialect, ReadOnly: true}).PlanActive),
 		BriefingDelivered:         nextBriefingDelivered,
@@ -465,6 +489,14 @@ func (p *Plugin) executeTurnAttempt(
 			StopReason: "aborted",
 			Text:       stream.text(),
 			Thinking:   stream.thinking(),
+		}), false
+	}
+	if stalled {
+		return sanitizeTurnResult(pluginapi.EngineTurnResult{
+			StopReason:   "stalled",
+			ErrorMessage: stallMsg,
+			Text:         stream.text(),
+			Thinking:     stream.thinking(),
 		}), false
 	}
 	if promptErr != nil {
@@ -497,6 +529,343 @@ func (p *Plugin) executeTurnAttempt(
 		out.CacheWriteTokens = promptRes.Usage.CachedWriteTokens
 	}
 	return sanitizeTurnResult(out), false
+}
+
+func (p *Plugin) runPromptWithStallWatchdog(
+	outerCtx context.Context,
+	turnCtx context.Context,
+	run pluginsdk.EngineTurnRun,
+	preset presets.Preset,
+	settings NormalizedSettings,
+	pool *acpkit.SharedServerPool,
+	profileKey string,
+	launchFP string,
+	canonicalCWD string,
+	extraRoots []string,
+	sessCWD string,
+	sysDelivery acpkit.SystemPromptDelivery,
+	effectiveModelID string,
+	defaultModeID string,
+	rec *activeTurnRecord,
+	stream *turnStreamState,
+	handlers acpkit.SessionHandlers,
+	connPtr **acpkit.Connection,
+	unregPtr *func(),
+	nativeSessionID string,
+	initialBlocks []acpkit.ContentBlock,
+) (acpkit.PromptResult, error, bool, string) {
+	req := run.Request
+	overridePath := settings.OverridePathFor(preset.ID)
+
+	var (
+		stateMu          sync.Mutex
+		currentConn      = *connPtr
+		currentFlight    = rec.flight
+		recoveryAttempts = 0
+		activeStallCh    chan stallAction
+		activeCancel     context.CancelFunc
+		activeAbort      func()
+	)
+
+	watchdog := newStallWatchdog(stallWatchdogConfig{
+		Clock:               p.opts.WatchdogClock,
+		TickInterval:        p.opts.StallTickInterval,
+		DiagnosticThreshold: p.opts.StallDiagThreshold,
+		RecoveryThreshold:   time.Duration(settings.SSEStallThresholdSec) * time.Second,
+		LogFunc:             p.opts.StallLogFunc,
+		Probe: func() stallProbeState {
+			stateMu.Lock()
+			conn := currentConn
+			fl := currentFlight
+			used := recoveryAttempts
+			stateMu.Unlock()
+
+			perms, elicits := stream.pendingInteractionCounts()
+			bgScope := antigravity.BackgroundGuardNone
+			if g := stream.backgroundGuard(); g != nil {
+				bgScope = g.Scope(nativeSessionID)
+			}
+			var ws acpkit.WriteStateSnapshot
+			if conn != nil {
+				ws = conn.WriteState()
+			}
+			return stallProbeState{
+				EngineID:            preset.ID,
+				ActiveToolCount:     stream.activeForegroundToolCount(),
+				PendingPermissions:  perms,
+				PendingElicitations: elicits,
+				BackgroundScope:     bgScope,
+				WriteState:          ws,
+				InFlightPrompts:     fl.inFlightCount(),
+				Replaying:           stream.isReplaying(),
+				Cancelled:           rec.wasCancelled() || outerCtx.Err() != nil,
+				HasFatalOrVerif:     stream.hasFatalOrVerification(),
+				RecoveryEnabled:     settings.SSEStallRecoveryEnabled,
+				AttemptsUsed:        used,
+				MaxRetries:          settings.SSEStallMaxRetries,
+			}
+		},
+	})
+	stream.setOnLiveActivity(watchdog.TouchActivity)
+	defer stream.setOnLiveActivity(nil)
+
+	watchdog.Start(turnCtx, func(act stallAction) {
+		stateMu.Lock()
+		ch := activeStallCh
+		cancelFn := activeCancel
+		abortFn := activeAbort
+		stateMu.Unlock()
+		if ch != nil {
+			select {
+			case ch <- act:
+			default:
+			}
+		}
+		if cancelFn != nil {
+			cancelFn()
+		}
+		if abortFn != nil {
+			abortFn()
+		}
+	})
+	defer watchdog.Stop()
+
+	currentBlocks := initialBlocks
+	for {
+		attemptCtx, attemptCancel := context.WithCancel(turnCtx)
+		stallCh := make(chan stallAction, 1)
+
+		stateMu.Lock()
+		activeStallCh = stallCh
+		activeCancel = attemptCancel
+		fl := currentFlight
+		activeAbort = fl.forceAbort
+		conn := currentConn
+		stateMu.Unlock()
+
+		attemptDone := fl.startPrimary(attemptCtx, conn, nativeSessionID, currentBlocks)
+		promptRes, promptErr := fl.waitAll(func() bool {
+			return rec.wasCancelled() || attemptCtx.Err() != nil
+		}, func() {
+			stream.insertSteerBoundary()
+		})
+		attemptCancel()
+
+		stateMu.Lock()
+		activeStallCh = nil
+		activeCancel = nil
+		activeAbort = nil
+		stateMu.Unlock()
+
+		if rec.wasCancelled() || outerCtx.Err() != nil {
+			return promptRes, promptErr, false, ""
+		}
+
+		var triggered stallAction
+		select {
+		case triggered = <-stallCh:
+		default:
+			return promptRes, promptErr, false, ""
+		}
+
+		if triggered == stallActionBudgetExhausted {
+			p.cleanupStalledAttempt(turnCtx, pool, profileKey, req.TurnID, nativeSessionID, attemptDone, conn)
+			msg := msgSSEStallExhausted(settings.SSEStallMaxRetries)
+			stream.emit(pluginapi.EngineTurnEvent{Kind: "warning", Text: msg})
+			return promptRes, nil, true, msg
+		}
+
+		// triggered == stallActionTriggerRecovery
+		stateMu.Lock()
+		recoveryAttempts++
+		attemptNum := recoveryAttempts
+		stateMu.Unlock()
+
+		stream.emit(pluginapi.EngineTurnEvent{
+			Kind:        "retry",
+			Attempt:     attemptNum,
+			MaxAttempts: settings.SSEStallMaxRetries,
+			Text:        msgSSEStallRecovering(attemptNum, settings.SSEStallMaxRetries),
+		})
+
+		// 第一步：优先温和软取消当前会话，若子进程回到 idle 则零干扰直接续跑。
+		softCtx, softCancel := context.WithTimeout(turnCtx, acpkit.CancelWriteTimeout)
+		cancelRes := pool.CancelSessionWithCascade(softCtx, profileKey, nativeSessionID, attemptDone, acpkit.CancelWriteTimeout)
+		softCancel()
+		if rec.wasCancelled() || outerCtx.Err() != nil {
+			return promptRes, context.Canceled, false, ""
+		}
+
+		if !cancelRes.Converged() {
+			// 共享进程上存在其他活跃回合时严禁强杀子进程，安全止损并发 warning。
+			if p.otherActiveTurnsOnProfile(profileKey, req.TurnID) > 0 {
+				stream.emit(pluginapi.EngineTurnEvent{Kind: "warning", Text: msgSSEStallSharedProcSkip})
+				return promptRes, nil, true, msgSSEStallSharedProcSkip
+			}
+
+			if *unregPtr != nil {
+				(*unregPtr)()
+				*unregPtr = nil
+			}
+			pool.Retire(profileKey, acpkit.CloseReasonSSEStallRecovery)
+
+			newEntry, acqErr := pool.Acquire(turnCtx, profileKey, preset.BuildProcessSpec(overridePath, canonicalCWD))
+			if rec.wasCancelled() || outerCtx.Err() != nil {
+				return promptRes, context.Canceled, false, ""
+			}
+			if acqErr != nil || newEntry == nil || newEntry.Conn == nil {
+				stream.emit(pluginapi.EngineTurnEvent{Kind: "warning", Text: msgSSEStallReloadFailed})
+				return promptRes, nil, true, msgSSEStallReloadFailed
+			}
+
+			endSetup, setupErr := pool.BeginSessionSetup(profileKey)
+			if setupErr != nil {
+				stream.emit(pluginapi.EngineTurnEvent{Kind: "warning", Text: msgSSEStallReloadFailed})
+				return promptRes, nil, true, msgSSEStallReloadFailed
+			}
+			reloadTarget := &acpkit.PersistedSessionState{
+				EngineID:                preset.ID,
+				LaunchConfigFingerprint: launchFP,
+				NativeSessionID:         nativeSessionID,
+				CanonicalCWD:            canonicalCWD,
+				AdditionalDirectories:   extraRoots,
+				Poisoned:                false,
+				MCPFingerprint:          acpkit.ComputeMCPFingerprint(req.MCPServers),
+				MCPServerKeys:           acpkit.CollectMCPServerKeys(req.MCPServers),
+			}
+			estOut, estErr := establishSessionForPreset(turnCtx, establishSessionParams{
+				Preset:       preset,
+				Pool:         pool,
+				ProfileKey:   profileKey,
+				Conn:         newEntry.Conn,
+				Handlers:     handlers,
+				LaunchFP:     launchFP,
+				Persisted:    reloadTarget,
+				SessionCWD:   sessCWD,
+				ExtraRoots:   extraRoots,
+				HostMCP:      req.MCPServers,
+				SelfExec:     p.selfExecutable(),
+				SysDelivery:  sysDelivery,
+				ResetSession: false,
+				OnReplaying:  stream.setReplaying,
+			})
+			if rec.wasCancelled() || outerCtx.Err() != nil {
+				if estOut.Unregister != nil {
+					estOut.Unregister()
+				}
+				endSetup()
+				return promptRes, context.Canceled, false, ""
+			}
+			// 仅当严格成功恢复原原生会话时才允许续跑；若回退为新建空白会话则立即止损防丢失上下文。
+			if estErr != nil || estOut.Result.Action == "created" || estOut.Result.Session.SessionID != nativeSessionID {
+				if estOut.Unregister != nil {
+					estOut.Unregister()
+				}
+				if estErr == nil && estOut.Result.Session.SessionID != "" && estOut.Result.Session.SessionID != nativeSessionID && newEntry.Conn.SupportsSessionClose() {
+					cctx, ccancel := context.WithTimeout(context.Background(), 2*time.Second)
+					_ = newEntry.Conn.SessionClose(cctx, estOut.Result.Session.SessionID, 2*time.Second)
+					ccancel()
+				}
+				endSetup()
+				stream.emit(pluginapi.EngineTurnEvent{Kind: "warning", Text: msgSSEStallReloadFailed})
+				return promptRes, nil, true, msgSSEStallReloadFailed
+			}
+
+			newUnreg := estOut.Unregister
+			if !estOut.PreRegistered {
+				var regErr error
+				newUnreg, regErr = pool.RegisterSession(profileKey, nativeSessionID, handlers)
+				if regErr != nil {
+					endSetup()
+					stream.emit(pluginapi.EngineTurnEvent{Kind: "warning", Text: msgSSEStallReloadFailed})
+					return promptRes, nil, true, msgSSEStallReloadFailed
+				}
+			}
+			*unregPtr = newUnreg
+			endSetup()
+
+			// 重连后按相同权限与模型参数重放会话配置。
+			if optOut, optErr := applySessionOptionsForPreset(turnCtx, applyOptionsInput{
+				Preset:           preset,
+				Conn:             newEntry.Conn,
+				SessionRes:       &estOut.Result.Session,
+				LatestConfigOpts: stream.latestConfigOptions(),
+				LatestModeID:     stream.latestModeID(),
+				PreferredDefMode: defaultModeID,
+				PermissionMode:   req.PermissionMode,
+				ReadOnly:         req.ReadOnly,
+				ModelID:          effectiveModelID,
+				ThinkingEffort:   req.ThinkingEffort,
+			}); optErr == nil {
+				stream.setNativeAutoActive(optOut.ModeResult.NativeAutoActive)
+			}
+
+			*connPtr = newEntry.Conn
+			stream.setCodec(newEntry.Conn.Codec())
+			stream.setMCPBridge(newEntry.Conn.MCPBridge())
+			stream.setBackgroundGuard(p.backgroundGuardFor(newEntry.Conn))
+			rec.mu.Lock()
+			rec.conn = newEntry.Conn
+			rec.mu.Unlock()
+			stateMu.Lock()
+			currentConn = newEntry.Conn
+			stateMu.Unlock()
+		}
+
+		// 短退避（随时响应用户 Stop），插入段落边界并用防重续接提示发起下一次尝试。
+		if !waitContextDelay(turnCtx, stallBackoffDuration(p.opts.StallBackoffs, attemptNum)) {
+			return promptRes, context.Canceled, false, ""
+		}
+		if rec.wasCancelled() || outerCtx.Err() != nil {
+			return promptRes, context.Canceled, false, ""
+		}
+
+		stream.insertSteerBoundary()
+		nextFlight := newTurnFlight()
+		rec.mu.Lock()
+		rec.flight = nextFlight
+		rec.mu.Unlock()
+		stateMu.Lock()
+		currentFlight = nextFlight
+		stateMu.Unlock()
+
+		currentBlocks = []acpkit.ContentBlock{{Type: acpkit.ContentTypeText, Text: antigravity.SSEStallResumePrompt}}
+		watchdog.ResetForNextAttempt()
+	}
+}
+
+func (p *Plugin) cleanupStalledAttempt(
+	turnCtx context.Context,
+	pool *acpkit.SharedServerPool,
+	profileKey, turnID, nativeSessionID string,
+	attemptDone <-chan struct{},
+	conn *acpkit.Connection,
+) {
+	softCtx, softCancel := context.WithTimeout(turnCtx, acpkit.CancelWriteTimeout)
+	defer softCancel()
+	var res acpkit.CancelResult
+	if pool != nil {
+		res = pool.CancelSessionWithCascade(softCtx, profileKey, nativeSessionID, attemptDone, acpkit.CancelWriteTimeout)
+	} else if conn != nil {
+		res = conn.CancelWithGrace(softCtx, nativeSessionID, attemptDone, acpkit.CancelWriteTimeout)
+	}
+	if !res.Converged() && pool != nil && p.otherActiveTurnsOnProfile(profileKey, turnID) == 0 {
+		pool.Retire(profileKey, acpkit.CloseReasonSSEStallRecovery)
+	}
+}
+
+func waitContextDelay(ctx context.Context, d time.Duration) bool {
+	if d <= 0 {
+		return ctx.Err() == nil
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return true
+	case <-ctx.Done():
+		return false
+	}
 }
 
 func (p *Plugin) handleVerificationRecovery(

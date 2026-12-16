@@ -24,6 +24,18 @@ const (
 	SettingKeyOverridePathQwen     = "override_path_qwen"
 	SettingKeyAutoTitleMode        = "auto_title_mode"
 
+	SettingKeySSEStallRecoveryEnabled = "sse_stall_recovery_enabled"
+	SettingKeySSEStallThresholdSec    = "sse_stall_threshold_sec"
+	SettingKeySSEStallMaxRetries      = "sse_stall_max_retries"
+
+	DefaultSSEStallRecoveryEnabled = false
+	DefaultSSEStallThresholdSec    = 180
+	MinSSEStallThresholdSec        = 60
+	MaxSSEStallThresholdSec        = 600
+	DefaultSSEStallMaxRetries      = 2
+	MinSSEStallMaxRetries          = 1
+	MaxSSEStallMaxRetries          = 5
+
 	StoreKeyUsageSnapshot   = "usage_snapshot"
 	SessionKeyACPSession    = "acp_session"
 	AutoTitleModeNativeOnly = "native_only"
@@ -33,12 +45,15 @@ const (
 
 // NormalizedSettings 描述校验归一化后的 5 槽位插件设置快照（无旧沙箱/权限/黑名单字段）。
 type NormalizedSettings struct {
-	OverridePath         string `json:"overridePath"`
-	OverridePathGemini   string `json:"overridePathGemini,omitempty"`
-	OverridePathOpenCode string `json:"overridePathOpenCode,omitempty"`
-	OverridePathKiro     string `json:"overridePathKiro,omitempty"`
-	OverridePathQwen     string `json:"overridePathQwen,omitempty"`
-	AutoTitleMode        string `json:"autoTitleMode"`
+	OverridePath            string `json:"overridePath"`
+	OverridePathGemini      string `json:"overridePathGemini,omitempty"`
+	OverridePathOpenCode    string `json:"overridePathOpenCode,omitempty"`
+	OverridePathKiro        string `json:"overridePathKiro,omitempty"`
+	OverridePathQwen        string `json:"overridePathQwen,omitempty"`
+	AutoTitleMode           string `json:"autoTitleMode"`
+	SSEStallRecoveryEnabled bool   `json:"sseStallRecoveryEnabled"`
+	SSEStallThresholdSec    int    `json:"sseStallThresholdSec"`
+	SSEStallMaxRetries      int    `json:"sseStallMaxRetries"`
 }
 
 // OverridePathFor 按固定引擎 ID 返回对应的 CLI 覆盖路径。
@@ -121,6 +136,28 @@ func ValidateAutoTitleMode(raw string) (string, error) {
 	}
 }
 
+// ValidateSSEStallThresholdSec 校验 Antigravity SSE 静默自动恢复阈值（0 归为默认值 180 秒，允许 60–600 秒）。
+func ValidateSSEStallThresholdSec(sec int) (int, error) {
+	if sec == 0 {
+		return DefaultSSEStallThresholdSec, nil
+	}
+	if sec < MinSSEStallThresholdSec || sec > MaxSSEStallThresholdSec {
+		return 0, errors.New(msgInvalidSSEStallThreshold(sec))
+	}
+	return sec, nil
+}
+
+// ValidateSSEStallMaxRetries 校验单回合最大 SSE 静默自动恢复次数（0 归为默认值 2 次，允许 1–5 次）。
+func ValidateSSEStallMaxRetries(n int) (int, error) {
+	if n == 0 {
+		return DefaultSSEStallMaxRetries, nil
+	}
+	if n < MinSSEStallMaxRetries || n > MaxSSEStallMaxRetries {
+		return 0, errors.New(msgInvalidSSEStallMaxRetries(n))
+	}
+	return n, nil
+}
+
 func isAbsOrWinPath(p string) bool {
 	if strings.HasPrefix(p, "/") || strings.HasPrefix(p, `\\`) || strings.HasPrefix(p, "~/") || strings.HasPrefix(p, `~\`) {
 		return true
@@ -185,7 +222,10 @@ func BuildProfileKey(engineID, launchFingerprint, canonicalCWD string, extraRoot
 
 func defaultSettings() NormalizedSettings {
 	return NormalizedSettings{
-		AutoTitleMode: DefaultAutoTitleMode,
+		AutoTitleMode:           DefaultAutoTitleMode,
+		SSEStallRecoveryEnabled: DefaultSSEStallRecoveryEnabled,
+		SSEStallThresholdSec:    DefaultSSEStallThresholdSec,
+		SSEStallMaxRetries:      DefaultSSEStallMaxRetries,
 	}
 }
 
@@ -202,6 +242,36 @@ func readStringSetting(ctx context.Context, host *pluginsdk.Host, key string) st
 		return strings.TrimSpace(s)
 	}
 	return ""
+}
+
+func readBoolSetting(ctx context.Context, host *pluginsdk.Host, key string) (bool, bool) {
+	if host == nil {
+		return false, false
+	}
+	raw, ok, err := host.Settings().Get(ctx, key)
+	if err != nil || !ok || len(raw) == 0 {
+		return false, false
+	}
+	var b bool
+	if json.Unmarshal(raw, &b) == nil {
+		return b, true
+	}
+	return false, false
+}
+
+func readIntSetting(ctx context.Context, host *pluginsdk.Host, key string) (int, bool) {
+	if host == nil {
+		return 0, false
+	}
+	raw, ok, err := host.Settings().Get(ctx, key)
+	if err != nil || !ok || len(raw) == 0 {
+		return 0, false
+	}
+	var n int
+	if json.Unmarshal(raw, &n) == nil {
+		return n, true
+	}
+	return 0, false
 }
 
 func (p *Plugin) getSettings(ctx context.Context, host *pluginsdk.Host) NormalizedSettings {
@@ -227,6 +297,19 @@ func (p *Plugin) getSettings(ctx context.Context, host *pluginsdk.Host) Normaliz
 				s.AutoTitleMode = v
 			}
 		}
+		if enabled, ok := readBoolSetting(ctx, host, SettingKeySSEStallRecoveryEnabled); ok {
+			s.SSEStallRecoveryEnabled = enabled
+		}
+		if sec, ok := readIntSetting(ctx, host, SettingKeySSEStallThresholdSec); ok {
+			if v, err := ValidateSSEStallThresholdSec(sec); err == nil {
+				s.SSEStallThresholdSec = v
+			}
+		}
+		if retries, ok := readIntSetting(ctx, host, SettingKeySSEStallMaxRetries); ok {
+			if v, err := ValidateSSEStallMaxRetries(retries); err == nil {
+				s.SSEStallMaxRetries = v
+			}
+		}
 	}
 	p.mu.Lock()
 	cp := s
@@ -244,6 +327,15 @@ func (p *Plugin) saveSettings(ctx context.Context, host *pluginsdk.Host, next No
 			}
 		}
 		if err := host.Settings().Set(ctx, SettingKeyAutoTitleMode, next.AutoTitleMode); err != nil {
+			return nil, err
+		}
+		if err := host.Settings().Set(ctx, SettingKeySSEStallRecoveryEnabled, next.SSEStallRecoveryEnabled); err != nil {
+			return nil, err
+		}
+		if err := host.Settings().Set(ctx, SettingKeySSEStallThresholdSec, next.SSEStallThresholdSec); err != nil {
+			return nil, err
+		}
+		if err := host.Settings().Set(ctx, SettingKeySSEStallMaxRetries, next.SSEStallMaxRetries); err != nil {
 			return nil, err
 		}
 	}

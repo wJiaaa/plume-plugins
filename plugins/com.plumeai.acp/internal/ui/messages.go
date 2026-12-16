@@ -54,14 +54,27 @@ type uiMessages struct {
 	kpiModelsCache         string
 	kpiModelsLive          string
 
-	fieldAutoTitle        string
-	optAutoTitleNative    string
-	optAutoTitleDedicated string
-	tipAutoTitleNative    string
-	tipAutoTitleDedicated string
-	fieldOverrideFmt      string
-	phOverrideFmt         string
-	tipOverridePath       string
+	fieldAutoTitle         string
+	optAutoTitleNative     string
+	optAutoTitleDedicated  string
+	tipAutoTitleNative     string
+	tipAutoTitleDedicated  string
+	fieldSSEStallEnabled   string
+	tipSSEStallEnabled     string
+	fieldSSEStallThreshold string
+	tipSSEStallThreshold   string
+	optSSEStallSec120      string
+	optSSEStallSec180      string
+	optSSEStallSec300      string
+	optSSEStallSec600      string
+	fieldSSEStallRetries   string
+	tipSSEStallRetries     string
+	optSSEStallRetry1      string
+	optSSEStallRetry2      string
+	optSSEStallRetry3      string
+	fieldOverrideFmt       string
+	phOverrideFmt          string
+	tipOverridePath        string
 
 	diagTitle          string
 	diagSlotStatusFmt  string
@@ -130,6 +143,19 @@ var zhHansMessages = uiMessages{
 	optAutoTitleDedicated:  "独立隔离进程",
 	tipAutoTitleNative:     "不另起并发进程，优先使用 Plume 全局标题模型或原生推送标题",
 	tipAutoTitleDedicated:  "未配置全局标题模型时，对支持隔离单轮的引擎另起临时进程生成标题（Gemini/Qwen 跳过）",
+	fieldSSEStallEnabled:   "Antigravity 上游静默自动恢复",
+	tipSSEStallEnabled:     "默认关闭；开启后仅在无前台工具、无后台/周期任务且无待审批时，检测到上游 SSE 静默后自动恢复续跑",
+	fieldSSEStallThreshold: "静默判定阈值",
+	tipSSEStallThreshold:   "连续无真实流式输出的静默时长达到阈值后触发自动恢复（系统休眠唤醒自动重算基准）",
+	optSSEStallSec120:      "120 秒",
+	optSSEStallSec180:      "180 秒（推荐）",
+	optSSEStallSec300:      "300 秒",
+	optSSEStallSec600:      "600 秒",
+	fieldSSEStallRetries:   "单回合最大自动恢复次数",
+	tipSSEStallRetries:     "单回合耗尽恢复次数后将保留已输出内容并以 stalled 状态安全结束",
+	optSSEStallRetry1:      "1 次",
+	optSSEStallRetry2:      "2 次（推荐）",
+	optSSEStallRetry3:      "3 次",
 	fieldOverrideFmt:       "%s 路径覆盖（%s）",
 	phOverrideFmt:          "留空则自动从系统 PATH 解析 %s",
 	tipOverridePath:        "留空自动从 PATH 与常见目录解析，修改仅重启受影响的单一引擎进程池",
@@ -200,6 +226,19 @@ var enMessages = uiMessages{
 	optAutoTitleDedicated:  "Dedicated isolated run",
 	tipAutoTitleNative:     "Skip spawning a concurrent process; use Plume title model or native titles",
 	tipAutoTitleDedicated:  "Spawn a temporary isolated process for supported engines when no global title model is set (skipped for Gemini/Qwen)",
+	fieldSSEStallEnabled:   "Antigravity SSE stall auto-recovery",
+	tipSSEStallEnabled:     "Off by default; recovers silent upstream SSE stalls only when no foreground tool, background/cron task, or pending approval is active",
+	fieldSSEStallThreshold: "Stall quiet threshold",
+	tipSSEStallThreshold:   "Duration without live stream activity before auto-recovery triggers (rebases automatically after sleep/wake)",
+	optSSEStallSec120:      "120s",
+	optSSEStallSec180:      "180s (recommended)",
+	optSSEStallSec300:      "300s",
+	optSSEStallSec600:      "600s",
+	fieldSSEStallRetries:   "Max auto-recoveries per turn",
+	tipSSEStallRetries:     "After exhausting retries, preserves streamed text and ends safely with stalled status",
+	optSSEStallRetry1:      "1 attempt",
+	optSSEStallRetry2:      "2 attempts (recommended)",
+	optSSEStallRetry3:      "3 attempts",
 	fieldOverrideFmt:       "%s override path (%s)",
 	phOverrideFmt:          "Leave blank to resolve %s from PATH",
 	tipOverridePath:        "Leave blank to resolve from PATH; changing restarts only that engine's process pool",

@@ -107,6 +107,7 @@ type establishSessionParams struct {
 	SelfExec     string
 	SysDelivery  acpkit.SystemPromptDelivery
 	ResetSession bool
+	OnReplaying  func(replaying bool)
 }
 
 type establishSessionOutcome struct {
@@ -124,18 +125,32 @@ func establishSessionForPreset(ctx context.Context, in establishSessionParams) (
 		preRegSess string
 	)
 	onBeforeRecovery := func(nativeID string) func() {
+		if in.OnReplaying != nil {
+			in.OnReplaying(true)
+		}
 		if in.Pool == nil || strings.TrimSpace(nativeID) == "" {
-			return func() {}
+			return func() {
+				if in.OnReplaying != nil {
+					in.OnReplaying(false)
+				}
+			}
 		}
 		unreg, setPhase, err := in.Pool.PreRegisterSession(in.ProfileKey, nativeID, in.Handlers, acpkit.SessionPhaseReplaying)
 		if err != nil {
-			return func() {}
+			return func() {
+				if in.OnReplaying != nil {
+					in.OnReplaying(false)
+				}
+			}
 		}
 		preUnreg = unreg
 		preRegSess = nativeID
 		return func() {
 			if setPhase != nil {
 				setPhase(acpkit.SessionPhaseLive)
+			}
+			if in.OnReplaying != nil {
+				in.OnReplaying(false)
 			}
 		}
 	}
