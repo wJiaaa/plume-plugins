@@ -320,8 +320,8 @@ func TestReplayV2ChildSessionRoutingAndCascade(t *testing.T) {
 		t.Fatal("timed out waiting for child permission roundtrip")
 	}
 
-	if !pool.CancelSessionWithCascade(context.Background(), "replay-child", sessRes.SessionID, turnDone, 2*time.Second) {
-		t.Fatal("expected CancelSessionWithCascade to converge cleanly")
+	if res := pool.CancelSessionWithCascade(context.Background(), "replay-child", sessRes.SessionID, turnDone, 2*time.Second); !res.Converged() {
+		t.Fatalf("expected CancelSessionWithCascade to converge cleanly, got %+v", res)
 	}
 	<-turnDone
 	assertReplayDone(t, doneCh)

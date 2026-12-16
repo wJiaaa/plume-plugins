@@ -11,6 +11,7 @@ import (
 	"io"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/wJiaaa/plume-plugins/pkg/enginekit"
@@ -36,7 +37,21 @@ const (
 	maxStderrTailBytes   = 8 * 1024
 	maxExitStderrBytes   = 4 * 1024
 	oversizedPrefixBytes = 2048
+
+	// CloseReason* 标识可区分的传输层关闭与强制退休原因，供取消兜底与静默诊断消费。
+	CloseReasonPromptWriteTimeout = "prompt_write_timeout"
+	CloseReasonCancelWriteTimeout = "cancel_write_timeout"
+	CloseReasonCancelGraceTimeout = "cancel_grace_timeout"
+	CloseReasonSSEStallRecovery   = "sse_stall_recovery"
 )
+
+// WriteStateSnapshot 描述 RPCClient 当前出站 stdin 写入的瞬时只读状态。
+type WriteStateSnapshot struct {
+	InFlight  bool
+	Method    string
+	StartedAt time.Time
+	Bytes     int
+}
 
 // RPCError 表示标准 JSON-RPC 2.0 错误响应。
 type RPCError struct {
@@ -142,7 +157,9 @@ type RPCClient struct {
 
 	mu                  sync.Mutex
 	lineMu              sync.Mutex
-	writeMu             sync.Mutex
+	writeSem            chan struct{}
+	writeStateMu        sync.Mutex
+	writeState          WriteStateSnapshot
 	onRequest           InboundRequestHandler
 	onNotification      InboundNotificationHandler
 	onStderr            func(string)
@@ -189,11 +206,14 @@ func NewRPCClient(opts RPCClientOptions) (*RPCClient, error) {
 		defTimeout = defaultRPCTimeout
 	}
 	baseCtx, cancelBase := context.WithCancel(context.Background())
+	writeSem := make(chan struct{}, 1)
+	writeSem <- struct{}{}
 	c := &RPCClient{
 		proc:                opts.Process,
 		maxLineBytes:        maxLine,
 		maxPendingRPC:       maxPend,
 		defaultTimeout:      defTimeout,
+		writeSem:            writeSem,
 		onRequest:           opts.OnRequest,
 		onNotification:      opts.OnNotification,
 		onStderr:            opts.OnStderr,
@@ -242,6 +262,26 @@ func (c *RPCClient) IsClosed() bool {
 
 // Closed 返回传输层关闭时即刻关闭的只读信号通道。
 func (c *RPCClient) Closed() <-chan struct{} { return c.closedCh }
+
+// CloseInfo 返回传输层关闭诊断信息；尚未关闭时返回 ok=false。
+func (c *RPCClient) CloseInfo() (CloseInfo, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closeInfo == nil {
+		return CloseInfo{}, false
+	}
+	return *c.closeInfo, true
+}
+
+// WriteState 返回当前出站 stdin 写入的瞬时状态快照（永不在写 I/O 上阻塞）。
+func (c *RPCClient) WriteState() WriteStateSnapshot {
+	if c == nil {
+		return WriteStateSnapshot{}
+	}
+	c.writeStateMu.Lock()
+	defer c.writeStateMu.Unlock()
+	return c.writeState
+}
 
 // PendingCount 返回当前在途出站请求数。
 func (c *RPCClient) PendingCount() int {
@@ -298,7 +338,7 @@ func (c *RPCClient) RequestWithWriteNotify(
 }
 
 // requestWithWriteHooks 在 RequestWithWriteNotify 基础上增加写前回调 beforeWrite：
-// beforeWrite 在 writeMu 锁内、实际写入 stdin 之前触发，用于解除 promptPending 避免极速回环丢失 state_update(idle)；
+// beforeWrite 在 writeSem 写门闩内、实际写入 stdin 之前触发，用于解除 promptPending 避免极速回环丢失 state_update(idle)；
 // onWritten 在 writeAllBytes 完成后触发，维持 session/prompt 与 session/cancel 的写帧顺序屏障。
 func (c *RPCClient) requestWithWriteHooks(
 	ctx context.Context,
@@ -350,7 +390,7 @@ func (c *RPCClient) requestWithWriteHooks(
 	if params != nil {
 		frame["params"] = params
 	}
-	if err := c.writeMessageWithHook(ctx, frame, beforeWrite); err != nil {
+	if err := c.writeMessageWithHook(ctx, method, frame, beforeWrite); err != nil {
 		c.takePending(id)
 		notifyWritten(err)
 		return nil, err
@@ -403,7 +443,7 @@ func (c *RPCClient) Notify(ctx context.Context, method string, params any) error
 	if params != nil {
 		frame["params"] = params
 	}
-	return c.writeMessage(ctx, frame)
+	return c.writeMessageWithMethod(ctx, method, frame)
 }
 
 // Dispose 主动关闭传输层、取消全部入站处理并失败所有在途出站请求。
@@ -426,14 +466,36 @@ func (c *RPCClient) closedErrLocked() error {
 
 // writeMessage 串行编码 NDJSON 帧、校验 32 MiB 上限并直接写入子进程原生 stdin 管道。
 func (c *RPCClient) writeMessage(ctx context.Context, msg any) error {
-	return c.writeMessageWithHook(ctx, msg, nil)
+	return c.writeMessageWithHook(ctx, "", msg, nil)
 }
 
-func (c *RPCClient) writeMessageWithHook(ctx context.Context, msg any, beforeWrite func()) error {
-	if ctx != nil {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
+func (c *RPCClient) writeMessageWithMethod(ctx context.Context, method string, msg any) error {
+	return c.writeMessageWithHook(ctx, method, msg, nil)
+}
+
+func (c *RPCClient) acquireWriteGate(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	select {
+	case <-c.writeSem:
+		return nil
+	case <-c.closedCh:
+		c.mu.Lock()
+		err := c.closedErrLocked()
+		c.mu.Unlock()
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (c *RPCClient) writeMessageWithHook(ctx context.Context, method string, msg any, beforeWrite func()) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	if c.IsClosed() {
 		c.mu.Lock()
@@ -455,9 +517,12 @@ func (c *RPCClient) writeMessageWithHook(ctx context.Context, msg any, beforeWri
 		}
 	}
 
-	c.writeMu.Lock()
+	if err := c.acquireWriteGate(ctx); err != nil {
+		return err
+	}
+	defer func() { c.writeSem <- struct{}{} }()
+
 	if c.IsClosed() {
-		c.writeMu.Unlock()
 		c.mu.Lock()
 		err := c.closedErrLocked()
 		c.mu.Unlock()
@@ -470,8 +535,47 @@ func (c *RPCClient) writeMessageWithHook(ctx context.Context, msg any, beforeWri
 	if beforeWrite != nil {
 		beforeWrite()
 	}
+
+	c.writeStateMu.Lock()
+	c.writeState = WriteStateSnapshot{
+		InFlight:  true,
+		Method:    method,
+		StartedAt: time.Now(),
+		Bytes:     len(raw),
+	}
+	c.writeStateMu.Unlock()
+	defer func() {
+		c.writeStateMu.Lock()
+		c.writeState = WriteStateSnapshot{}
+		c.writeStateMu.Unlock()
+	}()
+
+	// 若带有超时/取消的 ctx 在 writeAllBytes 阻塞期间到期，主动关闭传输（进而关闭 stdin）以解除管道死锁。
+	var writeFinished atomic.Bool
+	var stopCancelWatch func() bool
+	if ctx.Done() != nil {
+		stopCancelWatch = context.AfterFunc(ctx, func() {
+			if writeFinished.Load() {
+				return
+			}
+			reason := "stdin_write_timeout"
+			switch method {
+			case "session/cancel":
+				reason = CloseReasonCancelWriteTimeout
+			case "session/prompt":
+				reason = CloseReasonPromptWriteTimeout
+			}
+			c.closeInternal(CloseInfo{Reason: reason, Err: ctx.Err()})
+		})
+	}
 	written, werr := writeAllBytes(c.proc.Stdin(), raw)
-	c.writeMu.Unlock()
+	writeFinished.Store(true)
+	if stopCancelWatch != nil {
+		stopCancelWatch()
+	}
+	if werr != nil && ctx.Err() != nil {
+		werr = ctx.Err()
+	}
 	if written > 0 && werr != nil {
 		// 帧已部分写出且未以 \n 结束，立即关流避免半帧污染后续 NDJSON 帧。
 		c.closeInternal(CloseInfo{Reason: "partial_write_failed", Err: werr})
@@ -503,7 +607,7 @@ func (c *RPCClient) sendCancelOrdered(id int64) {
 		ctx, cancel := context.WithTimeout(c.baseCtx, 2*time.Second)
 		defer cancel()
 		// 取消通知属 best-effort，发送失败不影响原请求已返回的超时/取消错误。
-		_ = c.writeMessage(ctx, map[string]any{
+		_ = c.writeMessageWithMethod(ctx, "$/cancel_request", map[string]any{
 			"jsonrpc": "2.0",
 			"method":  "$/cancel_request",
 			"params":  map[string]any{"requestId": id},

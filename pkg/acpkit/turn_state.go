@@ -45,8 +45,11 @@ type TurnTracker struct {
 	ackReceived     bool
 	sawActive       bool
 	promptPending   bool
+	promptWrittenCh chan struct{}
+	promptWritten   bool
 	expectPriorIdle bool
 	cancelling      bool
+	cancelSent      bool
 	pendingIdle     *StateUpdate
 	done            bool
 	result          PromptResult
@@ -102,17 +105,51 @@ func (t *TurnTracker) SetPromptPending() {
 	}
 	t.mu.Lock()
 	t.promptPending = true
+	if t.promptWrittenCh == nil && !t.done {
+		t.promptWrittenCh = make(chan struct{})
+	}
 	t.mu.Unlock()
 }
 
-// MarkPromptWritten 标记 session/prompt 帧已写入底层传输，恢复接收属于本回合的 state_update。
+// MarkPromptWritten 标记 session/prompt 帧已开始写入底层传输，恢复接收属于本回合的 state_update。
 func (t *TurnTracker) MarkPromptWritten() {
 	if t == nil {
 		return
 	}
 	t.mu.Lock()
 	t.promptPending = false
+	if !t.promptWritten {
+		t.promptWritten = true
+		if t.promptWrittenCh != nil {
+			close(t.promptWrittenCh)
+		}
+	}
 	t.mu.Unlock()
+}
+
+// WaitPromptWritten 等待 session/prompt 进入写入阶段或回合结束，防止并发路径上的 session/cancel 抢跑。
+func (t *TurnTracker) WaitPromptWritten(ctx context.Context) error {
+	if t == nil {
+		return nil
+	}
+	t.mu.Lock()
+	ch := t.promptWrittenCh
+	pending := t.promptPending && !t.promptWritten && !t.done
+	t.mu.Unlock()
+	if !pending || ch == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	select {
+	case <-ch:
+		return nil
+	case <-t.doneCh:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // MarkAwaitingPriorIdle 告知状态机该会话前序取消回合可能尚有 1 条未收敛的晚到 state_update(idle)，
@@ -245,6 +282,20 @@ func (t *TurnTracker) MarkCancelling() {
 	}
 }
 
+// MarkCancelSent 保证同一回合在并发取消路径下最多发送一次 session/cancel，首次调用返回 true。
+func (t *TurnTracker) MarkCancelSent() bool {
+	if t == nil {
+		return true
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.cancelSent {
+		return false
+	}
+	t.cancelSent = true
+	return true
+}
+
 // OnDisconnect 在传输断连或进程异常退出时强制终结等待中的回合，防止死等。
 func (t *TurnTracker) OnDisconnect(err error) {
 	if t == nil {
@@ -342,6 +393,10 @@ func (t *TurnTracker) finishLocked(res PromptResult, err error) {
 	t.done = true
 	t.result = res
 	t.err = err
+	if !t.promptWritten && t.promptWrittenCh != nil {
+		t.promptWritten = true
+		close(t.promptWrittenCh)
+	}
 	if t.turnCancel != nil {
 		t.turnCancel()
 	}

@@ -194,8 +194,134 @@ func InferToolCallName(tc *ToolCall) (string, bool) {
 	return "", false
 }
 
+// UnwrappedMetaMCP 描述从 call_mcp_tool 元工具中解包出的真实 MCP 服务端、工具名与展示入参。
+type UnwrappedMetaMCP struct {
+	ServerName    string
+	ToolName      string
+	CanonicalName string
+	DisplayTitle  string
+	Arguments     map[string]any
+	HasArguments  bool
+}
+
+// IsMetaMCPToolName 判断原始或规范工具名是否属于 call_mcp_tool / mcp_call 元工具。
+func IsMetaMCPToolName(rawName string) bool {
+	trimmed := strings.TrimSpace(rawName)
+	if trimmed == "" {
+		return false
+	}
+	if stripped, ok := stripRunToolPrefix(trimmed); ok {
+		trimmed = stripped
+	}
+	low := strings.ToLower(trimmed)
+	return low == "call_mcp_tool" || low == "mcp_call"
+}
+
+// UnwrapMetaMCPToolCall 尝试将 call_mcp_tool 的包装入参解包为 Plume 规范 MCP 工具名（mcp__<server>__<tool>）与业务参数。
+// 仅当服务端名与工具名均非空且合法时解包；不篡改原始 rawInput，也不对非对象参数做静默类型强转。
+func UnwrapMetaMCPToolCall(rawName string, rawInput map[string]any) (UnwrappedMetaMCP, bool) {
+	if !IsMetaMCPToolName(rawName) || len(rawInput) == 0 {
+		return UnwrappedMetaMCP{}, false
+	}
+	server := sanitizeMCPNameToken(firstStringMap(rawInput, "ServerName", "server_name", "serverName"))
+	tool := sanitizeMCPNameToken(firstStringMap(rawInput, "ToolName", "tool_name", "toolName"))
+	if server == "" || tool == "" {
+		return UnwrappedMetaMCP{}, false
+	}
+	out := UnwrappedMetaMCP{
+		ServerName:    server,
+		ToolName:      tool,
+		CanonicalName: "mcp__" + server + "__" + tool,
+		DisplayTitle:  server + "/" + tool,
+	}
+	if rawArgs, ok := lookupAny(rawInput, "Arguments", "arguments"); ok && rawArgs != nil {
+		if argsMap, decoded := decodeMetaMCPArgumentsObject(rawArgs); decoded {
+			out.Arguments = argsMap
+			out.HasArguments = true
+		}
+	}
+	return out, true
+}
+
+// UnwrapToolCallMetaMCP 综合 ToolCall 的内存缓存与 RawInput 提取解包后的 MCP 工具身份。
+func UnwrapToolCallMetaMCP(tc *ToolCall) (UnwrappedMetaMCP, bool) {
+	if tc == nil {
+		return UnwrappedMetaMCP{}, false
+	}
+	rawName, _ := InferToolCallName(tc)
+	if u, ok := UnwrapMetaMCPToolCall(rawName, tc.RawInput); ok {
+		return u, true
+	}
+	if tc.unwrappedMCP != nil {
+		cp := *tc.unwrappedMCP
+		cp.Arguments = maps.Clone(cp.Arguments)
+		return cp, true
+	}
+	return UnwrappedMetaMCP{}, false
+}
+
+func refreshToolCallUnwrappedMCP(tc *ToolCall) {
+	if tc == nil {
+		return
+	}
+	rawName, hasExplicit := InferToolCallName(tc)
+	if u, ok := UnwrapMetaMCPToolCall(rawName, tc.RawInput); ok {
+		tc.unwrappedMCP = &u
+		return
+	}
+	// 若工具显式改名为其他非 call_mcp_tool 工具，则清理旧的元工具缓存；否则保留以抵抗稀疏/null 更新。
+	if hasExplicit && rawName != "" && !IsMetaMCPToolName(rawName) {
+		tc.unwrappedMCP = nil
+	}
+}
+
+func decodeMetaMCPArgumentsObject(raw any) (map[string]any, bool) {
+	switch v := raw.(type) {
+	case map[string]any:
+		return maps.Clone(v), true
+	case string:
+		trimmed := strings.TrimSpace(v)
+		if !strings.HasPrefix(trimmed, "{") {
+			return nil, false
+		}
+		var parsed map[string]any
+		if err := json.Unmarshal([]byte(trimmed), &parsed); err != nil || parsed == nil {
+			return nil, false
+		}
+		return parsed, true
+	default:
+		return nil, false
+	}
+}
+
+func sanitizeMCPNameToken(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(trimmed))
+	for _, r := range trimmed {
+		if r < 0x20 || r == 0x7f {
+			return ""
+		}
+		switch {
+		case r == ':':
+			b.WriteString("__")
+		case unicode.IsSpace(r):
+			b.WriteByte('_')
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return strings.Trim(b.String(), "_")
+}
+
 // CanonicalToolCallName 综合 ToolCall 与可选 PermissionSubject 返回 Plume 规范工具名。
 func CanonicalToolCallName(tc *ToolCall, subject *PermissionSubject) string {
+	if u, ok := UnwrapToolCallMetaMCP(tc); ok {
+		return u.CanonicalName
+	}
 	rawName, hasExplicit := InferToolCallName(tc)
 	kind := ""
 	if tc != nil {
@@ -274,12 +400,14 @@ func (t *ToolCallTracker) ApplyUpdate(upd ToolCallUpdate) ToolCall {
 	if t == nil {
 		var tc ToolCall
 		tc.ApplyUpdate(upd)
+		refreshToolCallUnwrappedMCP(&tc)
 		return tc
 	}
 	id := strings.TrimSpace(upd.ToolCallID)
 	if id == "" {
 		var tc ToolCall
 		tc.ApplyUpdate(upd)
+		refreshToolCallUnwrappedMCP(&tc)
 		return tc
 	}
 	t.mu.Lock()
@@ -293,6 +421,7 @@ func (t *ToolCallTracker) ApplyUpdate(upd ToolCallUpdate) ToolCall {
 		t.calls[id] = cur
 	}
 	cur.ApplyUpdate(upd)
+	refreshToolCallUnwrappedMCP(cur)
 	return cloneToolCall(*cur)
 }
 
@@ -343,9 +472,11 @@ func (t *ToolCallTracker) MergeWithRequest(incoming *ToolCall) *ToolCall {
 
 	if !ok {
 		cp := cloneToolCall(*incoming)
+		refreshToolCallUnwrappedMCP(&cp)
 		return &cp
 	}
 	base.ApplyUpdate(toolCallToUpdate(*incoming))
+	refreshToolCallUnwrappedMCP(&base)
 	return &base
 }
 
@@ -405,6 +536,11 @@ func cloneToolCall(src ToolCall) ToolCall {
 	cp.Locations = append([]ToolLocation(nil), src.Locations...)
 	cp.Content = append([]any(nil), src.Content...)
 	cp.Meta = maps.Clone(src.Meta)
+	if src.unwrappedMCP != nil {
+		u := *src.unwrappedMCP
+		u.Arguments = maps.Clone(u.Arguments)
+		cp.unwrappedMCP = &u
+	}
 	return cp
 }
 

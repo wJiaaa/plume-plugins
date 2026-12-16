@@ -19,11 +19,28 @@ const (
 	ConnStateReady  ConnectionState = "ready"
 	ConnStateClosed ConnectionState = "closed"
 
+	// CancelWriteTimeout 为阶段 A 发送 session/cancel 与等待前序 prompt 帧写出的最大有界等待时长。
+	CancelWriteTimeout = 3 * time.Second
 	// CancelGraceDuration 为发送 session/cancel 后等待远端收尾的最大宽限时长。
 	CancelGraceDuration = 15 * time.Second
 
 	sessionBusyMaxRetries = 2
 )
+
+var (
+	cancelWriteTimeoutMu sync.RWMutex
+	cancelWriteTimeout   = CancelWriteTimeout
+)
+
+func currentCancelWriteTimeout() time.Duration {
+	cancelWriteTimeoutMu.RLock()
+	d := cancelWriteTimeout
+	cancelWriteTimeoutMu.RUnlock()
+	if d <= 0 {
+		return CancelWriteTimeout
+	}
+	return d
+}
 
 var sessionBusyRetryDelays = []time.Duration{
 	200 * time.Millisecond,
@@ -216,6 +233,42 @@ func (c *Connection) ElicitationRouter() *ElicitationRouter { return c.elicitati
 
 // IsClosed 报告连接或底层传输是否已关闭。
 func (c *Connection) IsClosed() bool { return c.State() == ConnStateClosed }
+
+// Closed 返回底层传输关闭时即刻关闭的只读通道。
+func (c *Connection) Closed() <-chan struct{} {
+	if c == nil || c.rpc == nil {
+		ch := make(chan struct{})
+		close(ch)
+		return ch
+	}
+	return c.rpc.Closed()
+}
+
+// CloseInfo 返回底层传输关闭诊断信息；未关闭返回 false。
+func (c *Connection) CloseInfo() (CloseInfo, bool) {
+	if c == nil || c.rpc == nil {
+		return CloseInfo{}, false
+	}
+	return c.rpc.CloseInfo()
+}
+
+// WriteState 返回当前出站 stdin 写入的瞬时只读状态快照。
+func (c *Connection) WriteState() WriteStateSnapshot {
+	if c == nil || c.rpc == nil {
+		return WriteStateSnapshot{}
+	}
+	return c.rpc.WriteState()
+}
+
+// ActiveTurnCount 返回当前连接上正在执行中的活跃回合数量。
+func (c *Connection) ActiveTurnCount() int {
+	if c == nil {
+		return 0
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return len(c.activeTurns)
+}
 
 // SetHandlers 更新入站事件与反向请求回调。
 func (c *Connection) SetHandlers(h ConnectionHandlers) {

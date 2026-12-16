@@ -111,17 +111,17 @@ func (p *SharedServerPool) LiveChildSessions(profileKey, parentSessionID string)
 	return out
 }
 
-// CancelSessionWithCascade 向父会话发送 session/cancel，并在对端支持 session/close 时
+// CancelSessionWithCascade 向父会话执行两阶段取消，并在对端支持 session/close 时
 // 以 2s 独立短超时并发对所有存活子会话下发 session/close，防止孤儿子代理继续修改工作区。
 func (p *SharedServerPool) CancelSessionWithCascade(
 	ctx context.Context,
 	profileKey, parentSessionID string,
 	turnDone <-chan struct{},
 	grace time.Duration,
-) bool {
+) CancelResult {
 	_, st := p.activeState(profileKey)
 	if st == nil || st.conn == nil {
-		return false
+		return CancelResult{Kind: CancelOutcomeUnavailable}
 	}
 	var children []string
 	if st.conn.SupportsSessionClose() {
@@ -136,7 +136,7 @@ func (p *SharedServerPool) CancelSessionWithCascade(
 	}
 
 	var childWG sync.WaitGroup
-	if len(children) > 0 {
+	if len(children) > 0 && !st.conn.WriteState().InFlight {
 		baseCtx := context.Background()
 		if ctx != nil {
 			baseCtx = context.WithoutCancel(ctx)
@@ -148,15 +148,15 @@ func (p *SharedServerPool) CancelSessionWithCascade(
 				defer childWG.Done()
 				cctx, ccancel := context.WithTimeout(baseCtx, cascadeChildCloseTimeout)
 				defer ccancel()
-				// 子会话级联关闭属 best-effort，单子会话已提前结束时安全忽略错误。
+				// 子会话级联关闭属 best-effort，单子会话已提前结束或传输销毁时安全忽略错误。
 				_ = st.conn.SessionClose(cctx, childID, cascadeChildCloseTimeout)
 			}()
 		}
 	}
 
-	converged := st.conn.CancelWithGrace(ctx, parentSessionID, turnDone, grace)
+	res := st.conn.CancelWithGrace(ctx, parentSessionID, turnDone, grace)
 	childWG.Wait()
-	return converged
+	return res
 }
 
 // IsMarkedReplayUpdate 识别通过 _meta.isReplay == true（或顶层 isReplay == true）显式标注的历史回放帧。

@@ -445,16 +445,17 @@ type ToolLocation struct {
 
 // ToolCall 表示按 toolCallId 聚合后的完整工具调用状态。
 type ToolCall struct {
-	ToolCallID string         `json:"toolCallId"`
-	Name       string         `json:"name,omitempty"`
-	Title      string         `json:"title,omitempty"`
-	Kind       string         `json:"kind,omitempty"`
-	Status     string         `json:"status,omitempty"`
-	RawInput   map[string]any `json:"rawInput,omitempty"`
-	RawOutput  any            `json:"rawOutput,omitempty"`
-	Locations  []ToolLocation `json:"locations,omitempty"`
-	Content    []any          `json:"content,omitempty"`
-	Meta       map[string]any `json:"_meta,omitempty"`
+	ToolCallID   string            `json:"toolCallId"`
+	Name         string            `json:"name,omitempty"`
+	Title        string            `json:"title,omitempty"`
+	Kind         string            `json:"kind,omitempty"`
+	Status       string            `json:"status,omitempty"`
+	RawInput     map[string]any    `json:"rawInput,omitempty"`
+	RawOutput    any               `json:"rawOutput,omitempty"`
+	Locations    []ToolLocation    `json:"locations,omitempty"`
+	Content      []any             `json:"content,omitempty"`
+	Meta         map[string]any    `json:"_meta,omitempty"`
+	unwrappedMCP *UnwrappedMetaMCP // 仅内存态缓存 call_mcp_tool 解包身份，防后续稀疏或 null 更新回退。
 }
 
 // ToolCallUpdate 表示单次 tool_call 或 tool_call_update 增量载荷，精确区分字段省略与显式 null 清空。

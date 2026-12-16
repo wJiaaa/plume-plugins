@@ -580,6 +580,10 @@ func (c *RPCClient) closeInternal(info CloseInfo) {
 		cancelFn()
 	}
 	c.cancelBase()
+	// 主动关闭子进程 stdin，确保卡在 OS 管道 Write 系统调用中的在途写协程立刻解除阻塞并释放写门闩。
+	if c.proc != nil {
+		_ = c.proc.CloseStdin()
+	}
 	failErr := info.Err
 	if failErr == nil {
 		failErr = fmt.Errorf("ACP JSON-RPC closed: %s", info.Reason)

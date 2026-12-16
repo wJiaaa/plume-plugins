@@ -391,6 +391,15 @@ func (p *SharedServerPool) ActiveSessionCount(profileKey string) int {
 	return len(st.sessions)
 }
 
+// ActiveTurnCount 返回指定 profileKey 共享连接上当前正在执行中的活跃回合数。
+func (p *SharedServerPool) ActiveTurnCount(profileKey string) int {
+	_, st := p.activeState(profileKey)
+	if st == nil || st.conn == nil {
+		return 0
+	}
+	return st.conn.ActiveTurnCount()
+}
+
 // Retire 主动退休并回收指定 profileKey 的共享服务器。
 func (p *SharedServerPool) Retire(profileKey, reason string) { p.procPool.Retire(profileKey, reason) }
 

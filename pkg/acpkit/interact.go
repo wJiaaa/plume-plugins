@@ -245,6 +245,12 @@ func buildApprovalTitle(req PermissionRequest, tc *ToolCall, cmdText, toolName s
 	if cmdText != "" && (strings.TrimSpace(title) == "" || strings.TrimSpace(title) == strings.TrimSpace(cmdText)) {
 		return cmdText
 	}
+	if u, ok := UnwrapToolCallMetaMCP(tc); ok {
+		trimmedTitle := strings.TrimSpace(title)
+		if trimmedTitle == "" || IsMetaMCPToolName(trimmedTitle) || strings.EqualFold(trimmedTitle, u.CanonicalName) {
+			return u.DisplayTitle
+		}
+	}
 	if strings.TrimSpace(title) != "" {
 		return title
 	}
@@ -346,6 +352,16 @@ func permissionApprovalSubject(tc *ToolCall, action, title string) string {
 	if tc != nil {
 		if len(tc.Locations) > 0 && strings.TrimSpace(tc.Locations[0].Path) != "" {
 			return truncateRunesCompact(tc.Locations[0].Path, 120)
+		}
+		if u, ok := UnwrapToolCallMetaMCP(tc); ok {
+			if u.HasArguments {
+				for _, k := range []string{"path", "file_path", "Path", "AbsolutePath", "url", "URL"} {
+					if v, ok := u.Arguments[k].(string); ok && strings.TrimSpace(v) != "" {
+						return truncateRunesCompact(u.CanonicalName+":"+v, 120)
+					}
+				}
+			}
+			return truncateRunesCompact(u.CanonicalName, 120)
 		}
 		for _, k := range []string{"path", "file_path", "Path", "AbsolutePath", "url", "URL"} {
 			if v, ok := tc.RawInput[k].(string); ok && strings.TrimSpace(v) != "" {

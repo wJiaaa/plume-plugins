@@ -152,6 +152,7 @@ func extractChangedPathsDetailed(tc *ToolCall, unreadable bool, isPOSIX bool) ([
 			col.complete = false
 		}
 		collectRawInputPaths(tc.RawInput, col, 0)
+		collectMetaMCPArgumentsPaths(tc, col)
 	}
 	return col.paths, col.complete, col.truncated
 }
@@ -644,4 +645,27 @@ func resolveApprovalDialectAndWarning(req PermissionRequest, evalCtx ApprovalBri
 		warnFn = ExtractSecurityWarningText
 	}
 	return dialect, truncateRunesCompact(warnFn(req), maxWarningDisplayRunes)
+}
+
+// collectMetaMCPArgumentsPaths 对 call_mcp_tool 的非对象 Arguments（如 JSON 字符串或畸形类型）做 B3 Fail-Closed 路径扫描，
+// 防止通过字符串化 Arguments 绕过路径完整性检查。
+func collectMetaMCPArgumentsPaths(tc *ToolCall, col *pathCollector) {
+	rawName, _ := InferToolCallName(tc)
+	if !IsMetaMCPToolName(rawName) {
+		return
+	}
+	rawArgs, ok := lookupAny(tc.RawInput, "Arguments", "arguments")
+	if !ok || rawArgs == nil {
+		return
+	}
+	if _, isMap := rawArgs.(map[string]any); isMap {
+		// 对象映射已在 collectRawInputPaths 递归扫描中完整覆盖。
+		return
+	}
+	argsMap, decoded := decodeMetaMCPArgumentsObject(rawArgs)
+	if !decoded {
+		col.complete = false
+		return
+	}
+	collectRawInputPaths(argsMap, col, 1)
 }

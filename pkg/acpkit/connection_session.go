@@ -379,11 +379,26 @@ func (c *Connection) runPromptTurnOnce(
 	if ctx.Err() != nil {
 		// 立即进入 cancelling 阶段取消回合交互 ctx，解除任何挂起弹窗并拒绝新弹窗。
 		tracker.MarkCancelling()
-		writeErr := waitPromptWritten(promptWritten, 3*time.Second)
-		if writeErr == nil && !tracker.Done() {
-			cancelCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-			_ = c.SessionCancel(cancelCtx, sessionID)
-			cancel()
+		writeErr := waitPromptWritten(promptWritten, currentCancelWriteTimeout())
+		if writeErr != nil {
+			if c.WriteState().InFlight {
+				// session/prompt 帧卡死在 stdin 写入时立即销毁传输，唤醒阻塞写协程并通知外层取消路径。
+				c.Dispose(CloseReasonPromptWriteTimeout, writeErr)
+			}
+			return PromptResult{}, ctx.Err(), true
+		}
+		if !tracker.Done() {
+			if tracker.MarkCancelSent() {
+				cancelCtx, cancel := context.WithTimeout(context.Background(), currentCancelWriteTimeout())
+				cancelErr := c.SessionCancel(cancelCtx, sessionID)
+				cancel()
+				if cancelErr != nil && !tracker.Done() {
+					if errors.Is(cancelErr, context.DeadlineExceeded) || c.WriteState().InFlight {
+						c.Dispose(CloseReasonCancelWriteTimeout, cancelErr)
+						return PromptResult{}, ctx.Err(), true
+					}
+				}
+			}
 			graceCtx, graceCancel := context.WithTimeout(context.Background(), CancelGraceDuration)
 			graceRes, graceErr := tracker.Wait(graceCtx)
 			graceCancel()
@@ -421,38 +436,151 @@ func waitBackoffContext(ctx context.Context, d time.Duration) bool {
 	}
 }
 
+// CancelOutcomeKind 精确区分两阶段回合取消的终态结果。
+type CancelOutcomeKind string
+
+const (
+	// CancelOutcomeConverged 表示 session/cancel 已送达且回合在宽限期内收敛。
+	CancelOutcomeConverged CancelOutcomeKind = "converged"
+	// CancelOutcomeWriteBlocked 表示写门闩或 stdin 写入超时，已主动销毁卡死连接。
+	CancelOutcomeWriteBlocked CancelOutcomeKind = "write_blocked"
+	// CancelOutcomeGraceTimeout 表示 session/cancel 已送达，但远端在宽限期内未收敛。
+	CancelOutcomeGraceTimeout CancelOutcomeKind = "grace_timeout"
+	// CancelOutcomeUnavailable 表示连接不存在或已提前关闭。
+	CancelOutcomeUnavailable CancelOutcomeKind = "unavailable"
+)
+
+// CancelResult 描述两阶段取消（阶段 A 有界投递 + 阶段 B 收敛宽限）的诊断结果。
+type CancelResult struct {
+	Kind       CancelOutcomeKind
+	WriteState WriteStateSnapshot
+	Err        error
+}
+
+// Converged 报告回合是否已干净收敛（无需销毁共享连接）。
+func (r CancelResult) Converged() bool { return r.Kind == CancelOutcomeConverged }
+
 // SessionCancel 向远端会话发送单向取消通知。
 func (c *Connection) SessionCancel(ctx context.Context, sessionID string) error {
 	return c.rpc.Notify(ctx, "session/cancel", map[string]any{"sessionId": strings.TrimSpace(sessionID)})
 }
 
-// CancelWithGrace 标记活跃回合进入 cancelling、发送 session/cancel 并在宽限期内等待收敛。
-func (c *Connection) CancelWithGrace(ctx context.Context, sessionID string, turnDone <-chan struct{}, grace time.Duration) bool {
-	if tr := c.activeTurn(sessionID); tr != nil {
+func isWriteTimeoutCloseReason(reason string) bool {
+	return reason == CloseReasonPromptWriteTimeout || reason == CloseReasonCancelWriteTimeout || reason == "stdin_write_timeout"
+}
+
+// CancelWithGrace 执行两阶段回合取消：
+// 阶段 A：在 CancelWriteTimeout 内尝试发送 session/cancel；若写门闩或 stdin 阻塞超时，立刻销毁连接并返回 CancelOutcomeWriteBlocked（绝不等满 15s）；
+// 阶段 B：确认 cancel 写出后，在 grace 宽限期内等待 turnDone 收敛，同时监听连接因写超时关闭。
+func (c *Connection) CancelWithGrace(ctx context.Context, sessionID string, turnDone <-chan struct{}, grace time.Duration) CancelResult {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if turnDone != nil {
+		select {
+		case <-turnDone:
+			return CancelResult{Kind: CancelOutcomeConverged}
+		default:
+		}
+	}
+	if c == nil {
+		return CancelResult{Kind: CancelOutcomeUnavailable}
+	}
+	tr := c.activeTurn(sessionID)
+	if tr != nil {
 		tr.MarkCancelling()
 	}
 	if grace <= 0 {
 		grace = CancelGraceDuration
 	}
-	cancelCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	_ = c.SessionCancel(cancelCtx, sessionID)
-	if turnDone == nil {
-		return true
+	writeLimit := currentCancelWriteTimeout()
+	if grace < writeLimit {
+		writeLimit = grace
 	}
+	if c.IsClosed() {
+		if info, ok := c.CloseInfo(); ok && isWriteTimeoutCloseReason(info.Reason) {
+			return CancelResult{Kind: CancelOutcomeWriteBlocked, Err: info.Err}
+		}
+		return CancelResult{Kind: CancelOutcomeUnavailable}
+	}
+
+	// 阶段 A：单次有界发送 session/cancel（先等 prompt 进入写阶段避免抢跑，并防与 runPromptTurnOnce 重复发送）。
+	if tr != nil {
+		waitCtx, waitCancel := context.WithTimeout(ctx, writeLimit)
+		waitErr := tr.WaitPromptWritten(waitCtx)
+		waitCancel()
+		if waitErr != nil {
+			ws := c.WriteState()
+			if ws.InFlight || errors.Is(waitErr, context.DeadlineExceeded) {
+				c.Dispose(CloseReasonCancelWriteTimeout, waitErr)
+				return CancelResult{Kind: CancelOutcomeWriteBlocked, WriteState: ws, Err: waitErr}
+			}
+		}
+	}
+	if tr == nil || tr.MarkCancelSent() {
+		wsBefore := c.WriteState()
+		cancelCtx, cancel := context.WithTimeout(ctx, writeLimit)
+		cancelErr := c.SessionCancel(cancelCtx, sessionID)
+		cancel()
+		if cancelErr != nil {
+			if turnDone != nil {
+				select {
+				case <-turnDone:
+					return CancelResult{Kind: CancelOutcomeConverged}
+				default:
+				}
+			}
+			ws := c.WriteState()
+			if !ws.InFlight {
+				ws = wsBefore
+			}
+			if errors.Is(cancelErr, context.DeadlineExceeded) || ws.InFlight {
+				c.Dispose(CloseReasonCancelWriteTimeout, cancelErr)
+				return CancelResult{Kind: CancelOutcomeWriteBlocked, WriteState: ws, Err: cancelErr}
+			}
+			if info, ok := c.CloseInfo(); ok && isWriteTimeoutCloseReason(info.Reason) {
+				return CancelResult{Kind: CancelOutcomeWriteBlocked, WriteState: ws, Err: info.Err}
+			}
+			return CancelResult{Kind: CancelOutcomeUnavailable, WriteState: ws, Err: cancelErr}
+		}
+	}
+
+	if turnDone == nil {
+		return CancelResult{Kind: CancelOutcomeConverged}
+	}
+
+	// 阶段 B：等待远端收敛；若底层传输因写超时提前销毁，立即按 CancelOutcomeWriteBlocked 退出。
 	t := time.NewTimer(grace)
 	defer t.Stop()
 	select {
 	case <-turnDone:
-		return true
+		return CancelResult{Kind: CancelOutcomeConverged}
+	case <-c.Closed():
+		if info, ok := c.CloseInfo(); ok && isWriteTimeoutCloseReason(info.Reason) {
+			return CancelResult{Kind: CancelOutcomeWriteBlocked, Err: info.Err}
+		}
+		// 非写超时断连给极短窗口让 turnDone 完成状态机收尾。
+		short := time.NewTimer(50 * time.Millisecond)
+		defer short.Stop()
+		select {
+		case <-turnDone:
+			return CancelResult{Kind: CancelOutcomeConverged}
+		case <-short.C:
+			return CancelResult{Kind: CancelOutcomeUnavailable}
+		}
 	case <-t.C:
-		return false
+		ws := c.WriteState()
+		if ws.InFlight {
+			c.Dispose(CloseReasonCancelWriteTimeout, context.DeadlineExceeded)
+			return CancelResult{Kind: CancelOutcomeWriteBlocked, WriteState: ws, Err: context.DeadlineExceeded}
+		}
+		return CancelResult{Kind: CancelOutcomeGraceTimeout, WriteState: ws}
 	case <-ctx.Done():
 		select {
 		case <-turnDone:
-			return true
+			return CancelResult{Kind: CancelOutcomeConverged}
 		default:
-			return false
+			return CancelResult{Kind: CancelOutcomeGraceTimeout, WriteState: c.WriteState(), Err: ctx.Err()}
 		}
 	}
 }
