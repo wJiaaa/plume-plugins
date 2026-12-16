@@ -232,7 +232,14 @@ func (c *Client) Notify(method string, params any) error {
 	if params != nil {
 		frame["params"] = params
 	}
-	return c.writeFrame(c.lifeCtx, frame)
+	if err := c.writeFrame(c.lifeCtx, frame); err != nil {
+		// 若写帧失败源于子进程已退出（如 EPIPE），短暂等待退出协程收敛结构化 ProcessExitError，避免握手通知阶段掩盖可重试退出原因。
+		if exitErr := c.waitCloseErrBrief(200 * time.Millisecond); exitErr != nil {
+			return exitErr
+		}
+		return err
+	}
+	return nil
 }
 
 // Close 关闭传输并唤醒所有挂起请求。

@@ -27,6 +27,9 @@ func TestStartOnceEarlySqliteExitRetryAndDefaultTimeout(t *testing.T) {
 		}
 	}
 	spawner.onWrite = func(p *mockDirectProcess, data []byte) {
+		if p.id == "proc-1" {
+			return
+		}
 		var frame map[string]any
 		if json.Unmarshal(data, &frame) != nil {
 			return

@@ -240,6 +240,45 @@ func TestClientServerRequestAndExitClassification(t *testing.T) {
 	}
 }
 
+type failingNotifyStdin struct {
+	onWrite func()
+}
+
+func (f *failingNotifyStdin) Write([]byte) (int, error) {
+	if f.onWrite != nil {
+		f.onWrite()
+	}
+	return 0, io.ErrClosedPipe
+}
+
+func (f *failingNotifyStdin) Close() error { return nil }
+
+func TestClientNotifyConvergesProcessExitErrorOnBrokenPipe(t *testing.T) {
+	proc := newFakePipeProcess(nil)
+	var triggerOnce sync.Once
+	proc.stdinW = &failingNotifyStdin{
+		onWrite: func() {
+			triggerOnce.Do(func() {
+				// 模拟子进程管道已断、退出协程稍后才完成 stderr 回收与 Wait 收敛的竞态窗口。
+				go func() {
+					proc.writeStderr([]byte("failed to initialize sqlite state runtime: locked"))
+					proc.finish(fakeExitError{code: 1})
+				}()
+			})
+		},
+	}
+	defer proc.finish(nil)
+
+	client := NewClient(ClientOptions{Process: proc})
+	defer client.Close(nil)
+
+	err := client.Notify(MethodInitialized, nil)
+	var exitErr *ProcessExitError
+	if !errors.As(err, &exitErr) || exitErr.Reason != ExitReasonSqliteStateInit {
+		t.Fatalf("expected ProcessExitError(sqlite_state_initialization), got %T: %v", err, err)
+	}
+}
+
 func TestNormalizeAccountRateLimitSnapshot(t *testing.T) {
 	snap := NormalizeAccountRateLimitSnapshot(map[string]any{
 		"plan_type": "plus",
