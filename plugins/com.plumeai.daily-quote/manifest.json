@@ -1,7 +1,7 @@
 {
   "manifestVersion": 2,
   "id": "com.plumeai.daily-quote",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "displayName": "每日一句",
   "description": "在新对话欢迎页问候下方展示温和的每日灵感语录，支持双语精选、自定义语录与一键换一句。",
   "api": {
