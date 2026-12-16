@@ -373,8 +373,11 @@ func BuildSettingsDocument(locale string, view SettingsViewState) uischema.Docum
 			break
 		}
 		val := strings.TrimSpace(mdl.ModelID)
-		if mdl.ContextWindow > 0 && mdl.MaxOutputTokens > 0 {
+		switch {
+		case mdl.ContextWindow > 0 && mdl.MaxOutputTokens > 0:
 			val = fmt.Sprintf("%s · %dk ctx · %dk max", val, mdl.ContextWindow/1000, mdl.MaxOutputTokens/1000)
+		case mdl.ContextWindow > 0:
+			val = fmt.Sprintf("%s · %dk ctx", val, mdl.ContextWindow/1000)
 		}
 		nodes = append(nodes, uischema.Node{
 			Kind:  uischema.NodeKV,
@@ -407,6 +410,7 @@ func effectiveModels(st AuthState) []ProviderModel {
 	if len(st.Models) > 0 {
 		out := make([]ProviderModel, len(st.Models))
 		for i, m := range st.Models {
+			m = clearLegacyFallbackTemplate(m)
 			m.Pricing = ZeroPricing()
 			out[i] = m
 		}

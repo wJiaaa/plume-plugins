@@ -835,6 +835,7 @@ func TestPR_A3ModelDiscoveryMergeCancelAuthAndAllUIStates(t *testing.T) {
 			"models": [
 				{"slug": "gpt-5.4", "display_name": "GPT-5.4", "visibility": "list"},
 				{"slug": "o4-mini", "display_name": "o4-mini", "visibility": "list"},
+				{"slug": "gpt-6.1-sol", "display_name": "GPT-6.1 Sol", "visibility": "list", "context_window": 500000, "supported_reasoning_levels": [{"effort": "low"}, {"effort": "high"}], "input_modalities": ["text", "image"]},
 				{"slug": "internal-hidden", "display_name": "Hidden", "visibility": "hide"}
 			]
 		}`))
@@ -842,24 +843,50 @@ func TestPR_A3ModelDiscoveryMergeCancelAuthAndAllUIStates(t *testing.T) {
 	defer apiSrv.Close()
 
 	discovered, err := FetchModels(context.Background(), apiSrv.Client(), apiSrv.URL, "test-models-token")
-	if err != nil || len(discovered) != 2 || discovered[0].Slug != "gpt-5.4" || discovered[1].Slug != "o4-mini" {
+	if err != nil || len(discovered) != 3 || discovered[0].Slug != "gpt-5.4" || discovered[1].Slug != "o4-mini" || discovered[2].Slug != "gpt-6.1-sol" {
 		t.Fatalf("unexpected discovered models: %+v err=%v", discovered, err)
 	}
-	merged := MergeDiscoveredModels([]ProviderModel{{
-		ModelID:         "gpt-5.4",
-		Name:            "Custom GPT-5.4",
-		ContextWindow:   500000,
-		MaxOutputTokens: 64000,
-		Pricing:         &ModelPricing{Input: 10, Output: 20},
-	}}, discovered)
-	if len(merged) != 2 {
-		t.Fatalf("expected 2 merged models, got %d", len(merged))
+	if discovered[2].ContextWindow != 500000 || len(discovered[2].ThinkingLevels) != 2 || discovered[2].SupportsImages == nil || !*discovered[2].SupportsImages {
+		t.Fatalf("expected upstream context_window/reasoning/modalities parsed, got %+v", discovered[2])
+	}
+	merged := MergeDiscoveredModels([]ProviderModel{
+		{
+			ModelID:         "gpt-5.4",
+			Name:            "Custom GPT-5.4",
+			ContextWindow:   500000,
+			MaxOutputTokens: 64000,
+			Pricing:         &ModelPricing{Input: 10, Output: 20},
+		},
+		{
+			// 模拟旧版插件硬编码 128k/32k 存量兜底：同步时必须清零，交给上游值或宿主模型目录补齐。
+			ModelID:         "o4-mini",
+			Name:            "o4-mini",
+			ContextWindow:   128000,
+			MaxOutputTokens: 32768,
+		},
+	}, discovered)
+	if len(merged) != 3 {
+		t.Fatalf("expected 3 merged models, got %d", len(merged))
 	}
 	if merged[0].Name != "Custom GPT-5.4" || merged[0].ContextWindow != 500000 || merged[0].Pricing.Input != 0 {
 		t.Fatalf("existing model customizations lost or non-zero pricing: %+v", merged[0])
 	}
-	if merged[1].ModelID != "o4-mini" || !merged[1].SupportsThinking || merged[1].Pricing.Input != 0 {
-		t.Fatalf("new discovered o4-mini template mismatch: %+v", merged[1])
+	if merged[1].ModelID != "o4-mini" || merged[1].ContextWindow != 0 || merged[1].MaxOutputTokens != 0 || merged[1].Pricing.Input != 0 {
+		t.Fatalf("o4-mini without upstream context_window must clear legacy 128k fallback for host catalog enrichment: %+v", merged[1])
+	}
+	if merged[2].ModelID != "gpt-6.1-sol" || merged[2].ContextWindow != 500000 || !merged[2].SupportsThinking || !merged[2].SupportsImages || merged[2].Pricing.Input != 0 {
+		t.Fatalf("gpt-6.1-sol should preserve upstream 500k context and capabilities: %+v", merged[2])
+	}
+	// 用户经设置页显式保存的 128k/32k（CustomSpecs=true）绝不能被当成旧兜底清零。
+	custom128k := MergeDiscoveredModels([]ProviderModel{{
+		ModelID:         "o4-mini",
+		Name:            "o4-mini",
+		ContextWindow:   128000,
+		MaxOutputTokens: 32768,
+		CustomSpecs:     true,
+	}}, []DiscoveredModel{{Slug: "o4-mini", DisplayName: "o4-mini"}})
+	if len(custom128k) != 1 || custom128k[0].ContextWindow != 128000 {
+		t.Fatalf("explicit user CustomSpecs must not be cleared: %+v", custom128k)
 	}
 
 	// 异常模型目录（缺 models 字段）必须返回错误而非静默清空。
@@ -1025,8 +1052,8 @@ func TestPR_A3ModelDiscoveryMergeCancelAuthAndAllUIStates(t *testing.T) {
 		t.Fatalf("enable_sharing must send prompt=consent, got %q", gotPrompt)
 	}
 	listResp, err := h.ListProviders()
-	if err != nil || len(listResp.Providers) != 1 || len(listResp.Providers[0].Models) != 2 {
-		t.Fatalf("expected 2 synced models in provider.list, got %+v err=%v", listResp, err)
+	if err != nil || len(listResp.Providers) != 1 || len(listResp.Providers[0].Models) != 3 {
+		t.Fatalf("expected 3 synced models in provider.list, got %+v err=%v", listResp, err)
 	}
 
 	// 3. 验证全部设置页状态在双语下均通过 uischema.Document.Validate() 且文档大小 < 16 KiB。

@@ -116,6 +116,8 @@ type ProviderModel struct {
 	Pricing          *ModelPricing   `json:"pricing,omitempty"`
 	ThinkingOptions  json.RawMessage `json:"thinkingOptions,omitempty"`
 	ImageOutput      *bool           `json:"imageOutput,omitempty"`
+	// CustomSpecs 标记该条模型规格是否由用户经设置页显式保存，避免同步或升级迁移覆盖手工自定义值。
+	CustomSpecs bool `json:"customSpecs,omitempty"`
 }
 
 // ZeroPricing 返回订阅套餐专用的全 0 人工确认定价。

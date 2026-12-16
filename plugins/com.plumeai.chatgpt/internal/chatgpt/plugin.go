@@ -876,6 +876,7 @@ func normalizeSavedModels(detailed []ProviderModel, ids []string) []ProviderMode
 		m.ModelID = mid
 		m.Name = cmp.Or(strings.TrimSpace(m.Name), mid)
 		m.Pricing = ZeroPricing()
+		m.CustomSpecs = true
 		out = append(out, m)
 	}
 	for _, m := range detailed {
