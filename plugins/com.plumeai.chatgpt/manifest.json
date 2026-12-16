@@ -1,0 +1,62 @@
+{
+  "manifestVersion": 2,
+  "id": "com.plumeai.chatgpt",
+  "version": "0.1.0",
+  "displayName": "ChatGPT 订阅",
+  "description": "通过 ChatGPT 订阅账号 OAuth 授权接入 OpenAI Responses 模型通道",
+  "api": {
+    "major": 2,
+    "minMinor": 4,
+    "maxMinor": 4
+  },
+  "runtime": "native-bin",
+  "execution": "direct",
+  "providers": true,
+  "artifacts": {
+    "darwin-arm64": {
+      "path": "bin/darwin-arm64/plugin",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "size": 1
+    }
+  },
+  "capabilities": [
+    {
+      "name": "secrets.seal",
+      "reason": "使用宿主隔离密钥库加密存储 ChatGPT OAuth 访问令牌与刷新令牌"
+    },
+    {
+      "name": "secrets.unseal",
+      "reason": "解密本插件保存的 ChatGPT OAuth 令牌以完成对话鉴权与后台单飞刷新"
+    },
+    {
+      "name": "store.read",
+      "reason": "读取已保存的加密凭据索引、账号摘要、启停状态与模型列表"
+    },
+    {
+      "name": "store.write",
+      "reason": "持久化保存加密后的 ChatGPT 订阅凭据状态与模型列表"
+    },
+    {
+      "name": "ui.publish",
+      "reason": "发布 ChatGPT 订阅账号管理原生设置页（登录、切换账号、切换工作区与断开）"
+    },
+    {
+      "name": "ui.host_action",
+      "reason": "携带用户点击手势拉起系统浏览器完成 OAuth 授权、查看订阅用量并展示状态提示"
+    }
+  ],
+  "uiSlots": [
+    {
+      "kind": "native_settings",
+      "id": "chatgpt-settings",
+      "title": "ChatGPT 订阅",
+      "icon": "openai",
+      "settingsNavGroup": "basic",
+      "order": 40
+    }
+  ],
+  "activation": {
+    "mode": "onStartup",
+    "reason": "启动时加载已授权的 ChatGPT 订阅供应商及模型目录"
+  }
+}

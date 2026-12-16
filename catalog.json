@@ -92,6 +92,23 @@
       "license": "MIT"
     },
     {
+      "id": "com.plumeai.chatgpt",
+      "kind": "plugin",
+      "source": "./plugins/com.plumeai.chatgpt",
+      "author": "Plume",
+      "category": "模型",
+      "keywords": [
+        "chatgpt",
+        "openai",
+        "oauth",
+        "provider",
+        "gpt",
+        "订阅"
+      ],
+      "homepage": "https://github.com/wJiaaa/plume-plugins/tree/main/plugins/com.plumeai.chatgpt",
+      "license": "MIT"
+    },
+    {
       "id": "arxiv",
       "kind": "connector",
       "source": "./connectors/arxiv"
