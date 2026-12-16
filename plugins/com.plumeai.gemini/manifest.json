@@ -1,7 +1,7 @@
 {
   "manifestVersion": 2,
   "id": "com.plumeai.gemini",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "displayName": "Gemini CLI (ACP)",
   "description": "Trusted direct-execution ACP v2 engine plugin for Google Gemini CLI with @path file mentions and step approvals.",
   "api": {

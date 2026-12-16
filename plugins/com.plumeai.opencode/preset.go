@@ -17,7 +17,7 @@ import (
 
 const (
 	PluginID       = "com.plumeai.opencode"
-	PluginVersion  = "0.1.0"
+	PluginVersion  = "0.1.1"
 	EngineID       = "opencode"
 	SettingsSlotID = "opencode-settings"
 )

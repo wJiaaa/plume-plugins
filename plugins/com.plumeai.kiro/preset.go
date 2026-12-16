@@ -19,7 +19,7 @@ import (
 
 const (
 	PluginID       = "com.plumeai.kiro"
-	PluginVersion  = "0.1.0"
+	PluginVersion  = "0.1.1"
 	EngineID       = "kiro"
 	SettingsSlotID = "kiro-settings"
 )
