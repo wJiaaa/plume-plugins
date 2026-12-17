@@ -13,4 +13,4 @@
 
 - `secrets.seal` / `secrets.unseal`：通过宿主按插件 ID 隔离的密钥库加解密 OAuth 令牌。
 - `store.read` / `store.write`：持久化密文凭据外壳、账号摘要与模型列表。
-- `ui.publish` / `ui.host_action`：渲染「设置 › 基础设置 › ChatGPT 订阅」原生管理页，携带一次性用户手势打开系统浏览器授权与查看订阅用量。
+- `ui.publish` / `ui.host_action`：渲染「设置 › 插件 › ChatGPT 订阅」原生管理页，携带一次性用户手势打开系统浏览器授权与查看订阅用量。

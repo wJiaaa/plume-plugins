@@ -18,6 +18,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1174,5 +1176,35 @@ func TestBuildSettingsDocumentValidationAllStatesAndLocales(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestManifestOmitsSettingsNavGroup(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "manifest.json"))
+	if err != nil {
+		t.Fatalf("read manifest.json: %v", err)
+	}
+	m, err := pluginapi.ParseManifest(raw)
+	if err != nil {
+		t.Fatalf("parse manifest.json: %v", err)
+	}
+	if m.Version != PluginVersion {
+		t.Fatalf("manifest version %q != PluginVersion %q", m.Version, PluginVersion)
+	}
+	found := false
+	for _, slot := range m.UISlots {
+		if slot.Kind != pluginapi.UISlotNativeSettings {
+			continue
+		}
+		found = true
+		if slot.ID != NativeSettingsSlotID {
+			t.Fatalf("unexpected native_settings slot id: %q", slot.ID)
+		}
+		if slot.SettingsNavGroup != "" {
+			t.Fatalf("native_settings slot must not declare settingsNavGroup (configure inside Plugins page), got %q", slot.SettingsNavGroup)
+		}
+	}
+	if !found {
+		t.Fatal("manifest.json missing native_settings slot")
 	}
 }

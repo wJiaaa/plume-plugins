@@ -1,7 +1,7 @@
 {
   "manifestVersion": 2,
   "id": "com.plumeai.chatgpt",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "displayName": "ChatGPT 订阅",
   "description": "通过 ChatGPT 订阅账号 OAuth 授权接入 OpenAI Responses 模型通道",
   "api": {
@@ -49,9 +49,7 @@
       "kind": "native_settings",
       "id": "chatgpt-settings",
       "title": "ChatGPT 订阅",
-      "icon": "openai",
-      "settingsNavGroup": "basic",
-      "order": 40
+      "icon": "openai"
     }
   ],
   "activation": {
