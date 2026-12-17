@@ -220,7 +220,8 @@ func TestPluginEndToEndCaptureAndSettingsFlow(t *testing.T) {
 	waitUntil(t, 2*time.Second, "copy delivery", func() bool {
 		mu.Lock()
 		defer mu.Unlock()
-		return len(clipImages) == 1 && len(exports) == 1 && len(overlayToasts) == 1
+		// 因为 runCapture 在 ShowOverlayToast 返回后才释放 capturing 锁，须等锁释放再触发下一次热键。
+		return len(clipImages) == 1 && len(exports) == 1 && len(overlayToasts) == 1 && !p.capturing.Load()
 	})
 	mu.Lock()
 	if exports[0].Dir != "/Users/demo/Shots" {
@@ -247,7 +248,7 @@ func TestPluginEndToEndCaptureAndSettingsFlow(t *testing.T) {
 	waitUntil(t, 2*time.Second, "save export", func() bool {
 		mu.Lock()
 		defer mu.Unlock()
-		return len(exports) == 2 && len(clipImages) == 2
+		return len(exports) == 2 && len(clipImages) == 2 && len(overlayToasts) == 2 && !p.capturing.Load()
 	})
 
 	mu.Lock()
@@ -259,7 +260,7 @@ func TestPluginEndToEndCaptureAndSettingsFlow(t *testing.T) {
 	waitUntil(t, 2*time.Second, "color clipboard", func() bool {
 		mu.Lock()
 		defer mu.Unlock()
-		return len(clipText) == 1 && clipText[0] == "#1A2B3C"
+		return len(clipText) == 1 && clipText[0] == "#1A2B3C" && len(overlayToasts) == 3 && !p.capturing.Load()
 	})
 
 	mu.Lock()
@@ -274,7 +275,7 @@ func TestPluginEndToEndCaptureAndSettingsFlow(t *testing.T) {
 	waitUntil(t, 2*time.Second, "pin open", func() bool {
 		mu.Lock()
 		defer mu.Unlock()
-		return len(pins) == 1 && pins[0].X == 12 && pins[0].Width == 400
+		return len(pins) == 1 && pins[0].X == 12 && pins[0].Width == 400 && !p.capturing.Load()
 	})
 
 	// 5. 关闭输入框快捷按钮 -> composer_item 以 Disabled=true 隐藏态发布。
