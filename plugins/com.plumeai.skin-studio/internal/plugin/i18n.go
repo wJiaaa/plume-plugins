@@ -11,21 +11,22 @@ import (
 
 // Messages 聚合换肤工坊插件全部界面、提示、工具与错误文案。
 type Messages struct {
-	Title          string
-	More           string
-	SystemTheme    string
-	LightTheme     string
-	DarkTheme      string
-	ResetSkin      string
-	AIDesign       string
-	AIDesignPrompt string
-	ImportJSON     string
-	SaveCurrent    string
-	CopyJSON       string
-	DeleteSkin     string
-	ExternalBadge  string
-	BuiltinBadge   string
-	CustomBadge    string
+	Title            string
+	More             string
+	SystemThemeLabel string
+	SystemTheme      string
+	LightTheme       string
+	DarkTheme        string
+	ResetSkin        string
+	AIDesign         string
+	AIDesignPrompt   string
+	ImportJSON       string
+	SaveCurrent      string
+	CopyJSON         string
+	DeleteSkin       string
+	ExternalBadge    string
+	BuiltinBadge     string
+	CustomBadge      string
 
 	BackdropSection       string
 	BackdropUpload        string
@@ -43,9 +44,11 @@ type Messages struct {
 	BackdropEffectScan    string
 	BackdropEffectGrid    string
 	BackdropEffectHaze    string
+	BackdropPlacement     string
 	BackdropOnNewChat     string
 	BackdropInChat        string
 	BackdropGrain         string
+	BackdropGrainDetail   string
 	BackdropSkinOverrides string
 
 	SkinsSection string
@@ -97,21 +100,22 @@ type Messages struct {
 }
 
 var messagesZhHans = Messages{
-	Title:          "换肤工坊",
-	More:           "更多",
-	SystemTheme:    "跟随系统",
-	LightTheme:     "浅色",
-	DarkTheme:      "深色",
-	ResetSkin:      "恢复默认",
-	AIDesign:       "AI 设计",
-	AIDesignPrompt: "请使用 skin_studio_theme 工具为我设计并应用一套温和、清晰、适合长时间阅读的 Plume 配色皮肤，保证正文与代码块/行内代码合成后对比度 >= 4.5:1（暖色画布上的 inline-code-bg 建议基于 var(--plume-ink) 取 4%–8% 透明度），如有需要也可附带可选的 markdown 阅读排版建议，并说明配色灵感：",
-	ImportJSON:     "导入 JSON",
-	SaveCurrent:    "保存当前外观",
-	CopyJSON:       "复制配色 JSON",
-	DeleteSkin:     "删除自定义皮肤",
-	ExternalBadge:  "来自外部皮肤插件（只读）",
-	BuiltinBadge:   "内置预设",
-	CustomBadge:    "自定义皮肤",
+	Title:            "换肤工坊",
+	More:             "更多",
+	SystemThemeLabel: "系统外观",
+	SystemTheme:      "跟随系统",
+	LightTheme:       "浅色",
+	DarkTheme:        "深色",
+	ResetSkin:        "恢复默认",
+	AIDesign:         "AI 设计",
+	AIDesignPrompt:   "请使用 skin_studio_theme 工具为我设计并应用一套温和、清晰、适合长时间阅读的 Plume 配色皮肤，保证正文与代码块/行内代码合成后对比度 >= 4.5:1（暖色画布上的 inline-code-bg 建议基于 var(--plume-ink) 取 4%–8% 透明度），如有需要也可附带可选的 markdown 阅读排版建议，并说明配色灵感：",
+	ImportJSON:       "导入 JSON",
+	SaveCurrent:      "保存当前外观",
+	CopyJSON:         "复制配色 JSON",
+	DeleteSkin:       "删除自定义皮肤",
+	ExternalBadge:    "来自外部皮肤插件（只读）",
+	BuiltinBadge:     "内置预设",
+	CustomBadge:      "自定义皮肤",
 
 	BackdropSection:       "首页背景与质感",
 	BackdropUpload:        "选择背景图",
@@ -129,12 +133,14 @@ var messagesZhHans = Messages{
 	BackdropEffectScan:    "扫描线",
 	BackdropEffectGrid:    "网格",
 	BackdropEffectHaze:    "雾化",
+	BackdropPlacement:     "显示位置",
 	BackdropOnNewChat:     "新对话页显示",
 	BackdropInChat:        "对话中显示",
 	BackdropGrain:         "无偏色磨砂颗粒",
+	BackdropGrainDetail:   "开启后在全局界面叠加轻微无偏色颗粒纹理",
 	BackdropSkinOverrides: "当前激活的皮肤自带专属背景，将优先于全局背景图生效。",
 
-	SkinsSection: "配色皮肤库",
+	SkinsSection: "配色皮肤",
 	PrevPage:     "上一页",
 	NextPage:     "下一页",
 	PageInfoFmt:  "第 %d / %d 页（共 %d 套）",
@@ -196,21 +202,22 @@ var messagesZhHans = Messages{
 }
 
 var messagesEn = Messages{
-	Title:          "Skin Studio",
-	More:           "More",
-	SystemTheme:    "System",
-	LightTheme:     "Light",
-	DarkTheme:      "Dark",
-	ResetSkin:      "Reset",
-	AIDesign:       "Design with AI",
-	AIDesignPrompt: "Use skin_studio_theme to design and apply a fresh, comfortable Plume color skin whose text and composited code/inline-code colors meet WCAG >= 4.5:1 contrast (with optional markdown typography suggestion), and briefly describe the palette:",
-	ImportJSON:     "Import JSON",
-	SaveCurrent:    "Save current look",
-	CopyJSON:       "Copy skin JSON",
-	DeleteSkin:     "Delete custom skin",
-	ExternalBadge:  "From external skin plugin (read-only)",
-	BuiltinBadge:   "Built-in preset",
-	CustomBadge:    "Custom skin",
+	Title:            "Skin Studio",
+	More:             "More",
+	SystemThemeLabel: "System theme",
+	SystemTheme:      "System",
+	LightTheme:       "Light",
+	DarkTheme:        "Dark",
+	ResetSkin:        "Reset",
+	AIDesign:         "Design with AI",
+	AIDesignPrompt:   "Use skin_studio_theme to design and apply a fresh, comfortable Plume color skin whose text and composited code/inline-code colors meet WCAG >= 4.5:1 contrast (with optional markdown typography suggestion), and briefly describe the palette:",
+	ImportJSON:       "Import JSON",
+	SaveCurrent:      "Save current look",
+	CopyJSON:         "Copy skin JSON",
+	DeleteSkin:       "Delete custom skin",
+	ExternalBadge:    "From external skin plugin (read-only)",
+	BuiltinBadge:     "Built-in preset",
+	CustomBadge:      "Custom skin",
 
 	BackdropSection:       "Backdrop & Texture",
 	BackdropUpload:        "Choose image",
@@ -228,9 +235,11 @@ var messagesEn = Messages{
 	BackdropEffectScan:    "Scanlines",
 	BackdropEffectGrid:    "Grid",
 	BackdropEffectHaze:    "Haze",
+	BackdropPlacement:     "Placement",
 	BackdropOnNewChat:     "Show on new chat",
 	BackdropInChat:        "Show in chat",
 	BackdropGrain:         "Neutral film grain",
+	BackdropGrainDetail:   "Adds subtle neutral film grain across the interface",
 	BackdropSkinOverrides: "The active skin provides its own backdrop, which overrides the global image.",
 
 	SkinsSection: "Color Skins",

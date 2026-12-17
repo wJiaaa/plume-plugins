@@ -104,68 +104,72 @@ func BuildModalDocument(
 	activeID := activeSkinIDFromState(st)
 	hasActiveSkin := st.ActiveSkin != nil && st.Source != "none" && st.Source != ""
 
-	headerActions := []uischema.Node{
-		{
-			Kind:            uischema.NodeButton,
-			ID:              actAIDesign,
-			Label:           msg.AIDesign,
-			Icon:            "sparkles",
-			Style:           uischema.StyleGhost,
-			RequiresGesture: true,
-		},
-		{
-			Kind:  uischema.NodeButton,
-			ID:    actOpenImport,
-			Label: msg.ImportJSON,
-			Icon:  "download",
-			Style: uischema.StyleSecondary,
-		},
-		{
-			Kind:     uischema.NodeButton,
-			ID:       actOpenSave,
-			Label:    msg.SaveCurrent,
-			Icon:     "plus",
-			Style:    uischema.StyleSecondary,
-			Disabled: !hasActiveSkin,
-		},
-	}
-
 	nodes := make([]uischema.Node, 0, 8)
 	nodes = append(nodes, buildBackdropSectionNodes(msg, st)...)
-	nodes = append(nodes, uischema.Node{Kind: uischema.NodeDivider, Label: msg.SkinsSection})
 
-	themeRowChildren := []uischema.Node{
-		{
-			Kind:            uischema.NodeSelect,
-			ID:              actSystemTheme,
-			Presentation:    "segmented",
-			Value:           segmentedThemeValue(st),
-			SubmitOnChange:  true,
-			RequiresGesture: true,
-			Options: []uischema.Option{
-				{ID: "system", Label: msg.SystemTheme},
-				{ID: "light", Label: msg.LightTheme},
-				{ID: "dark", Label: msg.DarkTheme},
+	nodes = append(nodes,
+		uischema.Node{
+			Kind:  uischema.NodeRow,
+			Gap:   8,
+			Align: "between",
+			Children: []uischema.Node{
+				{Kind: uischema.NodeText, Text: msg.SkinsSection},
+				{
+					Kind:  uischema.NodeRow,
+					Gap:   4,
+					Align: "center",
+					Children: []uischema.Node{
+						{
+							Kind:            uischema.NodeButton,
+							ID:              actAIDesign,
+							Label:           msg.AIDesign,
+							Icon:            "paintbrush",
+							Style:           uischema.StyleGhost,
+							RequiresGesture: true,
+						},
+						{
+							Kind:  uischema.NodeButton,
+							ID:    actOpenImport,
+							Label: msg.ImportJSON,
+							Icon:  "clipboard-paste",
+							Style: uischema.StyleGhost,
+						},
+						{
+							Kind:            uischema.NodeButton,
+							ID:              actResetSkin,
+							Label:           msg.ResetSkin,
+							Icon:            "rotate-ccw",
+							Style:           uischema.StyleGhost,
+							Disabled:        !hasActiveSkin,
+							RequiresGesture: true,
+						},
+					},
+				},
 			},
 		},
-	}
-	if hasActiveSkin {
-		themeRowChildren = append(themeRowChildren, uischema.Node{
-			Kind:            uischema.NodeButton,
-			ID:              actResetSkin,
-			Label:           msg.ResetSkin,
-			Icon:            "rotate-ccw",
-			Style:           uischema.StyleGhost,
-			RequiresGesture: true,
-		})
-	}
-	nodes = append(nodes, uischema.Node{
-		Kind:     uischema.NodeRow,
-		Gap:      8,
-		Align:    "center",
-		Wrap:     true,
-		Children: themeRowChildren,
-	})
+		uischema.Node{
+			Kind:  uischema.NodeRow,
+			Gap:   12,
+			Align: "center",
+			Wrap:  true,
+			Children: []uischema.Node{
+				{Kind: uischema.NodeText, Text: msg.SystemThemeLabel, Muted: true},
+				{
+					Kind:            uischema.NodeSelect,
+					ID:              actSystemTheme,
+					Presentation:    "segmented",
+					Value:           segmentedThemeValue(st),
+					SubmitOnChange:  true,
+					RequiresGesture: true,
+					Options: []uischema.Option{
+						{ID: "system", Label: msg.SystemTheme},
+						{ID: "light", Label: msg.LightTheme},
+						{ID: "dark", Label: msg.DarkTheme},
+					},
+				},
+			},
+		},
+	)
 
 	allCards := buildAllSkinCards(msg, activeID, library, st.StaticSkins)
 	totalCards := len(allCards)
@@ -240,7 +244,6 @@ func BuildModalDocument(
 			MaxWidth:        660,
 			MaxHeight:       760,
 			BackdropStyle:   "translucent",
-			HeaderActions:   headerActions,
 			DismissActionID: actCloseStudio,
 		},
 		SubDialog: buildModalSubDialog(msg, uiSt),
@@ -254,60 +257,67 @@ func buildBackdropSectionNodes(msg Messages, st pluginapi.AppearanceStateRespons
 	hasBG := bg != nil && bg.ImageRef != ""
 	grainOn := st.Grain != ""
 
-	secChildren := make([]uischema.Node, 0, 8)
-	secChildren = append(secChildren, uischema.Node{
-		Kind:  uischema.NodeDivider,
-		Label: msg.BackdropSection,
-	})
-
-	if st.ActiveSkin != nil && st.ActiveSkin.Background != nil && (st.ActiveSkin.Background.ImageRef != "" || st.ActiveSkin.Background.AssetPath != "") {
-		secChildren = append(secChildren, uischema.Node{
-			Kind: uischema.NodeCallout,
-			Tone: uischema.ToneInfo,
-			Text: msg.BackdropSkinOverrides,
-		})
-	}
-
-	topRow := []uischema.Node{
-		{
-			Kind: uischema.NodeFileDrop,
-			FileDrop: &uischema.FileDropSpec{
-				ID:          "backdrop_drop",
-				Accept:      "image",
-				DropHint:    msg.BackdropDropHint,
-				UploadLabel: msg.BackdropUpload,
-				ActionID:    actBackdropUpload,
-			},
+	dropNode := uischema.Node{
+		Kind: uischema.NodeFileDrop,
+		FileDrop: &uischema.FileDropSpec{
+			ID:          "backdrop_drop",
+			Accept:      "image",
+			DropHint:    msg.BackdropDropHint,
+			UploadLabel: msg.BackdropUpload,
+			ActionID:    actBackdropUpload,
 		},
 	}
+	grainNode := uischema.Node{
+		Kind:           uischema.NodeToggle,
+		ID:             actGrainToggle,
+		Label:          msg.BackdropGrain,
+		Tooltip:        msg.BackdropGrainDetail,
+		Value:          grainOn,
+		SubmitOnChange: true,
+	}
+
+	headerChildren := make([]uischema.Node, 0, 3)
 	if hasBG {
-		topRow = append([]uischema.Node{
-			{
+		headerChildren = append(headerChildren,
+			uischema.Node{
 				Kind: uischema.NodeImage,
 				Image: &uischema.ImageSpec{
 					ImageRef:     bg.ImageRef,
-					Width:        56,
-					Height:       36,
+					Width:        40,
+					Height:       26,
 					Fit:          "cover",
-					FallbackIcon: "images",
+					FallbackIcon: "file-image",
 				},
 			},
-		}, topRow...)
-		topRow = append(topRow, uischema.Node{
-			Kind:            uischema.NodeButton,
-			ID:              actBackdropClear,
-			Label:           msg.BackdropClear,
-			Style:           uischema.StyleGhost,
-			RequiresGesture: true,
-		})
+			dropNode,
+			uischema.Node{
+				Kind:            uischema.NodeButton,
+				ID:              actBackdropClear,
+				Label:           msg.BackdropClear,
+				Style:           uischema.StyleGhost,
+				RequiresGesture: true,
+			},
+		)
+	} else {
+		headerChildren = append(headerChildren, dropNode, grainNode)
 	}
-	secChildren = append(secChildren, uischema.Node{
+
+	cardChildren := make([]uischema.Node, 0, 8)
+	cardChildren = append(cardChildren, uischema.Node{
 		Kind:     uischema.NodeRow,
 		Gap:      8,
-		Align:    "center",
-		Wrap:     true,
-		Children: topRow,
+		Align:    "end",
+		Children: headerChildren,
 	})
+
+	if st.ActiveSkin != nil && st.ActiveSkin.Background != nil && (st.ActiveSkin.Background.ImageRef != "" || st.ActiveSkin.Background.AssetPath != "") {
+		cardChildren = append(cardChildren, uischema.Node{
+			Kind: uischema.NodeCallout,
+			Tone: uischema.ToneInfo,
+			Icon: "info",
+			Text: msg.BackdropSkinOverrides,
+		})
+	}
 
 	if hasBG {
 		fitVal := bg.Fit
@@ -341,27 +351,43 @@ func buildBackdropSectionNodes(msg Messages, st pluginapi.AppearanceStateRespons
 			{ID: "haze", Label: msg.BackdropEffectHaze},
 		}
 
-		secChildren = append(secChildren,
+		cardChildren = append(cardChildren,
 			uischema.Node{
-				Kind:           uischema.NodeSelect,
-				ID:             actBackdropFit,
-				Label:          msg.BackdropFit,
-				Presentation:   "segmented",
-				Value:          fitVal,
-				SubmitOnChange: true,
-				Options: []uischema.Option{
-					{ID: "cover", Label: msg.BackdropFitCover},
-					{ID: "tile", Label: msg.BackdropFitTile},
+				Kind:  uischema.NodeRow,
+				Gap:   8,
+				Align: "between",
+				Wrap:  true,
+				Children: []uischema.Node{
+					{Kind: uischema.NodeText, Text: msg.BackdropFit, Muted: true},
+					{
+						Kind:           uischema.NodeSelect,
+						ID:             actBackdropFit,
+						Presentation:   "segmented",
+						Value:          fitVal,
+						SubmitOnChange: true,
+						Options: []uischema.Option{
+							{ID: "cover", Label: msg.BackdropFitCover},
+							{ID: "tile", Label: msg.BackdropFitTile},
+						},
+					},
 				},
 			},
 			uischema.Node{
-				Kind:           uischema.NodeSelect,
-				ID:             actBackdropStrength,
-				Label:          msg.BackdropStrength,
-				Presentation:   "chips",
-				Value:          nearestStrengthOptionID(bg.Opacity),
-				SubmitOnChange: true,
-				Options:        strOpts,
+				Kind:  uischema.NodeRow,
+				Gap:   8,
+				Align: "between",
+				Wrap:  true,
+				Children: []uischema.Node{
+					{Kind: uischema.NodeText, Text: msg.BackdropStrength, Muted: true},
+					{
+						Kind:           uischema.NodeSelect,
+						ID:             actBackdropStrength,
+						Presentation:   "chips",
+						Value:          nearestStrengthOptionID(bg.Opacity),
+						SubmitOnChange: true,
+						Options:        strOpts,
+					},
+				},
 			},
 			uischema.Node{
 				Kind:           uischema.NodeSelect,
@@ -374,41 +400,46 @@ func buildBackdropSectionNodes(msg Messages, st pluginapi.AppearanceStateRespons
 			},
 			uischema.Node{
 				Kind:  uischema.NodeRow,
-				Gap:   12,
-				Align: "center",
+				Gap:   8,
+				Align: "between",
 				Wrap:  true,
 				Children: []uischema.Node{
+					{Kind: uischema.NodeText, Text: msg.BackdropPlacement, Muted: true},
 					{
-						Kind:           uischema.NodeToggle,
-						ID:             actBackdropOnNew,
-						Label:          msg.BackdropOnNewChat,
-						Value:          onNew,
-						SubmitOnChange: true,
-					},
-					{
-						Kind:           uischema.NodeToggle,
-						ID:             actBackdropInChat,
-						Label:          msg.BackdropInChat,
-						Value:          inChat,
-						SubmitOnChange: true,
+						Kind:  uischema.NodeRow,
+						Gap:   12,
+						Align: "center",
+						Wrap:  true,
+						Children: []uischema.Node{
+							{
+								Kind:           uischema.NodeToggle,
+								ID:             actBackdropOnNew,
+								Label:          msg.BackdropOnNewChat,
+								Value:          onNew,
+								SubmitOnChange: true,
+							},
+							{
+								Kind:           uischema.NodeToggle,
+								ID:             actBackdropInChat,
+								Label:          msg.BackdropInChat,
+								Value:          inChat,
+								SubmitOnChange: true,
+							},
+						},
 					},
 				},
 			},
+			uischema.Node{Kind: uischema.NodeDivider},
+			grainNode,
 		)
 	}
 
-	secChildren = append(secChildren, uischema.Node{
-		Kind:           uischema.NodeToggle,
-		ID:             actGrainToggle,
-		Label:          msg.BackdropGrain,
-		Value:          grainOn,
-		SubmitOnChange: true,
-	})
-
 	return []uischema.Node{{
-		Kind:     uischema.NodeStack,
-		Gap:      8,
-		Children: secChildren,
+		Kind:     uischema.NodeCallout,
+		Tone:     uischema.ToneNeutral,
+		Icon:     "file-image",
+		Title:    msg.BackdropSection,
+		Children: cardChildren,
 	}}
 }
 
