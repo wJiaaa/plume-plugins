@@ -131,6 +131,28 @@
       "license": "MIT"
     },
     {
+      "id": "com.plumeai.skin-studio",
+      "kind": "plugin",
+      "source": "./plugins/com.plumeai.skin-studio",
+      "author": "Plume",
+      "category": "外观",
+      "keywords": [
+        "skin",
+        "theme",
+        "palette",
+        "backdrop",
+        "wallpaper",
+        "grain",
+        "换肤",
+        "换肤工坊",
+        "皮肤",
+        "主题",
+        "背景图"
+      ],
+      "homepage": "https://github.com/wJiaaa/plume-plugins/tree/main/plugins/com.plumeai.skin-studio",
+      "license": "MIT"
+    },
+    {
       "id": "com.plumeai.screenshot",
       "kind": "plugin",
       "source": "./plugins/com.plumeai.screenshot",

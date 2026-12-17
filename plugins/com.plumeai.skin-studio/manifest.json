@@ -1,0 +1,159 @@
+{
+  "manifestVersion": 2,
+  "id": "com.plumeai.skin-studio",
+  "version": "0.1.0",
+  "displayName": "换肤工坊",
+  "description": "Plume 原生换肤与背景工坊：内置 12 套精选配色预设、CSS/OKLCH 导入与 AI 协同设计、侧栏 120ms 双色快捷浮层及全窗壁纸与磨砂质感调节。",
+  "api": {
+    "major": 2,
+    "minMinor": 5,
+    "maxMinor": 5
+  },
+  "runtime": "native-bin",
+  "artifacts": {
+    "darwin-arm64": {
+      "path": "bin/darwin-arm64/plugin",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "size": 1
+    }
+  },
+  "capabilities": [
+    {
+      "name": "appearance.read",
+      "reason": "读取当前系统明暗模式、生效皮肤覆写、全局壁纸配置与第三方静态皮肤摘要"
+    },
+    {
+      "name": "appearance.write",
+      "reason": "实时应用或撤下配色皮肤覆写、切换第三方静态皮肤、调节全局壁纸/磨砂质感与系统主题"
+    },
+    {
+      "name": "store.read",
+      "reason": "读取插件私有持久化存储中的自定义皮肤作品库"
+    },
+    {
+      "name": "store.write",
+      "reason": "保存、导入或删除用户自定义皮肤作品"
+    },
+    {
+      "name": "ui.publish",
+      "reason": "向侧栏底槽（sidebar_footer_item）与居中原生模态窗（modal）发布声明式界面文档"
+    },
+    {
+      "name": "ui.host_action",
+      "reason": "在快捷浮层与斜杠命令中打开/关闭换肤工坊模态窗、弹出通知与发起 AI 设计皮肤草稿"
+    },
+    {
+      "name": "clipboard.write",
+      "reason": "一键复制皮肤配色 JSON 方案到系统剪贴板"
+    }
+  ],
+  "uiSlots": [
+    {
+      "kind": "sidebar_footer_item",
+      "id": "footer",
+      "title": "换肤工坊",
+      "icon": "palette",
+      "modalSlotId": "studio",
+      "order": 10
+    },
+    {
+      "kind": "modal",
+      "id": "studio",
+      "title": "换肤工坊",
+      "icon": "palette",
+      "order": 10
+    }
+  ],
+  "tools": [
+    {
+      "name": "skin_studio_theme",
+      "title": "换肤工坊配色管理",
+      "description": "Design and manage Plume color skins (actions: list, apply, save, remove, reset). Provide 12 #RRGGBB colors with WCAG contrast >=4.5:1 (primary/secondary) and >=3:1 (tertiary).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": ["list", "apply", "save", "remove", "reset"]
+          },
+          "id": {
+            "type": "string",
+            "description": "An id returned by list, for apply or remove."
+          },
+          "name": {
+            "type": "string",
+            "description": "Name for the new skin, in the user's language; at most 80 characters."
+          },
+          "base": {
+            "type": "string",
+            "enum": ["light", "dark"]
+          },
+          "colors": {
+            "type": "object",
+            "properties": {
+              "bgRoot": { "type": "string", "description": "#RRGGBB hex color" },
+              "bgMain": { "type": "string", "description": "#RRGGBB hex color" },
+              "bgSidebar": { "type": "string", "description": "#RRGGBB hex color" },
+              "bgElevated": { "type": "string", "description": "#RRGGBB hex color" },
+              "bgHover": { "type": "string", "description": "#RRGGBB hex color" },
+              "bgActive": { "type": "string", "description": "#RRGGBB hex color" },
+              "textPrimary": { "type": "string", "description": "#RRGGBB hex color" },
+              "textSecondary": { "type": "string", "description": "#RRGGBB hex color" },
+              "textTertiary": { "type": "string", "description": "#RRGGBB hex color" },
+              "accent": { "type": "string", "description": "#RRGGBB hex color" },
+              "accentDim": { "type": "string", "description": "#RRGGBB hex color" },
+              "border": { "type": "string", "description": "#RRGGBB hex color" }
+            },
+            "required": [
+              "bgRoot", "bgMain", "bgSidebar", "bgElevated", "bgHover", "bgActive",
+              "textPrimary", "textSecondary", "textTertiary", "accent", "accentDim", "border"
+            ],
+            "additionalProperties": false
+          },
+          "tokens": {
+            "type": "object",
+            "description": "Optional fine-grained Plume SkinToken overrides applied on top of colors (excludes root-image).",
+            "additionalProperties": { "type": "string" }
+          },
+          "backdrop": {
+            "type": "object",
+            "description": "Optional diagonal gradient behind the window frame and docked sidebar.",
+            "properties": {
+              "from": { "type": "string", "description": "#RRGGBB hex color" },
+              "to": { "type": "string", "description": "#RRGGBB hex color" }
+            },
+            "required": ["from", "to"],
+            "additionalProperties": false
+          },
+          "markdown": {
+            "type": "object",
+            "description": "Optional recommended reading typography suggestion (applied only when user enables follow-skin).",
+            "properties": {
+              "preset": { "type": "string", "enum": ["airy", "codex", "minimal", "compact"] },
+              "inlineStyle": { "type": "string", "enum": ["none", "tint", "pill", "outline"] },
+              "inlineTintPct": { "type": "integer", "minimum": 0, "maximum": 14 },
+              "codeStyle": { "type": "string", "enum": ["card", "floating", "borderless", "terminal"] },
+              "lineHeightPct": { "type": "integer", "minimum": 145, "maximum": 195 }
+            },
+            "required": ["preset"],
+            "additionalProperties": false
+          }
+        },
+        "required": ["action"],
+        "additionalProperties": false
+      }
+    }
+  ],
+  "commands": [
+    {
+      "name": "skin",
+      "prefix": "/",
+      "title": "换肤工坊",
+      "description": "打开换肤工坊居中弹窗，或按皮肤 ID 快速切换 / reset 恢复默认外观",
+      "usage": "[skin-id | reset]"
+    }
+  ],
+  "activation": {
+    "mode": "onDemand"
+  }
+}
