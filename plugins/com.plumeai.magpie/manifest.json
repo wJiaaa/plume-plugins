@@ -1,0 +1,62 @@
+{
+  "manifestVersion": 2,
+  "id": "com.plumeai.magpie",
+  "version": "0.1.0",
+  "displayName": "Magpie",
+  "description": "将 Magpie 的模型网关、默认模型、全局指令、技能与 MCP 服务同步到 Plume（连接与密钥由 Magpie 统一管理）。",
+  "api": {
+    "major": 2,
+    "minMinor": 7,
+    "maxMinor": 7
+  },
+  "runtime": "native-bin",
+  "providers": true,
+  "artifacts": {
+    "darwin-arm64": {
+      "path": "bin/darwin-arm64/plugin",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "size": 1
+    }
+  },
+  "interceptors": [
+    {
+      "hook": "model.context",
+      "phase": "before",
+      "order": 20
+    }
+  ],
+  "capabilities": [
+    {
+      "name": "provider.default_model",
+      "reason": "在 Magpie 切换或断开模型时同步更新或恢复 Plume 全局默认模型"
+    },
+    {
+      "name": "mcp.external_manage",
+      "reason": "将 Magpie 分发的 mcp.json 同步为连接器页只读托管 MCP 服务（需在插件详情页显式授权）"
+    },
+    {
+      "name": "ui.publish",
+      "reason": "在插件页展示 Magpie 连接状态、Agent 插件路径与资源同步概览"
+    },
+    {
+      "name": "ui.host_action",
+      "reason": "在复制路径或重新同步后向宿主发送轻量通知提示"
+    },
+    {
+      "name": "clipboard.write",
+      "reason": "一键复制 Magpie Agent 插件文件夹路径到系统剪贴板"
+    }
+  ],
+  "uiSlots": [
+    {
+      "kind": "native_settings",
+      "id": "magpie-settings",
+      "title": "Magpie",
+      "icon": "plug"
+    }
+  ],
+  "activation": {
+    "mode": "onStartup",
+    "reason": "启动时写出 Magpie Agent 插件文件夹并持续同步网关、默认模型与 MCP 服务"
+  }
+}

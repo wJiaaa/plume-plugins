@@ -190,6 +190,25 @@
       "license": "MIT"
     },
     {
+      "id": "com.plumeai.magpie",
+      "kind": "plugin",
+      "source": "./plugins/com.plumeai.magpie",
+      "author": "Plume",
+      "category": "模型",
+      "keywords": [
+        "magpie",
+        "gateway",
+        "provider",
+        "mcp",
+        "instructions",
+        "skills",
+        "模型",
+        "全局指令"
+      ],
+      "homepage": "https://github.com/wJiaaa/plume-plugins/tree/main/plugins/com.plumeai.magpie",
+      "license": "MIT"
+    },
+    {
       "id": "arxiv",
       "kind": "connector",
       "source": "./connectors/arxiv"
