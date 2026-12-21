@@ -1,9 +1,9 @@
 {
   "manifestVersion": 2,
   "id": "com.plumeai.skin-studio",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "displayName": "换肤工坊",
-  "description": "Plume 原生换肤与背景工坊：内置 12 套精选配色预设、CSS/OKLCH 导入与 AI 协同设计、侧栏 120ms 双色快捷浮层及全窗壁纸与磨砂质感调节。",
+  "description": "Plume 原生换肤与背景工坊：内置 12 套精选配色预设、GPU 实时窗口预览卡片、即时搜索与连续壁纸浓度滑杆、CSS/OKLCH 导入与 AI 协同设计，以及侧栏 120ms 双色快捷浮层。",
   "api": {
     "major": 2,
     "minMinor": 5,
@@ -17,6 +17,33 @@
       "size": 1
     }
   },
+  "uiAssets": [
+    {
+      "path": "ui/BackdropSection.tsx",
+      "sha256": "9583f75bc8db4d7bdb43471a0e567c62b93a0acede3d88c66ec5869516e6c37b",
+      "size": 6836
+    },
+    {
+      "path": "ui/SkinCard.tsx",
+      "sha256": "6ce19012d94937c02173b63b257e4e5f1aa61aae26051d58867f78b44441c932",
+      "size": 9673
+    },
+    {
+      "path": "ui/StudioModal.tsx",
+      "sha256": "c31ba9479a6468928376653fae1aeb1d29cdb38d145ec70ab68d37e671342f46",
+      "size": 13487
+    },
+    {
+      "path": "ui/SubDialogs.tsx",
+      "sha256": "36f35ccff8f03d284b18e5bdf9084d0a7226804a4bc67da069509970f225b18f",
+      "size": 5812
+    },
+    {
+      "path": "ui/i18n.ts",
+      "sha256": "852de2ce1d602b033212bf69c46907afca31f2f52b61c8edee1bc490dc5066cd",
+      "size": 6420
+    }
+  ],
   "capabilities": [
     {
       "name": "appearance.read",
@@ -36,7 +63,7 @@
     },
     {
       "name": "ui.publish",
-      "reason": "向侧栏底槽（sidebar_footer_item）与居中原生模态窗（modal）发布声明式界面文档"
+      "reason": "向侧栏底槽（sidebar_footer_item）发布声明式快捷浮层文档，并向居中 TSX 模态窗（modal）实时推送状态变更事件"
     },
     {
       "name": "ui.host_action",
@@ -61,6 +88,8 @@
       "id": "studio",
       "title": "换肤工坊",
       "icon": "palette",
+      "presentation": "tsx",
+      "entry": "ui/StudioModal.tsx",
       "order": 10
     }
   ],
@@ -74,7 +103,13 @@
         "properties": {
           "action": {
             "type": "string",
-            "enum": ["list", "apply", "save", "remove", "reset"]
+            "enum": [
+              "list",
+              "apply",
+              "save",
+              "remove",
+              "reset"
+            ]
           },
           "id": {
             "type": "string",
@@ -86,60 +121,156 @@
           },
           "base": {
             "type": "string",
-            "enum": ["light", "dark"]
+            "enum": [
+              "light",
+              "dark"
+            ]
           },
           "colors": {
             "type": "object",
             "properties": {
-              "bgRoot": { "type": "string", "description": "#RRGGBB hex color" },
-              "bgMain": { "type": "string", "description": "#RRGGBB hex color" },
-              "bgSidebar": { "type": "string", "description": "#RRGGBB hex color" },
-              "bgElevated": { "type": "string", "description": "#RRGGBB hex color" },
-              "bgHover": { "type": "string", "description": "#RRGGBB hex color" },
-              "bgActive": { "type": "string", "description": "#RRGGBB hex color" },
-              "textPrimary": { "type": "string", "description": "#RRGGBB hex color" },
-              "textSecondary": { "type": "string", "description": "#RRGGBB hex color" },
-              "textTertiary": { "type": "string", "description": "#RRGGBB hex color" },
-              "accent": { "type": "string", "description": "#RRGGBB hex color" },
-              "accentDim": { "type": "string", "description": "#RRGGBB hex color" },
-              "border": { "type": "string", "description": "#RRGGBB hex color" }
+              "bgRoot": {
+                "type": "string",
+                "description": "#RRGGBB hex color"
+              },
+              "bgMain": {
+                "type": "string",
+                "description": "#RRGGBB hex color"
+              },
+              "bgSidebar": {
+                "type": "string",
+                "description": "#RRGGBB hex color"
+              },
+              "bgElevated": {
+                "type": "string",
+                "description": "#RRGGBB hex color"
+              },
+              "bgHover": {
+                "type": "string",
+                "description": "#RRGGBB hex color"
+              },
+              "bgActive": {
+                "type": "string",
+                "description": "#RRGGBB hex color"
+              },
+              "textPrimary": {
+                "type": "string",
+                "description": "#RRGGBB hex color"
+              },
+              "textSecondary": {
+                "type": "string",
+                "description": "#RRGGBB hex color"
+              },
+              "textTertiary": {
+                "type": "string",
+                "description": "#RRGGBB hex color"
+              },
+              "accent": {
+                "type": "string",
+                "description": "#RRGGBB hex color"
+              },
+              "accentDim": {
+                "type": "string",
+                "description": "#RRGGBB hex color"
+              },
+              "border": {
+                "type": "string",
+                "description": "#RRGGBB hex color"
+              }
             },
             "required": [
-              "bgRoot", "bgMain", "bgSidebar", "bgElevated", "bgHover", "bgActive",
-              "textPrimary", "textSecondary", "textTertiary", "accent", "accentDim", "border"
+              "bgRoot",
+              "bgMain",
+              "bgSidebar",
+              "bgElevated",
+              "bgHover",
+              "bgActive",
+              "textPrimary",
+              "textSecondary",
+              "textTertiary",
+              "accent",
+              "accentDim",
+              "border"
             ],
             "additionalProperties": false
           },
           "tokens": {
             "type": "object",
             "description": "Optional fine-grained Plume SkinToken overrides applied on top of colors (excludes root-image).",
-            "additionalProperties": { "type": "string" }
+            "additionalProperties": {
+              "type": "string"
+            }
           },
           "backdrop": {
             "type": "object",
             "description": "Optional diagonal gradient behind the window frame and docked sidebar.",
             "properties": {
-              "from": { "type": "string", "description": "#RRGGBB hex color" },
-              "to": { "type": "string", "description": "#RRGGBB hex color" }
+              "from": {
+                "type": "string",
+                "description": "#RRGGBB hex color"
+              },
+              "to": {
+                "type": "string",
+                "description": "#RRGGBB hex color"
+              }
             },
-            "required": ["from", "to"],
+            "required": [
+              "from",
+              "to"
+            ],
             "additionalProperties": false
           },
           "markdown": {
             "type": "object",
             "description": "Optional recommended reading typography suggestion (applied only when user enables follow-skin).",
             "properties": {
-              "preset": { "type": "string", "enum": ["airy", "codex", "minimal", "compact"] },
-              "inlineStyle": { "type": "string", "enum": ["none", "tint", "pill", "outline"] },
-              "inlineTintPct": { "type": "integer", "minimum": 0, "maximum": 14 },
-              "codeStyle": { "type": "string", "enum": ["card", "floating", "borderless", "terminal"] },
-              "lineHeightPct": { "type": "integer", "minimum": 145, "maximum": 195 }
+              "preset": {
+                "type": "string",
+                "enum": [
+                  "airy",
+                  "codex",
+                  "minimal",
+                  "compact"
+                ]
+              },
+              "inlineStyle": {
+                "type": "string",
+                "enum": [
+                  "none",
+                  "tint",
+                  "pill",
+                  "outline"
+                ]
+              },
+              "inlineTintPct": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 14
+              },
+              "codeStyle": {
+                "type": "string",
+                "enum": [
+                  "card",
+                  "floating",
+                  "borderless",
+                  "terminal"
+                ]
+              },
+              "lineHeightPct": {
+                "type": "integer",
+                "minimum": 145,
+                "maximum": 195
+              }
             },
-            "required": ["preset"],
+            "required": [
+              "preset"
+            ],
             "additionalProperties": false
           }
         },
-        "required": ["action"],
+        "required": [
+          "action"
+        ],
         "additionalProperties": false
       }
     }

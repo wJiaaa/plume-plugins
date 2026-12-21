@@ -2,8 +2,11 @@ package plugin
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -168,6 +171,22 @@ func latestPublishedDoc(t *testing.T, h *plugintest.Harness, slotID string) (uis
 	return uischema.Document{}, 0, 0
 }
 
+func latestPublishedEvent(t *testing.T, h *plugintest.Harness, surfaceID, event string) StudioSnapshot {
+	t.Helper()
+	pubs := h.PublishedUIs()
+	for i := len(pubs) - 1; i >= 0; i-- {
+		if pubs[i].SurfaceID == surfaceID && pubs[i].Event == event {
+			var snap StudioSnapshot
+			if err := json.Unmarshal(pubs[i].Payload, &snap); err != nil {
+				t.Fatalf("unmarshal published %s payload failed: %v", event, err)
+			}
+			return snap
+		}
+	}
+	t.Fatalf("no published event %q found for surface %q (total=%d)", event, surfaceID, len(pubs))
+	return StudioSnapshot{}
+}
+
 func triggerUIAction(t *testing.T, h *plugintest.Harness, surfaceID, slotID string, ev uischema.ActionEvent) {
 	t.Helper()
 	rawEv, err := json.Marshal(ev)
@@ -184,24 +203,105 @@ func triggerUIAction(t *testing.T, h *plugintest.Harness, surfaceID, slotID stri
 	}
 }
 
-func TestManifestValidatesUnderV25Schema(t *testing.T) {
-	raw, err := os.ReadFile(filepath.Join("..", "..", "manifest.json"))
+func callStudioRPC(t *testing.T, h *plugintest.Harness, surfaceID, method string, args any) StudioSnapshot {
+	t.Helper()
+	rawArgs, err := json.Marshal(args)
+	if err != nil {
+		t.Fatalf("marshal rpc args (%s): %v", method, err)
+	}
+	resp, err := h.CallUIRPC(pluginapi.UIRPCRequest{
+		SurfaceID: surfaceID,
+		Method:    method,
+		Args:      rawArgs,
+	})
+	if err != nil {
+		t.Fatalf("CallUIRPC(%s) failed: %v", method, err)
+	}
+	var snap StudioSnapshot
+	if err := json.Unmarshal(resp.Result, &snap); err != nil {
+		t.Fatalf("unmarshal rpc result (%s): %v (raw=%s)", method, err, string(resp.Result))
+	}
+	return snap
+}
+
+func TestManifestStructureAndUIAssetsIntegrity(t *testing.T) {
+	rootDir := filepath.Join("..", "..")
+	raw, err := os.ReadFile(filepath.Join(rootDir, "manifest.json"))
 	if err != nil {
 		t.Fatalf("read manifest.json failed: %v", err)
 	}
-	m, err := pluginapi.ParseManifest(raw)
-	if err != nil {
-		t.Fatalf("ParseManifest failed: %v", err)
+	var m struct {
+		ManifestVersion int    `json:"manifestVersion"`
+		ID              string `json:"id"`
+		Version         string `json:"version"`
+		API             struct {
+			Major    int `json:"major"`
+			MinMinor int `json:"minMinor"`
+			MaxMinor int `json:"maxMinor"`
+		} `json:"api"`
+		UISlots []struct {
+			Kind         string `json:"kind"`
+			ID           string `json:"id"`
+			Presentation string `json:"presentation"`
+			Entry        string `json:"entry"`
+		} `json:"uiSlots"`
+		UIAssets []struct {
+			Path   string `json:"path"`
+			SHA256 string `json:"sha256"`
+			Size   int64  `json:"size"`
+		} `json:"uiAssets"`
 	}
-	if m.ID != PluginID || m.Version != PluginVersion {
-		t.Fatalf("manifest identity mismatch: got %s@%s, want %s@%s", m.ID, m.Version, PluginID, PluginVersion)
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatalf("unmarshal manifest.json failed: %v", err)
 	}
-	if m.API.MinMinor != 5 || m.API.MaxMinor != 5 {
+	if m.ManifestVersion != 2 || m.ID != PluginID || m.Version != PluginVersion {
+		t.Fatalf("manifest identity mismatch: got v%d %s@%s, want v2 %s@%s", m.ManifestVersion, m.ID, m.Version, PluginID, PluginVersion)
+	}
+	if m.API.Major != 2 || m.API.MinMinor != 5 || m.API.MaxMinor != 5 {
 		t.Fatalf("expected api 2.5..2.5, got %+v", m.API)
+	}
+
+	var foundFooter, foundTSXModal bool
+	for _, slot := range m.UISlots {
+		switch slot.ID {
+		case FooterSlotID:
+			if slot.Kind != "sidebar_footer_item" || slot.Presentation != "" || slot.Entry != "" {
+				t.Fatalf("footer slot must stay declarative light slot, got %+v", slot)
+			}
+			foundFooter = true
+		case ModalSlotID:
+			if slot.Kind != "modal" || slot.Presentation != "tsx" || slot.Entry != "ui/StudioModal.tsx" {
+				t.Fatalf("modal slot must declare presentation=tsx entry=ui/StudioModal.tsx, got %+v", slot)
+			}
+			foundTSXModal = true
+		}
+	}
+	if !foundFooter || !foundTSXModal {
+		t.Fatalf("missing expected slots: footer=%v modal=%v", foundFooter, foundTSXModal)
+	}
+
+	if len(m.UIAssets) == 0 {
+		t.Fatal("expected uiAssets declared for TSX modal")
+	}
+	assetMap := make(map[string]bool, len(m.UIAssets))
+	for _, a := range m.UIAssets {
+		assetMap[a.Path] = true
+		data, err := os.ReadFile(filepath.Join(rootDir, filepath.FromSlash(a.Path)))
+		if err != nil {
+			t.Fatalf("missing uiAsset %q on disk: %v", a.Path, err)
+		}
+		sum := sha256.Sum256(data)
+		gotSHA := hex.EncodeToString(sum[:])
+		if gotSHA != a.SHA256 || int64(len(data)) != a.Size {
+			t.Fatalf("uiAsset %q digest mismatch: manifest=(%s, %dB) disk=(%s, %dB)", a.Path, a.SHA256, a.Size, gotSHA, len(data))
+		}
+	}
+	if !assetMap["ui/StudioModal.tsx"] {
+		t.Fatal("ui/StudioModal.tsx missing from manifest uiAssets")
 	}
 }
 
-func TestSkinStudioEndToEndFooterModalBackdropToolAndCommand(t *testing.T) {
+func TestSkinStudioEndToEndFooterTSXModalRPCToolAndCommand(t *testing.T) {
 	t.Setenv(pluginapi.EnvPluginLocale, pluginapi.LocaleZhHans)
 	now := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
 	p, err := New(Options{Clock: func() time.Time { return now }})
@@ -221,7 +321,7 @@ func TestSkinStudioEndToEndFooterModalBackdropToolAndCommand(t *testing.T) {
 	footerSurf := "ext:" + PluginID + ":" + FooterSlotID
 	modalSurf := "ext:" + PluginID + ":" + ModalSlotID
 
-	// 1. 挂载侧栏底槽：严格校验 64 KiB 上限、12 预设 + 第三方静态皮肤均存在、DecodeDocument 往返合法。
+	// 1. 声明式侧栏底槽保持完全不变（64 KiB 上限、12 预设 + 外部静态皮肤、三态主题分段器）。
 	if err := h.MountUI(pluginapi.UIMountRequest{
 		SurfaceID: footerSurf, SlotID: FooterSlotID, Kind: pluginapi.UISlotSidebarFooter,
 	}); err != nil {
@@ -235,7 +335,7 @@ func TestSkinStudioEndToEndFooterModalBackdropToolAndCommand(t *testing.T) {
 		t.Fatalf("unexpected footer header: %+v", footerDoc.Footer)
 	}
 
-	// 2. 在底槽快捷浮层中点击应用「Clawd 深色」，然后切回系统深色（携带手势令牌）。
+	// 底槽点击应用 Clawd 深色并透传手势切换系统深色。
 	applyEv := uischema.ActionEvent{
 		DocumentID:   footerDoc.ID,
 		Slot:         uischema.SlotSidebarFooter,
@@ -250,105 +350,78 @@ func TestSkinStudioEndToEndFooterModalBackdropToolAndCommand(t *testing.T) {
 	triggerUIAction(t, h, footerSurf, FooterSlotID, applyEv)
 	footerDoc, footerRev, _ = latestPublishedDoc(t, h, FooterSlotID)
 	if got := footerDoc.Nodes[0].Value; got != "" {
-		t.Fatalf("activating custom skin must leave system theme segmented unselected (empty), got %v", got)
+		t.Fatalf("activating custom skin must leave system theme segmented unselected, got %v", got)
 	}
 
-	// 切换系统深色（必须透传 GestureToken）
-	sysEv := uischema.ActionEvent{
-		DocumentID:   footerDoc.ID,
-		Slot:         uischema.SlotSidebarFooter,
-		Revision:     footerRev,
-		ActionID:     actSystemTheme,
-		Values:       map[string]json.RawMessage{actSystemTheme: json.RawMessage(`"dark"`)},
-		GestureToken: "gt_sys_dark_02",
-	}
-	if err := uischema.ValidateAction(footerDoc, sysEv); err != nil {
-		t.Fatalf("ValidateAction sys_theme failed: %v", err)
-	}
-	triggerUIAction(t, h, footerSurf, FooterSlotID, sysEv)
-
-	// 3. 挂载居中模态窗：验证半透明暗幕、128 KiB 上限、壁纸 FileDrop 异步结果回传、滤镜与磨砂开关。
+	// 2. 挂载原生 TSX 模态窗：推首帧 studio.updated 事件并经 studio.* OnUIRPC 交互。
 	if err := h.MountUI(pluginapi.UIMountRequest{
-		SurfaceID: modalSurf, SlotID: ModalSlotID, Kind: pluginapi.UISlotModal,
+		SurfaceID: modalSurf, SlotID: ModalSlotID, Kind: pluginapi.UISlotModal, MountSeq: 1,
 	}); err != nil {
 		t.Fatalf("MountUI modal failed: %v", err)
 	}
-	modalDoc, modalRev, modalBytes := latestPublishedDoc(t, h, ModalSlotID)
-	if modalBytes > uischema.MaxModalDocumentBytes {
-		t.Fatalf("modal doc %d bytes exceeds 128 KiB cap", modalBytes)
-	}
-	if modalDoc.Modal == nil || modalDoc.Modal.BackdropStyle != "translucent" {
-		t.Fatalf("expected translucent modal backdrop, got %+v", modalDoc.Modal)
+	initSnap := latestPublishedEvent(t, h, modalSurf, StudioUpdatedEvent)
+	if len(initSnap.Skins) != 12 || initSnap.ActiveID != "dark-clawd" {
+		t.Fatalf("unexpected initial studio.updated snapshot: skins=%d active=%q", len(initSnap.Skins), initSnap.ActiveID)
 	}
 
-	dropEv := uischema.ActionEvent{
-		DocumentID: modalDoc.ID,
-		Slot:       uischema.SlotModal,
-		Revision:   modalRev,
-		ActionID:   actBackdropUpload,
-		Values: map[string]json.RawMessage{
-			uischema.FileDropFieldStatus:   json.RawMessage(`"ok"`),
-			uischema.FileDropFieldImageRef: json.RawMessage(`"chat-1700000001.png"`),
-			uischema.FileDropFieldFileName: json.RawMessage(`"bg.png"`),
-		},
-	}
-	if err := uischema.ValidateAction(modalDoc, dropEv); err != nil {
-		t.Fatalf("ValidateAction file drop failed: %v", err)
-	}
-	triggerUIAction(t, h, modalSurf, ModalSlotID, dropEv)
-	if fake.state.GlobalBackdrop == nil || fake.state.GlobalBackdrop.ImageRef != "chat-1700000001.png" {
-		t.Fatalf("expected global backdrop imageRef to be persisted, got %+v", fake.state.GlobalBackdrop)
+	// 切换系统深色（校验 GestureToken 透传）。
+	snap := callStudioRPC(t, h, modalSurf, "studio.setSystemTheme", map[string]any{
+		"themeSource":  "dark",
+		"surfaceId":    modalSurf,
+		"gestureToken": "gt_sys_dark_02",
+	})
+	if snap.ThemeSource != "dark" || snap.HasActiveSkin {
+		t.Fatalf("setSystemTheme failed: %+v", snap)
 	}
 
-	// 开启无偏色磨砂
-	modalDoc, modalRev, _ = latestPublishedDoc(t, h, ModalSlotID)
-	grainEv := uischema.ActionEvent{
-		DocumentID: modalDoc.ID,
-		Slot:       uischema.SlotModal,
-		Revision:   modalRev,
-		ActionID:   actGrainToggle,
-		Values: map[string]json.RawMessage{
-			actSystemTheme:      json.RawMessage(`"dark"`),
-			actBackdropFit:      json.RawMessage(`"cover"`),
-			actBackdropStrength: json.RawMessage(`"str_24"`),
-			actBackdropEffect:   json.RawMessage(`"none"`),
-			actBackdropOnNew:    json.RawMessage(`true`),
-			actBackdropInChat:   json.RawMessage(`true`),
-			actGrainToggle:      json.RawMessage(`true`),
-		},
-	}
-	if err := uischema.ValidateAction(modalDoc, grainEv); err != nil {
-		t.Fatalf("ValidateAction grain toggle failed: %v", err)
-	}
-	triggerUIAction(t, h, modalSurf, ModalSlotID, grainEv)
-	if fake.state.Grain != "grain" {
-		t.Fatalf("expected grain=\"grain\", got %q", fake.state.Grain)
+	// 连续壁纸透明度调节（从旧 5 档离散升级为 0.04..0.65 连续浮点）。
+	snap = callStudioRPC(t, h, modalSurf, "studio.setBackdrop", map[string]any{
+		"imageRef":     "chat-1700000001.png",
+		"opacity":      0.37,
+		"fit":          "tile",
+		"filter":       "dither",
+		"onNewChat":    true,
+		"inChat":       false,
+		"surfaceId":    modalSurf,
+		"gestureToken": "gt_bg_03",
+	})
+	if snap.Backdrop == nil || snap.Backdrop.ImageRef != "chat-1700000001.png" ||
+		math.Abs(snap.Backdrop.Opacity-0.37) > 0.001 || snap.Backdrop.Fit != "tile" ||
+		snap.Backdrop.Filter != "dither" || !snap.Backdrop.OnNewChat || snap.Backdrop.InChat {
+		t.Fatalf("unexpected continuous backdrop state: %+v", snap.Backdrop)
 	}
 
-	// 4. 选中第三方静态皮肤（验证依赖倒置，仅经 SelectStaticSkin 调宿主）。
-	modalDoc, modalRev, _ = latestPublishedDoc(t, h, ModalSlotID)
-	extEv := uischema.ActionEvent{
-		DocumentID:   modalDoc.ID,
-		Slot:         uischema.SlotModal,
-		Revision:     modalRev,
-		ActionID:     actStaticSkinPrefix + safeStaticKey("ext:com.thirdparty.theme:nord-dark"),
-		GestureToken: "gt_static_03",
-		Values: map[string]json.RawMessage{
-			actSystemTheme:      json.RawMessage(`"dark"`),
-			actBackdropFit:      json.RawMessage(`"cover"`),
-			actBackdropStrength: json.RawMessage(`"str_24"`),
-			actBackdropEffect:   json.RawMessage(`"none"`),
-			actBackdropOnNew:    json.RawMessage(`true`),
-			actBackdropInChat:   json.RawMessage(`true`),
-			actGrainToggle:      json.RawMessage(`true`),
-		},
-	}
-	triggerUIAction(t, h, modalSurf, ModalSlotID, extEv)
-	if fake.state.Source != "static" || fake.state.ActiveSkin == nil || fake.state.ActiveSkin.ID != "ext:com.thirdparty.theme:nord-dark" {
-		t.Fatalf("expected static skin active, got %+v", fake.state)
+	// 开启磨砂颗粒。
+	snap = callStudioRPC(t, h, modalSurf, "studio.setGrain", map[string]any{
+		"enabled":      true,
+		"surfaceId":    modalSurf,
+		"gestureToken": "gt_grain_04",
+	})
+	if !snap.Grain || fake.state.Grain != "grain" {
+		t.Fatalf("expected grain enabled, got snap=%v backend=%q", snap.Grain, fake.state.Grain)
 	}
 
-	// 5. 调用 AI 工具 skin_studio_theme：创建自定义皮肤并立刻应用，同时跨表面刷新已挂载的 footer 与 modal。
+	// 选中外部只读静态皮肤。
+	snap = callStudioRPC(t, h, modalSurf, "studio.selectStaticSkin", map[string]any{
+		"id":           "ext:com.thirdparty.theme:nord-dark",
+		"surfaceId":    modalSurf,
+		"gestureToken": "gt_static_05",
+	})
+	if snap.Source != "static" || snap.ActiveID != "ext:com.thirdparty.theme:nord-dark" {
+		t.Fatalf("selectStaticSkin failed: source=%q active=%q", snap.Source, snap.ActiveID)
+	}
+
+	// 复制皮肤 JSON 到剪贴板。
+	copyResp, err := h.CallUIRPC(pluginapi.UIRPCRequest{
+		SurfaceID: modalSurf,
+		Method:    "studio.copySkin",
+		Args:      json.RawMessage(`{"id":"dark-clawd"}`),
+	})
+	if err != nil || !strings.Contains(fake.copiedText, "Clawd") || !strings.Contains(string(copyResp.Result), `"ok":true`) {
+		t.Fatalf("copySkin failed: err=%v copied=%q res=%s", err, fake.copiedText, string(copyResp.Result))
+	}
+
+	// 3. 调用 AI 工具 skin_studio_theme：创建并应用 AI Ocean，须实时向已挂载的 footer 与 TSX modal 推送更新。
 	prevPubs := len(h.PublishedUIs())
 	toolRes, err := h.CallTool(ToolName, map[string]any{
 		"action": "apply",
@@ -365,20 +438,36 @@ func TestSkinStudioEndToEndFooterModalBackdropToolAndCommand(t *testing.T) {
 		t.Fatalf("skin_studio_theme apply failed: res=%+v err=%v", toolRes, err)
 	}
 	if len(h.PublishedUIs()) < prevPubs+2 {
-		t.Fatalf("AI tool mutation must refresh both mounted footer & modal surfaces (before=%d after=%d)", prevPubs, len(h.PublishedUIs()))
+		t.Fatalf("AI tool mutation must refresh both mounted footer & TSX modal (before=%d after=%d)", prevPubs, len(h.PublishedUIs()))
+	}
+	pushedSnap := latestPublishedEvent(t, h, modalSurf, StudioUpdatedEvent)
+	if len(pushedSnap.Skins) != 13 || pushedSnap.ActiveID == "" {
+		t.Fatalf("expected studio.updated push with AI Ocean active, got skins=%d active=%q", len(pushedSnap.Skins), pushedSnap.ActiveID)
 	}
 
-	// 6. 执行 /skin reset 斜杠命令。
-	cmdRes, err := h.ExecCommand(pluginapi.CommandExecRequest{Command: CommandName, Prefix: "/", Args: "reset"})
-	if err != nil || !cmdRes.Handled {
-		t.Fatalf("/skin reset failed: res=%+v err=%v", cmdRes, err)
+	// 删除刚才创建的自定义皮肤 AI Ocean。
+	customID := pushedSnap.ActiveID
+	snap = callStudioRPC(t, h, modalSurf, "studio.deleteSkin", map[string]any{
+		"id":           customID,
+		"surfaceId":    modalSurf,
+		"gestureToken": "gt_del_06",
+	})
+	if len(snap.Skins) != 12 || snap.HasActiveSkin {
+		t.Fatalf("deleteSkin failed: skins=%d hasActive=%v", len(snap.Skins), snap.HasActiveSkin)
 	}
-	if fake.state.Source != "none" || fake.state.ActiveSkin != nil {
-		t.Fatalf("/skin reset should clear active skin, got %+v", fake.state)
+
+	// 4. 执行 /skin dark-clawd 与 /skin reset 斜杠命令。
+	cmdRes, err := h.ExecCommand(pluginapi.CommandExecRequest{Command: CommandName, Prefix: "/", Args: "dark-clawd"})
+	if err != nil || !cmdRes.Handled || fake.state.ActiveSkin == nil || fake.state.ActiveSkin.ID != "dark-clawd" {
+		t.Fatalf("/skin dark-clawd failed: res=%+v err=%v state=%+v", cmdRes, err, fake.state)
+	}
+	cmdRes, err = h.ExecCommand(pluginapi.CommandExecRequest{Command: CommandName, Prefix: "/", Args: "reset"})
+	if err != nil || !cmdRes.Handled || fake.state.Source != "none" || fake.state.ActiveSkin != nil {
+		t.Fatalf("/skin reset failed: res=%+v err=%v state=%+v", cmdRes, err, fake.state)
 	}
 }
 
-func TestLargeSkinLibraryPaginationStaysUnderSizeCaps(t *testing.T) {
+func TestLargeSkinLibraryFooterCapAndUnlimitedTSXSnapshot(t *testing.T) {
 	lib := NewLibrary(nil)
 	sample := skin.BuiltinPresets()[0]
 	customs := make([]skin.StudioSkin, 300)
@@ -410,17 +499,9 @@ func TestLargeSkinLibraryPaginationStaysUnderSizeCaps(t *testing.T) {
 		t.Fatalf("footer doc decode failed: %v", err)
 	}
 
-	modalDoc := BuildModalDocument(msg, st, all, modalUIState{page: 0})
-	rawModal, err := json.Marshal(modalDoc)
-	if err != nil {
-		t.Fatalf("marshal modal failed: %v", err)
+	// TSX 模态窗快照不再受声明式 36 卡分页或 128 KiB JSON 文档上限约束，直接承载全部 312 套皮肤供前端即时搜索。
+	snap := BuildStudioSnapshot(pluginapi.LocaleZhHans, st, all)
+	if len(snap.Skins) != 312 {
+		t.Fatalf("expected all 312 skins in TSX snapshot without pagination cap, got %d", len(snap.Skins))
 	}
-	if len(rawModal) > uischema.MaxModalDocumentBytes {
-		t.Fatalf("modal doc with 312 skins exceeded 128 KiB cap: %d bytes", len(rawModal))
-	}
-	if _, err := uischema.DecodeDocument(rawModal); err != nil {
-		t.Fatalf("modal doc decode failed: %v", err)
-	}
-	t.Logf("312 skins payload sizes: footer=%d B (cap %d), modal=%d B (cap %d)",
-		len(rawFooter), uischema.MaxDocumentBytes, len(rawModal), uischema.MaxModalDocumentBytes)
 }
