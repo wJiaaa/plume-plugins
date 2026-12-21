@@ -37,7 +37,7 @@ func (t *TurnTranslator) handleTurnCompleted(rec map[string]any) error {
 func (t *TurnTranslator) handleReasoningSummaryPartAdded(rec map[string]any) error {
 	itemID := firstNonEmptyStr(asString(rec["itemId"]), t.currentReasoningItemID, "__default_reasoning__")
 	emitted := t.reasoningEmittedLen[itemID]
-	if emitted > 0 && !strings.HasSuffix(t.thinkingBuffer, "\n\n") {
+	if emitted > 0 && t.stepCurrentThinking != "" && !strings.HasSuffix(t.stepCurrentThinking, "\n\n") {
 		if err := t.emitThinking("\n\n"); err != nil {
 			return err
 		}
@@ -57,10 +57,17 @@ func (t *TurnTranslator) handleReasoningTextDelta(rec map[string]any) error {
 	if clean == "" {
 		return nil
 	}
+	t.advanceStepIfAfterTools()
+	if strings.TrimSpace(clean) != "" && t.hasAbandonedOpenDraft(itemID) {
+		if err := t.discardSupersededDrafts("reasoning", itemID); err != nil {
+			return err
+		}
+	}
 	if err := t.emitThinking(clean); err != nil {
 		return err
 	}
 	t.reasoningEmittedLen[itemID] += len(clean)
+	t.noteOpenReasoning(itemID)
 	return nil
 }
 
@@ -74,8 +81,29 @@ func (t *TurnTranslator) handleAgentMessageDelta(rec map[string]any) error {
 	if clean == "" {
 		return nil
 	}
+	t.advanceStepIfAfterTools()
+	isAsync := t.asyncAgentMessages[itemID]
 	prev := t.agentMessageEmitted[itemID]
-	if prev == "" && t.textBuffer != "" && !strings.HasSuffix(t.textBuffer, "\n\n") {
+	if !isAsync && prev == "" {
+		if strings.TrimSpace(clean) == "" && (t.hasOtherOpenAgentMessage(itemID) || t.hasAbandonedOpenDraft(itemID)) {
+			// 因为重试后可能仅吐出空白字符即断连，暂存前导空白直到首个非空白增量再判定替代。
+			if t.pendingAgentLeadingWS == nil {
+				t.pendingAgentLeadingWS = make(map[string]string)
+			}
+			t.pendingAgentLeadingWS[itemID] += clean
+			return nil
+		}
+		if strings.TrimSpace(clean) != "" {
+			if err := t.discardSupersededDrafts("agentMessage", itemID); err != nil {
+				return err
+			}
+			if ws := t.pendingAgentLeadingWS[itemID]; ws != "" {
+				clean = ws + clean
+				delete(t.pendingAgentLeadingWS, itemID)
+			}
+		}
+	}
+	if prev == "" && t.stepCurrentText != "" && !strings.HasSuffix(t.stepCurrentText, "\n\n") {
 		if err := t.emitText("\n\n"); err != nil {
 			return err
 		}
@@ -84,18 +112,42 @@ func (t *TurnTranslator) handleAgentMessageDelta(rec map[string]any) error {
 		return err
 	}
 	t.agentMessageEmitted[itemID] = prev + clean
+	if !isAsync {
+		t.noteOpenAgentMessage(itemID)
+	}
 	return nil
 }
 
 func (t *TurnTranslator) handleAgentMessageCompleted(itemID string, item map[string]any) error {
+	isAsync := isAsyncDeliveryItem(item) || t.asyncAgentMessages[itemID]
+	if isAsync {
+		t.noteAsyncAgentMessage(itemID)
+	}
 	fullText := SanitizeUTF8(extractAgentMessageText(item))
 	if fullText == "" {
+		delete(t.pendingAgentLeadingWS, itemID)
+		if !isAsync {
+			delete(t.openAgentMessages, itemID)
+		}
 		return nil
 	}
+	t.advanceStepIfAfterTools()
 	isFinalAnswer := strings.EqualFold(strings.TrimSpace(asString(item["phase"])), "final_answer")
 	emitted := t.agentMessageEmitted[itemID]
 	if emitted == "" && isFinalAnswer && t.lastFinalAnswerText != "" && t.lastFinalAnswerText == fullText {
+		delete(t.pendingAgentLeadingWS, itemID)
 		return nil
+	}
+	if !isAsync && emitted == "" {
+		if strings.TrimSpace(fullText) != "" {
+			if err := t.discardSupersededDrafts("agentMessage", itemID); err != nil {
+				return err
+			}
+			delete(t.pendingAgentLeadingWS, itemID)
+		} else if t.hasOtherOpenAgentMessage(itemID) || t.hasAbandonedOpenDraft(itemID) {
+			delete(t.pendingAgentLeadingWS, itemID)
+			return nil
+		}
 	}
 	var tail string
 	switch {
@@ -115,33 +167,42 @@ func (t *TurnTranslator) handleAgentMessageCompleted(itemID string, item map[str
 	if isFinalAnswer {
 		t.lastFinalAnswerText = fullText
 	}
-	if tail == "" {
-		return nil
-	}
-	if emitted == "" && t.textBuffer != "" && !strings.HasSuffix(t.textBuffer, "\n\n") {
-		if err := t.emitText("\n\n"); err != nil {
+	if tail != "" {
+		if emitted == "" && t.stepCurrentText != "" && !strings.HasSuffix(t.stepCurrentText, "\n\n") {
+			if err := t.emitText("\n\n"); err != nil {
+				return err
+			}
+		}
+		if err := t.emitText(tail); err != nil {
 			return err
 		}
+		t.agentMessageEmitted[itemID] = emitted + tail
 	}
-	if err := t.emitText(tail); err != nil {
-		return err
+	if isAsync {
+		t.appendCommittedAsyncText(fullText)
+	} else {
+		t.completeOpenAgentMessage(itemID)
 	}
-	t.agentMessageEmitted[itemID] = emitted + tail
 	return nil
 }
 
 func (t *TurnTranslator) handleReasoningCompleted(itemID string, item map[string]any) error {
-	if t.reasoningEmittedLen[itemID] > 0 {
-		return nil
+	t.advanceStepIfAfterTools()
+	if t.reasoningEmittedLen[itemID] == 0 {
+		fallback := SanitizeUTF8(extractReasoningFallbackText(item))
+		if fallback != "" {
+			if strings.TrimSpace(fallback) != "" && t.hasAbandonedOpenDraft(itemID) {
+				if err := t.discardSupersededDrafts("reasoning", itemID); err != nil {
+					return err
+				}
+			}
+			if err := t.emitThinking(fallback); err != nil {
+				return err
+			}
+			t.reasoningEmittedLen[itemID] = len(fallback)
+		}
 	}
-	fallback := SanitizeUTF8(extractReasoningFallbackText(item))
-	if fallback == "" {
-		return nil
-	}
-	if err := t.emitThinking(fallback); err != nil {
-		return err
-	}
-	t.reasoningEmittedLen[itemID] = len(fallback)
+	t.completeOpenReasoning(itemID)
 	return nil
 }
 
@@ -354,6 +415,7 @@ func (t *TurnTranslator) handleErrorNotification(rec map[string]any) error {
 		errPayload = toTurnError(rec)
 	}
 	if willRetry, _ := rec["willRetry"].(bool); willRetry {
+		t.markOpenDraftsAbandoned()
 		t.retryAttempt++
 		formatted := FormatCodexError(errPayload)
 		return t.emit(pluginapi.EngineTurnEvent{Kind: "retry", Text: formatted.Message, Attempt: t.retryAttempt})

@@ -49,22 +49,33 @@ type TurnTranslator struct {
 	Warnings         []string
 	notices          []NoticeEntry
 
-	expectedTurnID         string
-	textBuffer             string
-	thinkingBuffer         string
-	lastFinalAnswerText    string
-	agentMessageEmitted    map[string]string
-	reasoningEmittedLen    map[string]int
-	currentReasoningItemID string
-	toolStates             map[string]*toolCallState
-	fileWillWriteEmitted   map[string]bool
-	cachedFileChanges      map[string][]any
-	subagents              map[string]*codexSubagentState
-	subagentOrder          []string
-	planUpdateSeq          int
-	compactionSeq          int
-	guardianSeq            int
-	retryAttempt           int
+	expectedTurnID              string
+	textBuffer                  string
+	thinkingBuffer              string
+	turnCommittedTextPrefix     string
+	turnCommittedThinkingPrefix string
+	stepCommittedText           string
+	stepCommittedThinking       string
+	stepCurrentText             string
+	stepCurrentThinking         string
+	stepHasTools                bool
+	lastFinalAnswerText         string
+	agentMessageEmitted         map[string]string
+	reasoningEmittedLen         map[string]int
+	openAgentMessages           map[string]*openDraftState
+	openReasonings              map[string]*openDraftState
+	asyncAgentMessages          map[string]bool
+	pendingAgentLeadingWS       map[string]string
+	currentReasoningItemID      string
+	toolStates                  map[string]*toolCallState
+	fileWillWriteEmitted        map[string]bool
+	cachedFileChanges           map[string][]any
+	subagents                   map[string]*codexSubagentState
+	subagentOrder               []string
+	planUpdateSeq               int
+	compactionSeq               int
+	guardianSeq                 int
+	retryAttempt                int
 
 	hasTokenUsage     bool
 	inputTokens       int
@@ -78,16 +89,20 @@ type TurnTranslator struct {
 // New 创建单回合 Codex 通知流翻译状态机。
 func New(opts Options) *TurnTranslator {
 	return &TurnTranslator{
-		emitFn:               opts.Emit,
-		ignoredTurnIDs:       opts.IgnoredTurnIDs,
-		onWarningFn:          opts.OnWarning,
-		onModelReroutedFn:    opts.OnModelRerouted,
-		agentMessageEmitted:  make(map[string]string),
-		reasoningEmittedLen:  make(map[string]int),
-		toolStates:           make(map[string]*toolCallState),
-		fileWillWriteEmitted: make(map[string]bool),
-		cachedFileChanges:    make(map[string][]any),
-		subagents:            make(map[string]*codexSubagentState),
+		emitFn:                opts.Emit,
+		ignoredTurnIDs:        opts.IgnoredTurnIDs,
+		onWarningFn:           opts.OnWarning,
+		onModelReroutedFn:     opts.OnModelRerouted,
+		agentMessageEmitted:   make(map[string]string),
+		reasoningEmittedLen:   make(map[string]int),
+		openAgentMessages:     make(map[string]*openDraftState),
+		openReasonings:        make(map[string]*openDraftState),
+		asyncAgentMessages:    make(map[string]bool),
+		pendingAgentLeadingWS: make(map[string]string),
+		toolStates:            make(map[string]*toolCallState),
+		fileWillWriteEmitted:  make(map[string]bool),
+		cachedFileChanges:     make(map[string][]any),
+		subagents:             make(map[string]*codexSubagentState),
 	}
 }
 
@@ -187,6 +202,12 @@ func (t *TurnTranslator) HandleOversizedNotification(ev protocol.OversizedNotifi
 	}
 
 	if ev.Method == "item/completed" && ev.ItemID != "" {
+		switch ev.ItemType {
+		case "agentMessage":
+			t.completeOpenAgentMessage(ev.ItemID)
+		case "reasoning":
+			t.completeOpenReasoning(ev.ItemID)
+		}
 		st, ok := t.toolStates[ev.ItemID]
 		if !ok || !st.started || st.completed {
 			return nil
@@ -254,6 +275,7 @@ func (t *TurnTranslator) emitText(text string) error {
 		}
 	}
 	t.textBuffer += text
+	t.stepCurrentText += text
 	return nil
 }
 
@@ -267,5 +289,6 @@ func (t *TurnTranslator) emitThinking(text string) error {
 		}
 	}
 	t.thinkingBuffer += text
+	t.stepCurrentThinking += text
 	return nil
 }

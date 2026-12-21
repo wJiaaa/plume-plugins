@@ -303,3 +303,86 @@ func TestPR2ThreadFallbackPreservesMCPConfigBeforeApprovalsReviewer(t *testing.T
 		t.Fatalf("generic -32602 fallback must strip threadSource/approvalsReviewer BEFORE config (MCP), attempts=%+v", attempts)
 	}
 }
+
+func TestPR2ServerOverloadedMidStreamContinuationResetsPartialDraft(t *testing.T) {
+	sh := newStubSessionHost()
+	var (
+		mu      sync.Mutex
+		attempt int
+	)
+	sh.onRequest = func(method string, params map[string]any) (json.RawMessage, error) {
+		switch method {
+		case protocol.MethodThreadStart:
+			return json.RawMessage(`{"thread":{"id":"thr-ov-mid","model":"gpt-5-codex"}}`), nil
+		case protocol.MethodTurnStart:
+			tid, _ := params["threadId"].(string)
+			mu.Lock()
+			attempt++
+			cur := attempt
+			mu.Unlock()
+			if cur == 1 {
+				go func() {
+					sh.emitNotif(tid, "turn/started", map[string]any{"threadId": tid, "turn": map[string]any{"id": "ct-mid-1"}})
+					sh.emitNotif(tid, "item/agentMessage/delta", map[string]any{"threadId": tid, "turnId": "ct-mid-1", "itemId": "m-half", "delta": "半截输出"})
+					sh.emitNotif(tid, "turn/completed", map[string]any{
+						"threadId": tid,
+						"turn": map[string]any{
+							"id":     "ct-mid-1",
+							"status": "failed",
+							"error": map[string]any{
+								"message":        "server overloaded",
+								"codexErrorInfo": "serverOverloaded",
+							},
+						},
+					})
+				}()
+				return json.RawMessage(`{"turn":{"id":"ct-mid-1"}}`), nil
+			}
+			go func() {
+				sh.emitNotif(tid, "turn/started", map[string]any{"threadId": tid, "turn": map[string]any{"id": "ct-mid-2"}})
+				sh.emitNotif(tid, "item/agentMessage/delta", map[string]any{"threadId": tid, "turnId": "ct-mid-2", "itemId": "m-full", "delta": "完整恢复回复"})
+				sh.emitNotif(tid, "item/completed", map[string]any{
+					"threadId": tid,
+					"turnId":   "ct-mid-2",
+					"item":     map[string]any{"id": "m-full", "type": "agentMessage", "phase": "final_answer", "text": "完整恢复回复"},
+				})
+				sh.emitNotif(tid, "turn/completed", map[string]any{"threadId": tid, "turn": map[string]any{"id": "ct-mid-2", "status": "completed"}})
+			}()
+			return json.RawMessage(`{"turn":{"id":"ct-mid-2"}}`), nil
+		}
+		return json.RawMessage(`{}`), nil
+	}
+
+	disc := newTestDiscovery(&stubDiscoveryRuntime{found: true, path: "/usr/bin/codex", fp: "fp-mid", ver: "0.178.0"}, sh, nil)
+	coord := NewSessionCoordinator(SessionOptions{
+		Host:                   sh,
+		Discovery:              disc,
+		OverloadRetryBaseDelay: 5 * time.Millisecond,
+	})
+	run := &fakeTurnRun{
+		req: pluginapi.EngineTurnRequest{
+			TurnID:    "t-ov-mid",
+			SessionID: "s-ov-mid",
+			EngineID:  "codex",
+			ModelID:   "gpt-5-codex",
+			Text:      "solve task",
+			CWD:       "/repo",
+		},
+		store: newMemKV(),
+	}
+	res := coord.RunTurn(context.Background(), run)
+	if res.StopReason != "done" || res.Text != "完整恢复回复" {
+		t.Fatalf("expected clean recovered text without partial draft, got %+v", res)
+	}
+	run.mu.Lock()
+	defer run.mu.Unlock()
+	resets := 0
+	for _, ev := range run.evs {
+		if ev.Kind == "reset" {
+			resets++
+		}
+	}
+	if resets != 1 {
+		t.Fatalf("expected 1 reset event emitted on continuation recovery, got %d (%+v)", resets, run.evs)
+	}
+}

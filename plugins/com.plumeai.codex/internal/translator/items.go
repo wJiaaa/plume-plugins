@@ -8,7 +8,6 @@ import (
 )
 
 var ignoredItemTypes = map[string]bool{
-	"userMessage":       true,
 	"hookPrompt":        true,
 	"enteredReviewMode": true,
 	"exitedReviewMode":  true,
@@ -26,7 +25,12 @@ func (t *TurnTranslator) handleItemLifecycle(phase string, rec map[string]any) e
 	itemID := firstNonEmptyStr(asString(item["id"]), asString(rec["itemId"]), itemType+"_unknown")
 
 	switch itemType {
+	case "userMessage":
+		t.sealStepOnUserMessage()
 	case "agentMessage":
+		if isAsyncDeliveryItem(item) {
+			t.noteAsyncAgentMessage(itemID)
+		}
 		if phase == "completed" {
 			return t.handleAgentMessageCompleted(itemID, item)
 		}
@@ -321,6 +325,7 @@ func (t *TurnTranslator) ensureToolStarted(toolCallID, toolName string, toolInpu
 	if st, ok := t.toolStates[toolCallID]; ok && st.started {
 		return nil
 	}
+	t.markStepHasTools()
 	safeInput := sanitizeToolInput(toolInput)
 	t.toolStates[toolCallID] = &toolCallState{
 		toolCallID: toolCallID,
@@ -366,6 +371,7 @@ func (t *TurnTranslator) finishToolWithDiff(toolCallID, toolName, toolOutput str
 			completed:  true,
 		}
 	}
+	t.markStepHasTools()
 	bounded := truncateJSONSafeUTF8(SanitizeUTF8(toolOutput), maxEventTextBytes, toolOutputTruncSuffix, maxResultJSONBytes)
 	ev := pluginapi.EngineTurnEvent{
 		Kind:       "tool_done",

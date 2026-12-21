@@ -24,8 +24,10 @@ func (t *TurnTranslator) Notices() []NoticeEntry {
 	return append([]NoticeEntry(nil), t.notices...)
 }
 
-// ResetForContinuation 在 serverOverloaded 自动空输入续跑前重置回合终态并屏蔽上一失败回合 ID。
+// ResetForContinuation 在 serverOverloaded 自动空输入续跑前重置回合终态、屏蔽上一失败回合 ID，
+// 并将已吐出的未闭合草稿标为待替换态以便续跑成功产出新内容时清理残文。
 func (t *TurnTranslator) ResetForContinuation(prevTurnID string) {
+	t.markOpenDraftsAbandoned()
 	t.IsCompleted = false
 	t.CompletionStatus = ""
 	t.CompletionError = nil
