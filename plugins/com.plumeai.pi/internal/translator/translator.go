@@ -33,10 +33,15 @@ type Translator struct {
 	settledAborted bool
 	lastError      string
 
-	textBuf     strings.Builder
-	thinkingBuf strings.Builder
-	msgSawText  bool
-	msgSawThink bool
+	textBuf           strings.Builder
+	thinkingBuf       strings.Builder
+	stepTextStart     int
+	stepThinkStart    int
+	stepHasTools      bool
+	pendingRetryReset bool
+	pendingRetryWS    strings.Builder
+	msgSawText        bool
+	msgSawThink       bool
 
 	activeToolByIdx map[int]string
 	lastPartialByID map[string]string
@@ -71,6 +76,7 @@ func (t *Translator) HandleEvent(ev protocol.RawEvent) error {
 	case protocol.EventTurnStart:
 		t.turnCount++
 		if t.turnCount > 1 {
+			t.advanceStepBoundary()
 			return t.send(pluginapi.EngineTurnEvent{Kind: "step_start"})
 		}
 		return nil
@@ -149,17 +155,26 @@ func (t *Translator) handleMessageUpdate(raw json.RawMessage) error {
 	switch msg.Inner.Type {
 	case "text_delta":
 		if msg.Inner.Delta != "" {
+			delta, deferred, err := t.consumePendingRetryReset("text", msg.Inner.Delta)
+			if err != nil || deferred {
+				return err
+			}
 			t.msgSawText = true
-			t.textBuf.WriteString(msg.Inner.Delta)
-			return t.emitChunkedText("text", msg.Inner.Delta)
+			t.textBuf.WriteString(delta)
+			return t.emitChunkedText("text", delta)
 		}
 	case "thinking_delta":
 		if msg.Inner.Delta != "" {
+			delta, deferred, err := t.consumePendingRetryReset("thinking", msg.Inner.Delta)
+			if err != nil || deferred {
+				return err
+			}
 			t.msgSawThink = true
-			t.thinkingBuf.WriteString(msg.Inner.Delta)
-			return t.emitChunkedText("thinking", msg.Inner.Delta)
+			t.thinkingBuf.WriteString(delta)
+			return t.emitChunkedText("thinking", delta)
 		}
 	case "toolcall_start":
+		t.markStepToolActivity()
 		id := strings.TrimSpace(msg.Inner.ID)
 		name := strings.TrimSpace(msg.Inner.ToolName)
 		if id != "" {
@@ -225,12 +240,16 @@ func (t *Translator) handleMessageEnd(raw json.RawMessage) error {
 	if !t.msgSawText || !t.msgSawThink {
 		text, thinking := extractAssistantContent(payload.Message.Content)
 		if !t.msgSawThink && thinking != "" {
-			t.thinkingBuf.WriteString(thinking)
-			_ = t.emitChunkedText("thinking", thinking)
+			if delta, deferred, err := t.consumePendingRetryReset("thinking", thinking); err == nil && !deferred {
+				t.thinkingBuf.WriteString(delta)
+				_ = t.emitChunkedText("thinking", delta)
+			}
 		}
 		if !t.msgSawText && text != "" {
-			t.textBuf.WriteString(text)
-			_ = t.emitChunkedText("text", text)
+			if delta, deferred, err := t.consumePendingRetryReset("text", text); err == nil && !deferred {
+				t.textBuf.WriteString(delta)
+				_ = t.emitChunkedText("text", delta)
+			}
 		}
 	}
 
@@ -245,6 +264,7 @@ func (t *Translator) handleMessageEnd(raw json.RawMessage) error {
 }
 
 func (t *Translator) handleToolStart(raw json.RawMessage) error {
+	t.markStepToolActivity()
 	var payload struct {
 		ToolCallID string          `json:"toolCallId"`
 		ToolName   string          `json:"toolName"`
@@ -321,39 +341,6 @@ func (t *Translator) handleToolEnd(raw json.RawMessage) error {
 		ToolOutput: clampUTF8(output, maxToolOutputBytes),
 		IsError:    payload.IsError,
 	})
-}
-
-func (t *Translator) handleAutoRetryStart(raw json.RawMessage) error {
-	var payload struct {
-		Attempt      int    `json:"attempt"`
-		MaxAttempts  int    `json:"maxAttempts"`
-		DelayMs      int    `json:"delayMs"`
-		ErrorMessage string `json:"errorMessage"`
-	}
-	if err := json.Unmarshal(raw, &payload); err != nil {
-		return nil
-	}
-	return t.send(pluginapi.EngineTurnEvent{
-		Kind:         "retry",
-		Text:         FormatErrorText(payload.ErrorMessage),
-		Attempt:      max(0, payload.Attempt),
-		MaxAttempts:  max(0, payload.MaxAttempts),
-		RetryAfterMs: max(0, payload.DelayMs),
-	})
-}
-
-func (t *Translator) handleAutoRetryEnd(raw json.RawMessage) error {
-	var payload struct {
-		Success    bool   `json:"success"`
-		FinalError string `json:"finalError"`
-	}
-	if err := json.Unmarshal(raw, &payload); err != nil {
-		return nil
-	}
-	if !payload.Success && strings.TrimSpace(payload.FinalError) != "" {
-		t.lastError = strings.TrimSpace(payload.FinalError)
-	}
-	return nil
 }
 
 func (t *Translator) handleCompactionEnd(raw json.RawMessage) error {

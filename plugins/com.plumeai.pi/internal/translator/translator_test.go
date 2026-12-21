@@ -135,3 +135,86 @@ func TestTranslatorThirdPartyUnknownToolPassthrough(t *testing.T) {
 		t.Fatalf("unexpected tool_done: %+v", emitted[2])
 	}
 }
+
+func TestTranslatorAutoRetryLazyResetAndExhaustedPreservation(t *testing.T) {
+	feedAll := func(t *testing.T, tr *Translator, raws []string) {
+		t.Helper()
+		for _, raw := range raws {
+			var hdr struct {
+				Type string `json:"type"`
+			}
+			if err := json.Unmarshal([]byte(raw), &hdr); err != nil {
+				t.Fatalf("unmarshal %s: %v", raw, err)
+			}
+			if err := tr.HandleEvent(protocol.RawEvent{Type: hdr.Type, Raw: json.RawMessage(raw)}); err != nil {
+				t.Fatalf("HandleEvent(%s): %v", hdr.Type, err)
+			}
+		}
+	}
+
+	t.Run("mid_stream_auto_retry_resets_partial_output_lazily", func(t *testing.T) {
+		var emitted []pluginapi.EngineTurnEvent
+		tr := New(Options{Emit: func(ev pluginapi.EngineTurnEvent) error {
+			emitted = append(emitted, ev)
+			return nil
+		}})
+		feedAll(t, tr, []string{
+			`{"type":"turn_start"}`,
+			`{"type":"message_start","message":{"role":"assistant"}}`,
+			`{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","contentIndex":0,"delta":"old think"}}`,
+			`{"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":1,"delta":"half reply"}}`,
+			`{"type":"message_end","message":{"role":"assistant","stopReason":"error","errorMessage":"stream dropped"}}`,
+			`{"type":"auto_retry_start","attempt":1,"maxAttempts":3,"delayMs":500,"errorMessage":"stream dropped"}`,
+		})
+		for _, ev := range emitted {
+			if ev.Kind == "reset" {
+				t.Fatalf("reset must not fire before next attempt outputs content: %+v", emitted)
+			}
+		}
+		feedAll(t, tr, []string{
+			`{"type":"message_start","message":{"role":"assistant"}}`,
+			`{"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":"full recovered reply"}}`,
+			`{"type":"message_end","message":{"role":"assistant","stopReason":"stop"}}`,
+			`{"type":"auto_retry_end","success":true}`,
+			`{"type":"agent_settled","aborted":false}`,
+		})
+		res := tr.Finalize(false, "")
+		if res.StopReason != "done" || res.Text != "full recovered reply" || res.Thinking != "" {
+			t.Fatalf("expected only recovered reply after reset, got %+v", res)
+		}
+		resets := 0
+		for _, ev := range emitted {
+			if ev.Kind == "reset" {
+				resets++
+			}
+		}
+		if resets != 1 {
+			t.Fatalf("expected 1 reset event, got %d (%+v)", resets, emitted)
+		}
+	})
+
+	t.Run("exhausted_auto_retry_preserves_partial_output", func(t *testing.T) {
+		var emitted []pluginapi.EngineTurnEvent
+		tr := New(Options{Emit: func(ev pluginapi.EngineTurnEvent) error {
+			emitted = append(emitted, ev)
+			return nil
+		}})
+		feedAll(t, tr, []string{
+			`{"type":"turn_start"}`,
+			`{"type":"message_start","message":{"role":"assistant"}}`,
+			`{"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":"partial kept"}}`,
+			`{"type":"message_end","message":{"role":"assistant","stopReason":"error","errorMessage":"stream dropped"}}`,
+			`{"type":"auto_retry_start","attempt":1,"maxAttempts":1,"delayMs":500,"errorMessage":"stream dropped"}`,
+			`{"type":"auto_retry_end","success":false,"finalError":"stream dropped"}`,
+			`{"type":"agent_settled","aborted":false}`,
+		})
+		for _, ev := range emitted {
+			if ev.Kind == "reset" {
+				t.Fatalf("exhausted retry must not emit reset: %+v", emitted)
+			}
+		}
+		if res := tr.Finalize(false, ""); res.Text != "partial kept" {
+			t.Fatalf("expected partial text preserved, got %+v", res)
+		}
+	})
+}
