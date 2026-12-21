@@ -31,7 +31,7 @@ import { SubDialogs, type SubDialogKind } from "./SubDialogs"
 
 const emptySnapshot: StudioSnapshot = {
   locale: "zh-Hans",
-  themeSource: "system",
+  themeSource: "",
   resolvedDark: false,
   source: "none",
   activeId: "",
@@ -180,10 +180,11 @@ export default function StudioModal() {
   }
 
   const systemThemeIdx = createMemo(() => {
+    if (!loaded()) return -1
     const cur = snap()
     if (cur.hasActiveSkin) return -1
     const idx = themeByIdx.indexOf(cur.themeSource as (typeof themeByIdx)[number])
-    return idx >= 0 ? idx : 0
+    return idx >= 0 ? idx : -1
   })
 
   const galleryRows = createMemo<GalleryEntry[][]>(() => {

@@ -1,5 +1,5 @@
-import { Box, Column, Row, Text, TextInput, Spacer, Show } from "mygo/ui"
-import { PlumeCard, PlumeButton, PlumeCallout } from "mygo/go"
+import { Box, Column, Row, Text, Spacer, Show } from "mygo/ui"
+import { PlumeCard, PlumeButton, PlumeCallout, PlumeTextField } from "mygo/go"
 import type { StudioCopy, StudioSkinCardData } from "./i18n"
 
 export type SubDialogKind = "none" | "save" | "import" | "delete"
@@ -50,12 +50,17 @@ export function SubDialogs(props: {
               <Text style={{ fontSize: 12, color: "textMuted" }}>
                 {() => props.copy().saveDesc}
               </Text>
-              <TextInput
+              <PlumeTextField
+                key="studio-save-name"
                 value={() => props.saveName()}
                 onChange={(v: string) => props.setSaveName(v)}
-                placeholder="输入名称 / Enter a name (max 80 chars)"
-                label="Skin name"
-                style={{ width: "fill" }}
+                placeholder={() => props.copy().saveNamePlaceholder}
+                label={() => props.copy().saveNameLabel}
+                maxLength={80}
+                focusAccent
+                autoFocus
+                invalid={() => props.errMsg() !== ""}
+                disabled={() => props.busy()}
                 onSubmit={() => props.onConfirmSave()}
               />
               <Show when={props.errMsg() !== ""}>
@@ -90,13 +95,20 @@ export function SubDialogs(props: {
               <Text style={{ fontSize: 12, color: "textMuted" }}>
                 {() => props.copy().importDesc}
               </Text>
-              <TextInput
+              <PlumeTextField
+                key="studio-import-json"
                 value={() => props.importText()}
                 onChange={(v: string) => props.setImportText(v)}
                 multiline
-                placeholder="粘贴皮肤 JSON / Paste skin JSON (name, base, colors)…"
-                label="Skin JSON"
-                style={{ width: "fill", height: 148 }}
+                minLines={6}
+                maxLines={10}
+                height={148}
+                placeholder={() => props.copy().importPlaceholder}
+                label={() => props.copy().importTitle}
+                focusAccent
+                autoFocus
+                invalid={() => props.errMsg() !== ""}
+                disabled={() => props.busy()}
               />
               <Show when={props.errMsg() !== ""}>
                 <PlumeCallout tone="danger" text={() => props.errMsg()} />

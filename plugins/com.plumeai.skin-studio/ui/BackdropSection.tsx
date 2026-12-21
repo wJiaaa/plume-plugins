@@ -1,10 +1,11 @@
-import { Column, Row, Text, Spacer, Show, Slider, createSignal } from "mygo/ui"
+import { Column, Row, Text, Spacer, Show, createSignal } from "mygo/ui"
 import {
   PlumeCard,
   PlumeButton,
   PlumeCallout,
   PlumeSwitch,
   PlumeSegmented,
+  PlumeSlider,
   PlumeImageRef,
   PlumeFileDrop,
 } from "mygo/go"
@@ -25,7 +26,6 @@ export function BackdropSection(props: {
   onToggleGrain: (enabled: boolean) => void
 }) {
   const [sliderDraft, setSliderDraft] = createSignal<number | null>(null)
-  let opacityTimer: any = null
 
   const effectiveOpacityPct = () => {
     const draft = sliderDraft()
@@ -36,15 +36,14 @@ export function BackdropSection(props: {
 
   const fitIdx = () => (props.backdrop()?.fit === "tile" ? 1 : 0)
 
-  const handleOpacitySlide = (val: number) => {
+  const handleOpacityPreview = (val: number) => {
+    setSliderDraft(Math.max(5, Math.min(65, Math.round(val))))
+  }
+
+  const handleOpacityCommit = (val: number) => {
     const clamped = Math.max(5, Math.min(65, Math.round(val)))
-    setSliderDraft(clamped)
-    if (opacityTimer) clearTimeout(opacityTimer)
-    opacityTimer = setTimeout(() => {
-      opacityTimer = null
-      setSliderDraft(null)
-      props.onUpdateBackdrop({ opacity: clamped / 100 })
-    }, 90)
+    setSliderDraft(null)
+    props.onUpdateBackdrop({ opacity: clamped / 100 })
   }
 
   return (
@@ -129,12 +128,17 @@ export function BackdropSection(props: {
               <Text style={{ fontSize: 11.5, color: "textMuted" }}>
                 {() => props.copy().backdropOpacity}
               </Text>
-              <Slider
+              <PlumeSlider
+                key="studio-bg-opacity"
+                label={() => props.copy().backdropOpacity}
                 value={effectiveOpacityPct}
                 min={5}
                 max={65}
-                style={{ grow: 1, minWidth: 96, cursor: props.cursor() }}
-                onChange={handleOpacitySlide}
+                step={1}
+                disabled={() => props.busy()}
+                style={{ grow: 1, minWidth: 96 }}
+                onPreview={handleOpacityPreview}
+                onCommit={handleOpacityCommit}
               />
               <Text style={{ fontSize: 11.5, fontWeight: "medium", width: 34 }}>
                 {() => `${effectiveOpacityPct()}%`}

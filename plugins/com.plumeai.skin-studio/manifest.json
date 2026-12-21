@@ -20,8 +20,8 @@
   "uiAssets": [
     {
       "path": "ui/BackdropSection.tsx",
-      "sha256": "9583f75bc8db4d7bdb43471a0e567c62b93a0acede3d88c66ec5869516e6c37b",
-      "size": 6836
+      "sha256": "4b46671170b94872f275365ce66240123188e5104a07c0a758f80244e1a4dba3",
+      "size": 6976
     },
     {
       "path": "ui/SkinCard.tsx",
@@ -30,13 +30,13 @@
     },
     {
       "path": "ui/StudioModal.tsx",
-      "sha256": "c31ba9479a6468928376653fae1aeb1d29cdb38d145ec70ab68d37e671342f46",
-      "size": 13487
+      "sha256": "641603df23f6d54a2624eff5fc7a9fda801b49ec3b349ff04e5542da7df6c135",
+      "size": 13511
     },
     {
       "path": "ui/SubDialogs.tsx",
-      "sha256": "36f35ccff8f03d284b18e5bdf9084d0a7226804a4bc67da069509970f225b18f",
-      "size": 5812
+      "sha256": "2a200f94582621fd8a61ee7a6c4b3ec0bd2ad64af14062e6c49e0c0d7afa5e92",
+      "size": 6254
     },
     {
       "path": "ui/i18n.ts",
