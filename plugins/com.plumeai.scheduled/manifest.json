@@ -1,0 +1,111 @@
+{
+  "manifestVersion": 2,
+  "id": "com.plumeai.scheduled",
+  "version": "0.1.0",
+  "displayName": "定时任务",
+  "description": "定时自动发起新会话执行提示词，支持每日固定时刻与间隔分钟调度、启动补跑一次、失败提醒与原生声明式管理页。",
+  "category": "workflow",
+  "icon": "clock",
+  "api": {
+    "major": 2,
+    "minMinor": 8,
+    "maxMinor": 8
+  },
+  "runtime": "native-bin",
+  "artifacts": {
+    "darwin-arm64": {
+      "path": "bin/darwin-arm64/plugin",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "size": 1
+    }
+  },
+  "activation": {
+    "mode": "onDemand"
+  },
+  "capabilities": [
+    {
+      "name": "store.read",
+      "reason": "读取插件私有持久化存储中的定时任务配置与运行记录"
+    },
+    {
+      "name": "store.write",
+      "reason": "保存定时任务的新建、编辑、启停、删除与执行状态更新"
+    },
+    {
+      "name": "alarms.manage",
+      "reason": "向宿主通用闹钟注册定时唤醒（支持休眠/重启后补跑一次），平时保持按需零常驻"
+    },
+    {
+      "name": "ui.notifications",
+      "reason": "将未查看的定时任务失败提醒推送到宿主顶栏通知中心并响应点击跳转"
+    },
+    {
+      "name": "sessions.read",
+      "reason": "新建任务时读取当前工作区与模型，并查询最近执行会话的实时运行或审批状态"
+    },
+    {
+      "name": "sessions.write",
+      "reason": "到点或手动立即运行时创建归属会话并自动发送提示词，发轮失败时回滚空会话"
+    },
+    {
+      "name": "ui.publish",
+      "reason": "发布定时任务声明式独立管理页、输入框上方失败提醒横幅与插件设置概览"
+    },
+    {
+      "name": "ui.host_action",
+      "reason": "更新活动栏未读失败角标、打开管理页或上次执行会话并弹出轻量提示"
+    }
+  ],
+  "events": [
+    "alarm.fired",
+    "notification.clicked",
+    "turn.finished",
+    "session.opened",
+    "session.deleted"
+  ],
+  "commands": [
+    {
+      "name": "scheduled",
+      "prefix": "/",
+      "title": "定时任务",
+      "description": "打开定时任务独立管理页"
+    },
+    {
+      "name": "scheduled-check",
+      "prefix": "/",
+      "title": "立即检查定时任务",
+      "description": "对账并刷新全部定时任务状态与到期唤醒"
+    }
+  ],
+  "uiSlots": [
+    {
+      "kind": "page",
+      "id": "scheduled",
+      "presentation": "declarative",
+      "title": "定时任务",
+      "description": "定时自动化任务与执行记录",
+      "icon": "clock",
+      "locales": {
+        "en": {
+          "title": "Scheduled",
+          "description": "Scheduled automation and run history"
+        }
+      },
+      "order": 20
+    },
+    {
+      "kind": "native_settings",
+      "id": "settings",
+      "title": "定时任务",
+      "icon": "clock",
+      "order": 20
+    },
+    {
+      "kind": "composer_above",
+      "id": "alert",
+      "title": "定时任务状态",
+      "icon": "clock",
+      "order": 20
+    }
+  ]
+}

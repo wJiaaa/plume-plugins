@@ -209,6 +209,25 @@
       "license": "MIT"
     },
     {
+      "id": "com.plumeai.scheduled",
+      "kind": "plugin",
+      "source": "./plugins/com.plumeai.scheduled",
+      "author": "Plume",
+      "category": "工具",
+      "keywords": [
+        "scheduled",
+        "cron",
+        "timer",
+        "alarm",
+        "automation",
+        "定时任务",
+        "定时",
+        "自动执行"
+      ],
+      "homepage": "https://github.com/wJiaaa/plume-plugins/tree/main/plugins/com.plumeai.scheduled",
+      "license": "MIT"
+    },
+    {
       "id": "arxiv",
       "kind": "connector",
       "source": "./connectors/arxiv"
