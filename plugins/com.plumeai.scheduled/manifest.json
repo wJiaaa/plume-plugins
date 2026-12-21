@@ -1,9 +1,9 @@
 {
   "manifestVersion": 2,
   "id": "com.plumeai.scheduled",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "displayName": "定时任务",
-  "description": "定时自动发起新会话执行提示词，支持每日固定时刻与间隔分钟调度、启动补跑一次、失败提醒与原生声明式管理页。",
+  "description": "定时自动发起新会话执行提示词，支持每日固定时刻与间隔分钟调度、启动补跑一次、失败提醒与原生 TSX 独立管理页。",
   "category": "workflow",
   "icon": "clock",
   "api": {
@@ -49,7 +49,7 @@
     },
     {
       "name": "ui.publish",
-      "reason": "发布定时任务声明式独立管理页、输入框上方失败提醒横幅与插件设置概览"
+      "reason": "向定时任务原生 TSX 独立管理页实时推送状态快照，并发布输入框上方失败提醒横幅与插件设置概览"
     },
     {
       "name": "ui.host_action",
@@ -81,7 +81,8 @@
     {
       "kind": "page",
       "id": "scheduled",
-      "presentation": "declarative",
+      "presentation": "tsx",
+      "entry": "ui/ScheduledPage.tsx",
       "title": "定时任务",
       "description": "定时自动化任务与执行记录",
       "icon": "clock",
@@ -106,6 +107,28 @@
       "title": "定时任务状态",
       "icon": "clock",
       "order": 20
+    }
+  ],
+  "uiAssets": [
+    {
+      "path": "ui/DeleteDialog.tsx",
+      "sha256": "bfbe30f6518a08ba119f3f07ade7e2735644602184fc769d026e23f6aaf27dbf",
+      "size": 1329
+    },
+    {
+      "path": "ui/ScheduledPage.tsx",
+      "sha256": "f2dc3c64547dbe1994bb0001bf809f5084302f4c4e40690c21e2497d089376dc",
+      "size": 8926
+    },
+    {
+      "path": "ui/TaskCard.tsx",
+      "sha256": "d5f54492e354f0454262b4cb333f0a472de7714271683204e017dba9e3173aa5",
+      "size": 10483
+    },
+    {
+      "path": "ui/i18n.ts",
+      "sha256": "66b1faff9979926c7d9951d9ef805ec22fe307a7468ccc5cf3af8a2dc943c716",
+      "size": 4934
     }
   ]
 }

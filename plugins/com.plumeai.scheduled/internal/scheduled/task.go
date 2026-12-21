@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"sort"
 	"strconv"
 	"strings"
@@ -20,8 +21,8 @@ const (
 	// PluginID 是定时任务官方市场插件的规范标识。
 	PluginID = "com.plumeai.scheduled"
 	// DefaultVersion 是默认插件版本号。
-	DefaultVersion = "0.1.0"
-	// RailPageID 是定时任务声明式独立页槽位 ID。
+	DefaultVersion = "0.2.0"
+	// RailPageID 是定时任务独立管理页槽位 ID。
 	RailPageID = "scheduled"
 	// SettingsSlotID 是定时任务插件设置概览槽位 ID。
 	SettingsSlotID = "settings"
@@ -84,6 +85,21 @@ func alarmIDForTask(taskID string) string {
 
 func notifIDForTask(taskID string) string {
 	return "fail_" + taskIDToken(taskID)
+}
+
+func taskIDToken(taskID string) string {
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(taskID))
+	return fmt.Sprintf("t%016x", h.Sum64())
+}
+
+func findTaskInSlice(tasks []Task, id string) (Task, bool) {
+	for _, item := range tasks {
+		if item.ID == id {
+			return item, true
+		}
+	}
+	return Task{}, false
 }
 
 func validateTask(t *Task) error {

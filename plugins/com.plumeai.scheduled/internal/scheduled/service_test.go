@@ -1,9 +1,12 @@
 // service_test.go 使用 plugintest 端到端验证 com.plumeai.scheduled 纯通用原语链路：
-// store 持久化、alarms.manage 同步与触发、sessions.read/write 创建归属会话与失败回滚、ui.notifications 通知同步及声明式独立页交互。
+// store 持久化、alarms.manage 同步与触发、sessions.read/write 创建归属会话与失败回滚、ui.notifications 通知同步、
+// 原生 TSX 独立页 UI RPC / scheduled.updated 实时推送以及清单 uiAssets 完整性校验。
 package scheduled
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"os"
@@ -18,7 +21,7 @@ import (
 	"github.com/wJiaaa/plume/pkg/uischema"
 )
 
-func TestScheduledPluginGenericPrimitivesLifecycle(t *testing.T) {
+func TestScheduledPluginTSXRPCAndLifecycle(t *testing.T) {
 	baseNow := time.Date(2026, 6, 10, 8, 30, 0, 0, time.Local)
 	svc, err := New(Options{Clock: func() time.Time { return baseNow }})
 	if err != nil {
@@ -30,6 +33,7 @@ func TestScheduledPluginGenericPrimitivesLifecycle(t *testing.T) {
 	alarms := map[string]pluginapi.AlarmRecord{}
 	notifs := map[string]pluginapi.NotificationSpec{}
 	sessions := map[string]map[string]any{}
+	var openedSessionID string
 	sendShouldFail := false
 	nextSessSeq := 0
 
@@ -196,9 +200,17 @@ func TestScheduledPluginGenericPrimitivesLifecycle(t *testing.T) {
 			}
 			return pluginapi.CapabilityResult{Data: json.RawMessage(`{}`)}, nil
 		}),
+		plugintest.WithHostActionHandler(func(_ context.Context, act uischema.HostAction) (json.RawMessage, error) {
+			if act.Kind == uischema.HostActionOpenSession {
+				mu.Lock()
+				openedSessionID = act.Target
+				mu.Unlock()
+			}
+			return json.RawMessage(`{"ok":true}`), nil
+		}),
 	)
 
-	// 1. 挂载独立页并点击「+」新建任务：验证捕获当前激活工作区、落盘 store、并注册通用闹钟。
+	// 1. 挂载 TSX 独立页并通过 scheduled.create 新建任务：验证捕获激活工作区、落盘 store、注册闹钟与实时事件推送。
 	if err := h.MountUI(pluginapi.UIMountRequest{
 		Kind:      pluginapi.UISlotPage,
 		SurfaceID: RailPageID,
@@ -208,23 +220,53 @@ func TestScheduledPluginGenericPrimitivesLifecycle(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("MountUI page: %v", err)
 	}
-	newEvRaw, _ := json.Marshal(uischema.ActionEvent{
-		ActionID:   pageActionNew,
-		Slot:       uischema.SlotPage,
-		DocumentID: RailPageID,
-		Revision:   1,
-	})
-	if err := h.TriggerUIAction(pluginapi.UIActionRequest{
+	createResp, err := h.CallUIRPC(pluginapi.UIRPCRequest{
 		SurfaceID: RailPageID,
-		SlotID:    RailPageID,
-		ActionID:  pageActionNew,
-		Payload:   newEvRaw,
-	}); err != nil {
-		t.Fatalf("page_new action: %v", err)
+		Method:    "scheduled.create",
+		Args:      json.RawMessage(`{}`),
+	})
+	if err != nil {
+		t.Fatalf("scheduled.create: %v", err)
 	}
+	var createOut struct {
+		CreatedID string            `json:"createdId"`
+		Snapshot  ScheduledSnapshot `json:"snapshot"`
+	}
+	if err := json.Unmarshal(createResp.Result, &createOut); err != nil {
+		t.Fatalf("unmarshal create result: %v", err)
+	}
+	if createOut.CreatedID == "" || len(createOut.Snapshot.Tasks) != 1 || createOut.Snapshot.Tasks[0].CWD != "/work/demo" {
+		t.Fatalf("unexpected create result: %+v", createOut)
+	}
+	taskID := createOut.CreatedID
+
+	// 2. 通过 scheduled.update 修改名称、切为 interval 45 分钟，并校验非法空名称被拒绝。
+	if _, err := h.CallUIRPC(pluginapi.UIRPCRequest{
+		SurfaceID: RailPageID,
+		Method:    "scheduled.update",
+		Args:      json.RawMessage(`{"id":"` + taskID + `","name":"   "}`),
+	}); err == nil {
+		t.Fatal("expected empty task name rejected")
+	}
+	updResp, err := h.CallUIRPC(pluginapi.UIRPCRequest{
+		SurfaceID: RailPageID,
+		Method:    "scheduled.update",
+		Args:      json.RawMessage(`{"id":"` + taskID + `","name":"每日体检","kind":"interval","intervalMinutes":45}`),
+	})
+	if err != nil {
+		t.Fatalf("scheduled.update: %v", err)
+	}
+	var updSnap ScheduledSnapshot
+	if err := json.Unmarshal(updResp.Result, &updSnap); err != nil {
+		t.Fatalf("unmarshal update snap: %v", err)
+	}
+	if updSnap.Tasks[0].Name != "每日体检" || updSnap.Tasks[0].Kind != taskKindInterval || updSnap.Tasks[0].IntervalMinutes != 45 {
+		t.Fatalf("unexpected updated task: %+v", updSnap.Tasks[0])
+	}
+
 	mu.Lock()
 	if len(alarms) != 1 {
-		t.Fatalf("expected 1 registered alarm after create, got %d", len(alarms))
+		t.Fatalf("expected 1 registered alarm after create/update, got %d", len(alarms))
 	}
 	var alarmID string
 	var alarmPayload json.RawMessage
@@ -234,7 +276,7 @@ func TestScheduledPluginGenericPrimitivesLifecycle(t *testing.T) {
 	}
 	mu.Unlock()
 
-	// 2. 触发 alarm.fired：应创建归属会话并发送提示词。
+	// 3. 触发 alarm.fired：应创建归属会话、发送提示词并向已挂载 TSX 页面推送 scheduled.updated。
 	firedBody, _ := json.Marshal(pluginapi.AlarmFiredPayload{
 		AlarmID:            alarmID,
 		ScheduledForUnixMs: baseNow.UnixMilli(),
@@ -258,7 +300,7 @@ func TestScheduledPluginGenericPrimitivesLifecycle(t *testing.T) {
 	}
 	mu.Unlock()
 
-	// 3. 再次触发同一闹钟而上次会话仍在运行：单飞跳过，不新建第 2 条会话。
+	// 4. 再次触发同一闹钟而上次会话仍在运行：单飞跳过，不新建第 2 条会话。
 	if err := h.DeliverHookEvent(pluginapi.HookEvent{
 		Name:    pluginapi.EventAlarmFired,
 		EventID: "ev-alarm-2",
@@ -273,7 +315,7 @@ func TestScheduledPluginGenericPrimitivesLifecycle(t *testing.T) {
 	sessions[createdSID]["running"] = false
 	mu.Unlock()
 
-	// 4. 回合失败事件：应向 ui.notifications 发布未读失败通知。
+	// 5. 回合失败事件：应向 ui.notifications 发布未读失败通知。
 	if err := h.DeliverHookEvent(pluginapi.HookEvent{
 		Name:      pluginapi.EventTurnFinished,
 		EventID:   "ev-turn-1",
@@ -297,19 +339,26 @@ func TestScheduledPluginGenericPrimitivesLifecycle(t *testing.T) {
 		t.Fatalf("unexpected notification spec: %+v", notif)
 	}
 
-	// 5. 打开对应会话自动标已读并移除通知。
-	if err := h.DeliverHookEvent(pluginapi.HookEvent{
-		Name:      pluginapi.EventSessionOpened,
-		EventID:   "ev-open-1",
-		SessionID: createdSID,
+	// 6. scheduled.openSession 无手势令牌须拒绝，携带有效手势令牌应标记已读并跳转会话。
+	if _, err := h.CallUIRPC(pluginapi.UIRPCRequest{
+		SurfaceID: RailPageID,
+		Method:    "scheduled.openSession",
+		Args:      json.RawMessage(`{"id":"` + taskID + `"}`),
+	}); err == nil {
+		t.Fatal("expected openSession without gestureToken rejected")
+	}
+	if _, err := h.CallUIRPC(pluginapi.UIRPCRequest{
+		SurfaceID: RailPageID,
+		Method:    "scheduled.openSession",
+		Args:      json.RawMessage(`{"id":"` + taskID + `","gestureToken":"tok-99"}`),
 	}); err != nil {
-		t.Fatalf("DeliverHookEvent(session.opened): %v", err)
+		t.Fatalf("scheduled.openSession with gestureToken: %v", err)
 	}
 	mu.Lock()
-	if len(notifs) != 0 {
-		t.Fatalf("expected failure notification cleared after opening session, got %d", len(notifs))
+	if openedSessionID != createdSID || len(notifs) != 0 {
+		t.Fatalf("expected session opened (%q want %q) and notif cleared (%d)", openedSessionID, createdSID, len(notifs))
 	}
-	// 6. 模拟发送失败时回滚删掉空会话并重新产生失败通知。
+	// 7. 模拟发送失败时回滚删掉空会话并重新产生失败通知。
 	sendShouldFail = true
 	mu.Unlock()
 	if err := h.DeliverHookEvent(pluginapi.HookEvent{
@@ -319,26 +368,112 @@ func TestScheduledPluginGenericPrimitivesLifecycle(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("DeliverHookEvent(send failure): %v", err)
 	}
+	eventCount := 0
+	for _, pub := range h.PublishedUIs() {
+		if pub.Event == uiEventScheduledUpdated {
+			eventCount++
+		}
+	}
 	mu.Lock()
-	if len(sessions) != 1 || len(notifs) != 1 {
-		t.Fatalf("expected failed send to rollback orphan session and raise notification: sessions=%d notifs=%d", len(sessions), len(notifs))
+	if len(sessions) != 1 || len(notifs) != 1 || eventCount == 0 {
+		t.Fatalf("expected failed send rollback + notif + scheduled.updated push: sessions=%d notifs=%d events=%d",
+			len(sessions), len(notifs), eventCount)
+	}
+	mu.Unlock()
+
+	// 8. scheduled.delete 应清掉闹钟、通知与任务列表。
+	delResp, err := h.CallUIRPC(pluginapi.UIRPCRequest{
+		SurfaceID: RailPageID,
+		Method:    "scheduled.delete",
+		Args:      json.RawMessage(`{"id":"` + taskID + `"}`),
+	})
+	if err != nil {
+		t.Fatalf("scheduled.delete: %v", err)
+	}
+	var delSnap ScheduledSnapshot
+	if err := json.Unmarshal(delResp.Result, &delSnap); err != nil {
+		t.Fatalf("unmarshal delete snap: %v", err)
+	}
+	if len(delSnap.Tasks) != 0 {
+		t.Fatalf("expected 0 tasks after delete, got %d", len(delSnap.Tasks))
+	}
+	mu.Lock()
+	if len(alarms) != 0 || len(notifs) != 0 {
+		t.Fatalf("expected alarms=%d notifs=%d cleared after delete", len(alarms), len(notifs))
 	}
 	mu.Unlock()
 }
 
-func TestManifestValidatesAgainstV28(t *testing.T) {
-	raw, err := os.ReadFile(filepath.Join("..", "..", "manifest.json"))
+func TestManifestTSXStructureAndUIAssetsDigest(t *testing.T) {
+	pluginDir := filepath.Join("..", "..")
+	raw, err := os.ReadFile(filepath.Join(pluginDir, "manifest.json"))
 	if err != nil {
 		t.Fatalf("read manifest.json: %v", err)
 	}
-	m, err := pluginapi.ParseManifest(raw)
-	if err != nil {
-		t.Fatalf("ParseManifest failed: %v", err)
+	var m struct {
+		ManifestVersion int    `json:"manifestVersion"`
+		ID              string `json:"id"`
+		Version         string `json:"version"`
+		Activation      struct {
+			Mode string `json:"mode"`
+		} `json:"activation"`
+		UIAssets []struct {
+			Path   string `json:"path"`
+			SHA256 string `json:"sha256"`
+			Size   int64  `json:"size"`
+		} `json:"uiAssets"`
+		UISlots []struct {
+			Kind         string `json:"kind"`
+			ID           string `json:"id"`
+			Presentation string `json:"presentation"`
+			Entry        string `json:"entry"`
+		} `json:"uiSlots"`
 	}
-	if m.ID != PluginID {
-		t.Fatalf("manifest id = %q, want %q", m.ID, PluginID)
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatalf("unmarshal manifest.json: %v", err)
 	}
-	if m.Activation.Mode != pluginapi.ActivationOnDemand {
+	if m.ManifestVersion != 2 || m.ID != PluginID || m.Version != DefaultVersion {
+		t.Fatalf("unexpected manifest identity: v=%d id=%q ver=%q", m.ManifestVersion, m.ID, m.Version)
+	}
+	if m.Activation.Mode != string(pluginapi.ActivationOnDemand) {
 		t.Fatalf("activation mode = %q, want %q", m.Activation.Mode, pluginapi.ActivationOnDemand)
+	}
+
+	var foundTSXPage, foundSettings, foundAlert bool
+	for _, sl := range m.UISlots {
+		switch {
+		case sl.Kind == string(pluginapi.UISlotPage) && sl.ID == RailPageID:
+			foundTSXPage = sl.Presentation == "tsx" && sl.Entry == "ui/ScheduledPage.tsx"
+		case sl.Kind == string(pluginapi.UISlotNativeSettings) && sl.ID == SettingsSlotID:
+			foundSettings = true
+		case sl.Kind == string(pluginapi.UISlotComposerAbove) && sl.ID == AlertSlotID:
+			foundAlert = true
+		}
+	}
+	if !foundTSXPage || !foundSettings || !foundAlert {
+		t.Fatalf("missing expected slots: page=%v settings=%v alert=%v", foundTSXPage, foundSettings, foundAlert)
+	}
+
+	if len(m.UIAssets) == 0 {
+		t.Fatal("expected non-empty uiAssets for TSX page")
+	}
+	seen := make(map[string]bool, len(m.UIAssets))
+	for _, asset := range m.UIAssets {
+		seen[asset.Path] = true
+		data, err := os.ReadFile(filepath.Join(pluginDir, filepath.FromSlash(asset.Path)))
+		if err != nil {
+			t.Fatalf("read uiAsset %s: %v", asset.Path, err)
+		}
+		if int64(len(data)) != asset.Size {
+			t.Fatalf("uiAsset %s size=%d, manifest=%d", asset.Path, len(data), asset.Size)
+		}
+		sum := sha256.Sum256(data)
+		gotHex := hex.EncodeToString(sum[:])
+		if gotHex != asset.SHA256 {
+			t.Fatalf("uiAsset %s sha256=%s, manifest=%s", asset.Path, gotHex, asset.SHA256)
+		}
+	}
+	if !seen["ui/ScheduledPage.tsx"] {
+		t.Fatal("manifest uiAssets missing entry ui/ScheduledPage.tsx")
 	}
 }

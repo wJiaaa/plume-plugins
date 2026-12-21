@@ -1,5 +1,5 @@
 // service.go 装配 com.plumeai.scheduled 纯契约市场插件的服务端、闹钟触发、通知点击、
-// 归属会话生命周期同步与三槽位声明式 UI 发布（100% 依赖宿主通用原语，零定时任务专有宿主逻辑）。
+// 归属会话生命周期同步、原生 TSX 管理页 UI RPC/实时推送与轻槽位声明式 UI 发布（100% 依赖宿主通用原语，零定时任务专有宿主逻辑）。
 package scheduled
 
 import (
@@ -43,26 +43,21 @@ type Service struct {
 	pubMu sync.Mutex
 	mu    sync.Mutex
 
-	loaded           bool
-	host             *pluginsdk.Host
-	tasks            []Task
-	sessionStatuses  map[string]sessionInfoSnapshot
-	mountedPages     map[string]mountedPageSurface
-	alertMounted     bool
-	settingsMounted  bool
-	focusTaskID      string
-	focusTimer       *time.Timer
-	pageError        string
-	pendingDeleteID  string
-	deleteDialogSeq  uint64
-	cardErrors       map[string]string
-	cardNameDrafts   map[string]string
-	cardPromptDrafts map[string]string
-	revs             map[string]uint64
-	lastPageDocJSON  map[string][]byte
-	lastAlertJSON    []byte
-	lastSettingsJSON []byte
-	lastBadge        int
+	loaded            bool
+	host              *pluginsdk.Host
+	tasks             []Task
+	sessionStatuses   map[string]sessionInfoSnapshot
+	mountedPages      map[string]mountedPageSurface
+	alertMounted      bool
+	settingsMounted   bool
+	focusTaskID       string
+	focusTimer        *time.Timer
+	pageError         string
+	revs              map[string]uint64
+	lastPageEventJSON map[string][]byte
+	lastAlertJSON     []byte
+	lastSettingsJSON  []byte
+	lastBadge         int
 }
 
 // New 构造并注册完整的 com.plumeai.scheduled 服务端处理器。
@@ -83,18 +78,15 @@ func New(opts Options) (*Service, error) {
 	}
 
 	svc := &Service{
-		srv:              pluginsdk.New(id),
-		id:               id,
-		nowFn:            nowFn,
-		readyCh:          make(chan struct{}),
-		sessionStatuses:  make(map[string]sessionInfoSnapshot),
-		mountedPages:     make(map[string]mountedPageSurface),
-		cardErrors:       make(map[string]string),
-		cardNameDrafts:   make(map[string]string),
-		cardPromptDrafts: make(map[string]string),
-		revs:             make(map[string]uint64),
-		lastPageDocJSON:  make(map[string][]byte),
-		lastBadge:        -1,
+		srv:               pluginsdk.New(id),
+		id:                id,
+		nowFn:             nowFn,
+		readyCh:           make(chan struct{}),
+		sessionStatuses:   make(map[string]sessionInfoSnapshot),
+		mountedPages:      make(map[string]mountedPageSurface),
+		revs:              make(map[string]uint64),
+		lastPageEventJSON: make(map[string][]byte),
+		lastBadge:         -1,
 	}
 
 	if err := svc.registerHandlers(); err != nil {
@@ -160,6 +152,9 @@ func (s *Service) registerHandlers() error {
 		return err
 	}
 	if err := s.srv.OnUIAction(s.handleUIAction); err != nil {
+		return err
+	}
+	if err := s.srv.OnUIRPC(s.handleUIRPC); err != nil {
 		return err
 	}
 	return nil
@@ -576,7 +571,7 @@ func (s *Service) handleUIMount(ctx context.Context, req pluginapi.UIMountReques
 				slotID:    slotID,
 				mountSeq:  req.MountSeq,
 			}
-			delete(s.lastPageDocJSON, sid)
+			delete(s.lastPageEventJSON, sid)
 		}
 	case pluginapi.UISlotComposerAbove:
 		s.alertMounted = true
@@ -602,7 +597,7 @@ func (s *Service) handleUIUnmount(_ context.Context, body pluginapi.UIUnmountBod
 	if cur, ok := s.mountedPages[sid]; ok {
 		if body.MountSeq == 0 || cur.mountSeq == 0 || cur.mountSeq == body.MountSeq {
 			delete(s.mountedPages, sid)
-			delete(s.lastPageDocJSON, sid)
+			delete(s.lastPageEventJSON, sid)
 		}
 	}
 	switch sid {
@@ -681,9 +676,6 @@ func (s *Service) handleUIAction(ctx context.Context, req pluginapi.UIActionRequ
 		notifyHostToast(ctx, host, "info", textsForLocale(s.currentLocale(host)).notifyChecked)
 		return nil
 	default:
-		if hasEv || req.SlotID == RailPageID || req.SurfaceID == RailPageID || strings.HasPrefix(actionID, "page_") || strings.HasPrefix(actionID, "card_") {
-			return s.handlePageUIAction(ctx, host, actionID, ev)
-		}
 		return nil
 	}
 }
@@ -767,18 +759,7 @@ func (s *Service) publishAllUI(ctx context.Context, host *pluginsdk.Host) error 
 			pages = append(pages, p)
 		}
 	}
-	snap := pageRenderSnapshot{
-		locale:          locale,
-		tasks:           tasks,
-		sessionStatus:   statuses,
-		focusTaskID:     s.focusTaskID,
-		pageError:       s.pageError,
-		pendingDeleteID: s.pendingDeleteID,
-		deleteDialogSeq: s.deleteDialogSeq,
-		cardErrors:      cloneMap(s.cardErrors),
-		cardNameDrafts:  cloneMap(s.cardNameDrafts),
-		cardPromptDraft: cloneMap(s.cardPromptDrafts),
-	}
+	snap := buildScheduledSnapshot(locale, tasks, statuses, s.focusTaskID, s.pageError)
 	alertMounted := s.alertMounted
 	settingsMounted := s.settingsMounted
 	unseen := countUnseenFailures(tasks)
@@ -799,9 +780,8 @@ func (s *Service) publishAllUI(ctx context.Context, host *pluginsdk.Host) error 
 	}
 
 	if len(pages) > 0 {
-		doc := buildPageDocument(snap)
 		for _, target := range pages {
-			if err := s.publishPageIfChangedLocked(ctx, host, target, doc); err != nil {
+			if err := s.publishPageEventIfChanged(ctx, host, target, snap); err != nil {
 				return err
 			}
 		}
@@ -821,16 +801,13 @@ func (s *Service) publishAllUI(ctx context.Context, host *pluginsdk.Host) error 
 	return nil
 }
 
-func (s *Service) publishPageIfChangedLocked(ctx context.Context, host *pluginsdk.Host, target mountedPageSurface, doc uischema.Document) error {
-	if err := doc.Validate(); err != nil {
-		return err
-	}
-	raw, err := json.Marshal(doc)
+func (s *Service) publishPageEventIfChanged(ctx context.Context, host *pluginsdk.Host, target mountedPageSurface, snap ScheduledSnapshot) error {
+	raw, err := json.Marshal(snap)
 	if err != nil {
 		return err
 	}
 	s.mu.Lock()
-	if bytes.Equal(s.lastPageDocJSON[target.surfaceID], raw) {
+	if bytes.Equal(s.lastPageEventJSON[target.surfaceID], raw) {
 		s.mu.Unlock()
 		return nil
 	}
@@ -843,12 +820,13 @@ func (s *Service) publishPageIfChangedLocked(ctx context.Context, host *pluginsd
 		SlotID:    target.slotID,
 		MountSeq:  target.mountSeq,
 		Revision:  rev,
-		Document:  raw,
+		Event:     uiEventScheduledUpdated,
+		Payload:   raw,
 	}); err != nil {
 		return err
 	}
 	s.mu.Lock()
-	s.lastPageDocJSON[target.surfaceID] = raw
+	s.lastPageEventJSON[target.surfaceID] = raw
 	s.mu.Unlock()
 	return nil
 }
@@ -882,15 +860,4 @@ func (s *Service) publishStaticIfChangedLocked(ctx context.Context, host *plugin
 	*cache = raw
 	s.mu.Unlock()
 	return nil
-}
-
-func cloneMap(src map[string]string) map[string]string {
-	if len(src) == 0 {
-		return nil
-	}
-	out := make(map[string]string, len(src))
-	for k, v := range src {
-		out[k] = v
-	}
-	return out
 }
