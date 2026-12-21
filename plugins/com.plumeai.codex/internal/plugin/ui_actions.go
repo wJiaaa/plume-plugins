@@ -172,6 +172,10 @@ func (p *Plugin) performSaveSettings(ctx context.Context, h *pluginsdk.Host, val
 		p.setSaveErrorDraft(ctx, h, draft, err)
 		return
 	}
+	if err := sc.Set(ctx, engine.SettingsKeyAutoMarkRead, draft.AutoMarkRead); err != nil {
+		p.setSaveErrorDraft(ctx, h, draft, err)
+		return
+	}
 	if err := sc.Set(ctx, engine.SettingsKeyExtraArgs, normArgs); err != nil {
 		p.setSaveErrorDraft(ctx, h, draft, err)
 		return
@@ -181,8 +185,10 @@ func (p *Plugin) performSaveSettings(ctx context.Context, h *pluginsdk.Host, val
 		OverridePath:  normPath,
 		DefaultEffort: normEffort,
 		FastMode:      draft.FastMode,
+		AutoMarkRead:  draft.AutoMarkRead,
 		ExtraArgs:     normArgs,
 	}
+	p.hostPool.SetAutoMarkRead(next.AutoMarkRead)
 	needRestart := prev.OverridePath != next.OverridePath || !equalStringSlice(prev.ExtraArgs, next.ExtraArgs)
 
 	savedDraft := DraftFromSettings(next)

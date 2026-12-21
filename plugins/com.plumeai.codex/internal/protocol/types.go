@@ -30,6 +30,8 @@ const (
 	MethodThreadBackgroundTerminalsTerminate = "thread/backgroundTerminals/terminate"
 	MethodThreadBackgroundTerminalsClean     = "thread/backgroundTerminals/clean"
 	MethodThreadClosed                       = "thread/closed"
+	MethodThreadReadStateChanged             = "thread/readState/changed"
+	MethodThreadReadStateUpdate              = "thread/readState/update"
 	MethodSkillsList                         = "skills/list"
 	MethodTurnStart                          = "turn/start"
 	MethodTurnSteer                          = "turn/steer"
@@ -206,6 +208,7 @@ type PluginSettings struct {
 	OverridePath  string   `json:"overridePath"`
 	DefaultEffort string   `json:"defaultEffort"`
 	FastMode      bool     `json:"fastMode"`
+	AutoMarkRead  bool     `json:"autoMarkRead"`
 	ExtraArgs     []string `json:"extraArgs"`
 }
 

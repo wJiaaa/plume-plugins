@@ -81,7 +81,7 @@
     },
     {
       "name": "settings.read",
-      "reason": "读取 Codex CLI 路径覆盖、默认推理强度、Fast 模式与附加参数设置"
+      "reason": "读取 Codex CLI 路径覆盖、默认推理强度、Fast 模式、自动标记已读与附加参数设置"
     },
     {
       "name": "settings.write",

@@ -102,25 +102,28 @@ type AppServerHost struct {
 	onMCPStartupStatus func(protocol.MCPStartupStatus)
 	nextProcSeq        atomic.Uint64
 
-	mu                  sync.Mutex
-	session             *activeSession
-	startingSession     *activeSession
-	inflightStart       *startFlight
-	generation          uint64
-	shutdownCancel      context.CancelFunc
-	shutdownCtx         context.Context
-	subscriptions       map[string]*threadSubscription
-	unclaimedBuffers    map[string][]bufferedThreadEvent
-	unclaimedOrder      []string
-	childToRoot         map[string]string
-	lineageWaiters      map[string]map[uint64]chan struct{}
-	loadedThreads       map[string]bool
-	threadClosedWaiters map[string]map[uint64]chan bool
-	nextWaiterID        uint64
-	latestRateLimits    *protocol.AccountRateLimitSnapshot
-	cachedConfig        *protocol.EffectiveConfigSummary
-	mcpStartupStatuses  map[string]protocol.MCPStartupStatus
-	threadStatuses      map[string]string
+	mu                   sync.Mutex
+	session              *activeSession
+	startingSession      *activeSession
+	inflightStart        *startFlight
+	generation           uint64
+	shutdownCancel       context.CancelFunc
+	shutdownCtx          context.Context
+	subscriptions        map[string]*threadSubscription
+	unclaimedBuffers     map[string][]bufferedThreadEvent
+	unclaimedOrder       []string
+	childToRoot          map[string]string
+	lineageWaiters       map[string]map[uint64]chan struct{}
+	loadedThreads        map[string]bool
+	threadClosedWaiters  map[string]map[uint64]chan bool
+	nextWaiterID         uint64
+	latestRateLimits     *protocol.AccountRateLimitSnapshot
+	cachedConfig         *protocol.EffectiveConfigSummary
+	mcpStartupStatuses   map[string]protocol.MCPStartupStatus
+	threadStatuses       map[string]string
+	autoMarkRead         bool
+	readStateUnsupported bool
+	attemptedReadRev     map[string]string
 }
 
 // New 创建基于 enginekit.ProcessPool 的单进程共享 codex app-server 宿主池。
@@ -180,6 +183,7 @@ func New(opts Options) *AppServerHost {
 		threadClosedWaiters: make(map[string]map[uint64]chan bool),
 		mcpStartupStatuses:  make(map[string]protocol.MCPStartupStatus),
 		threadStatuses:      make(map[string]string),
+		attemptedReadRev:    make(map[string]string),
 	}
 	pool, err := enginekit.NewProcessPool(enginekit.ProcessPoolOptions{
 		Spawn:               opts.Spawn,

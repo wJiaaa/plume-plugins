@@ -16,6 +16,8 @@ func (h *AppServerHost) clearSessionScopedStateLocked() {
 	h.cachedConfig = nil
 	clear(h.mcpStartupStatuses)
 	clear(h.threadStatuses)
+	clear(h.attemptedReadRev)
+	h.readStateUnsupported = false
 	for tid, bucket := range h.lineageWaiters {
 		for _, ch := range bucket {
 			select {

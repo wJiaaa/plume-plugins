@@ -60,6 +60,7 @@ func (h *AppServerHost) startOnce(sctx context.Context, gen uint64, codexVersion
 		if err != nil {
 			return protocol.InitializeResponse{}, err
 		}
+		h.SetAutoMarkRead(settings.AutoMarkRead)
 	}
 	safeExtra := FilterSafeExtraArgs(settings.ExtraArgs)
 	shouldSetUnloadDelay := !hasStrictConfigFlag(safeExtra) || IsCodexVersionAtLeast(codexVersion, 0, 154, 0)

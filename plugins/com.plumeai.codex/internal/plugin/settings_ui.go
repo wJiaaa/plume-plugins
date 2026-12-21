@@ -21,6 +21,7 @@ const (
 	ControlOverridePath  = "override_path"
 	ControlDefaultEffort = "default_effort"
 	ControlFastMode      = "fast_mode"
+	ControlAutoMarkRead  = "auto_mark_read"
 	ControlExtraArgs     = "extra_args"
 
 	ActionRestartServer = "restart_server"
@@ -37,6 +38,7 @@ type SettingsFormDraft struct {
 	OverridePath     string
 	DefaultEffort    string
 	FastMode         bool
+	AutoMarkRead     bool
 	ExtraArgsText    string
 	OverridePathErr  string
 	DefaultEffortErr string
@@ -55,6 +57,7 @@ func DraftFromSettings(s protocol.PluginSettings) SettingsFormDraft {
 		OverridePath:  s.OverridePath,
 		DefaultEffort: effort,
 		FastMode:      s.FastMode,
+		AutoMarkRead:  s.AutoMarkRead,
 		ExtraArgsText: engine.FormatExtraArgsInput(s.ExtraArgs),
 	}
 }

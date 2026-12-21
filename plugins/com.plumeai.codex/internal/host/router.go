@@ -194,6 +194,10 @@ func (h *AppServerHost) routeNotification(method string, params map[string]any) 
 		}
 		return
 	}
+	if method == protocol.MethodThreadReadStateChanged {
+		h.handleThreadReadStateChanged(params)
+		return
+	}
 	if method == protocol.MethodThreadClosed {
 		tid := extractThreadIDFromParams(params)
 		if tid == "" {
@@ -202,6 +206,7 @@ func (h *AppServerHost) routeNotification(method string, params map[string]any) 
 		h.mu.Lock()
 		delete(h.loadedThreads, tid)
 		delete(h.threadStatuses, tid)
+		delete(h.attemptedReadRev, tid)
 		h.notifyThreadClosedLocked(tid)
 		_, isChild := h.childToRoot[tid]
 		rootID := tid

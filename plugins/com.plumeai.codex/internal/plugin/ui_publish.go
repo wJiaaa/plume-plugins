@@ -36,6 +36,12 @@ func (p *Plugin) extractDraftFromValues(ctx context.Context, values map[string]j
 			draft.FastMode = b
 		}
 	}
+	if raw, ok := values[ControlAutoMarkRead]; ok {
+		var b bool
+		if json.Unmarshal(raw, &b) == nil {
+			draft.AutoMarkRead = b
+		}
+	}
 	if raw, ok := values[ControlExtraArgs]; ok {
 		var s string
 		if json.Unmarshal(raw, &s) == nil {
@@ -260,7 +266,10 @@ func equalStringSlice(a, b []string) bool {
 
 func (p *Plugin) readSettings(ctx context.Context) (protocol.PluginSettings, error) {
 	h := p.bridge.currentHost()
-	out := protocol.PluginSettings{DefaultEffort: "auto"}
+	out := protocol.PluginSettings{
+		DefaultEffort: "auto",
+		AutoMarkRead:  true,
+	}
 	if h == nil {
 		return out, nil
 	}
@@ -274,7 +283,7 @@ func (p *Plugin) readSettings(ctx context.Context) (protocol.PluginSettings, err
 		}
 	} else {
 		sc := h.Settings()
-		for _, k := range []string{engine.SettingsKeyOverridePath, engine.SettingsKeyDefaultEffort, engine.SettingsKeyFastMode, engine.SettingsKeyExtraArgs} {
+		for _, k := range []string{engine.SettingsKeyOverridePath, engine.SettingsKeyDefaultEffort, engine.SettingsKeyFastMode, engine.SettingsKeyAutoMarkRead, engine.SettingsKeyExtraArgs} {
 			if raw, ok, err := sc.Get(ctx, k); err == nil && ok {
 				rawMap[k] = raw
 			}
@@ -292,8 +301,14 @@ func (p *Plugin) readSettings(ctx context.Context) (protocol.PluginSettings, err
 	if raw := rawMap[engine.SettingsKeyFastMode]; len(raw) > 0 {
 		_ = json.Unmarshal(raw, &out.FastMode)
 	}
+	if raw := rawMap[engine.SettingsKeyAutoMarkRead]; len(raw) > 0 {
+		_ = json.Unmarshal(raw, &out.AutoMarkRead)
+	}
 	if raw := rawMap[engine.SettingsKeyExtraArgs]; len(raw) > 0 {
 		_ = json.Unmarshal(raw, &out.ExtraArgs)
+	}
+	if p.hostPool != nil {
+		p.hostPool.SetAutoMarkRead(out.AutoMarkRead)
 	}
 	return out, nil
 }

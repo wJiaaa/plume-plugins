@@ -15,6 +15,7 @@ const (
 	SettingsKeyOverridePath  = "codex.overridePath"
 	SettingsKeyDefaultEffort = "codex.defaultEffort"
 	SettingsKeyFastMode      = "codex.fastMode"
+	SettingsKeyAutoMarkRead  = "codex.autoMarkRead"
 	SettingsKeyExtraArgs     = "codex.extraArgs"
 )
 

@@ -299,6 +299,7 @@ func TestCodexPluginE2EEngineNativeUIAndRPC(t *testing.T) {
 			ControlOverridePath:  json.RawMessage(`""`),
 			ControlDefaultEffort: json.RawMessage(`"high"`),
 			ControlFastMode:      json.RawMessage(`true`),
+			ControlAutoMarkRead:  json.RawMessage(`true`),
 			ControlExtraArgs:     json.RawMessage(`"--yolo"`),
 		},
 	}
@@ -333,6 +334,7 @@ func TestCodexPluginE2EEngineNativeUIAndRPC(t *testing.T) {
 			ControlOverridePath:  json.RawMessage(`""`),
 			ControlDefaultEffort: json.RawMessage(`"high"`),
 			ControlFastMode:      json.RawMessage(`true`),
+			ControlAutoMarkRead:  json.RawMessage(`true`),
 			ControlExtraArgs:     json.RawMessage(`"--profile work"`),
 		},
 	}
@@ -366,6 +368,7 @@ func TestCodexPluginE2EEngineNativeUIAndRPC(t *testing.T) {
 			ControlOverridePath:  json.RawMessage(`""`),
 			ControlDefaultEffort: json.RawMessage(`"high"`),
 			ControlFastMode:      json.RawMessage(`true`),
+			ControlAutoMarkRead:  json.RawMessage(`true`),
 			ControlExtraArgs:     json.RawMessage(`"--profile work"`),
 		},
 	}

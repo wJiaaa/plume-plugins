@@ -78,6 +78,8 @@ type uiMessages struct {
 	tipEffort         string
 	fieldFastMode     string
 	tipFastMode       string
+	fieldAutoMarkRead string
+	tipAutoMarkRead   string
 	fieldOverridePath string
 	phOverridePath    string
 	tipOverridePath   string
@@ -177,6 +179,8 @@ var zhHansMessages = uiMessages{
 	tipEffort:              "新建 Codex 对话时的默认推理档位",
 	fieldFastMode:          "快速模式",
 	tipFastMode:            "优先使用 serviceTier=fast，不支持的模型会自动回退",
+	fieldAutoMarkRead:      "自动标记为已读",
+	tipAutoMarkRead:        "在 Plume 中完成回合后自动同步已读状态，避免 Codex App 显示未读",
 	fieldOverridePath:      "codex 可执行文件路径覆盖",
 	phOverridePath:         "留空自动从 PATH 查找（文件名须为 codex）",
 	tipOverridePath:        "留空自动从 PATH 解析，修改后将重启共享服务",
@@ -276,6 +280,8 @@ var enMessages = uiMessages{
 	tipEffort:              "Default reasoning tier for new Codex conversations",
 	fieldFastMode:          "Fast mode",
 	tipFastMode:            "Prefer serviceTier=fast; unsupported models fall back automatically",
+	fieldAutoMarkRead:      "Auto-mark threads as read",
+	tipAutoMarkRead:        "Acknowledge read state after turns finish so threads do not stay unread in Codex App",
 	fieldOverridePath:      "codex executable override",
 	phOverridePath:         "Leave blank to resolve from PATH (binary must be named codex)",
 	tipOverridePath:        "Leave blank to resolve from PATH; changing restarts the shared server",

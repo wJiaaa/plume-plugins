@@ -36,6 +36,13 @@ func buildPreferenceNodes(m uiMessages, form SettingsFormDraft) []uischema.Node 
 			Value:   form.FastMode,
 			Tooltip: m.tipFastMode,
 		},
+		uischema.Node{
+			Kind:    uischema.NodeToggle,
+			ID:      ControlAutoMarkRead,
+			Label:   m.fieldAutoMarkRead,
+			Value:   form.AutoMarkRead,
+			Tooltip: m.tipAutoMarkRead,
+		},
 		uischema.Node{Kind: uischema.NodeDivider},
 		uischema.Node{
 			Kind:        uischema.NodeInput,
