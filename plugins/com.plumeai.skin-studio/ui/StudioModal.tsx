@@ -3,7 +3,6 @@ import {
   Column,
   Row,
   Text,
-  ScrollView,
   Spacer,
   Show,
   For,
@@ -16,6 +15,7 @@ import {
   PlumeIconButton,
   PlumeSegmented,
   PlumeCallout,
+  PlumeScrollView,
   useSignal,
   onEvent,
 } from "mygo/go"
@@ -237,7 +237,7 @@ export default function StudioModal() {
         </Row>
 
         {/* 主体可滚动区：严格沿用旧版顺序（首页背景与质感 → 配色皮肤操作栏 → 系统外观 → 4 列预览画廊） */}
-        <ScrollView style={{ width: "fill", grow: 1, minHeight: 0 }}>
+        <PlumeScrollView key="studio-modal-scroll" topInset={6} bottomInset={12}>
           <Column style={{ width: "fill", padding: [14, 16, 18, 16], gap: 12 }}>
             <Show when={errMsg() !== ""}>
               <PlumeCallout tone="danger" icon="alert-circle" text={errMsg} />
@@ -308,7 +308,6 @@ export default function StudioModal() {
                 key="studio-sys-theme"
                 labels={() => copy().systemThemeLabels}
                 selected={systemThemeIdx}
-                compact
                 fillWidth={false}
                 onChange={(idx: number) => {
                   const chosen = themeByIdx[idx]
@@ -381,7 +380,7 @@ export default function StudioModal() {
               </Column>
             </Show>
           </Column>
-        </ScrollView>
+        </PlumeScrollView>
       </Column>
 
       <SubDialogs

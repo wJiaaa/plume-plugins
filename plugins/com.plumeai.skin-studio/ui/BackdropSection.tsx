@@ -118,7 +118,6 @@ export function BackdropSection(props: {
                 key="studio-bg-fit"
                 labels={() => props.copy().backdropFitLabels}
                 selected={fitIdx}
-                compact
                 fillWidth={false}
                 onChange={(idx: number) => props.onUpdateBackdrop({ fit: idx === 1 ? "tile" : "cover" })}
               />
