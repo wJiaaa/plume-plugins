@@ -78,14 +78,14 @@
       "presentation": "tsx",
       "entry": "ui/SymbolIndexSettings.tsx",
       "title": "符号索引",
-      "description": "工作区多语言符号索引与快速试搜跳转",
+      "description": "管理工作区 20 语言纯正则符号索引，支持快速试搜与行级跳转预览（与语言服务 LSP 互补）。",
       "icon": "braces",
       "settingsNavGroup": "agent",
       "order": 55,
       "locales": {
         "en": {
           "title": "Symbol Index",
-          "description": "Multi-language workspace symbol index and quick jump"
+          "description": "Manage the 20-language regex workspace symbol index with live search and jump-to-definition preview (complementary to LSP)."
         }
       }
     },
@@ -109,18 +109,18 @@
   "uiAssets": [
     {
       "path": "ui/SymbolIndexSettings.tsx",
-      "sha256": "236ed2d652240e2c8ec4834af95fedeec48c9b24a192c155a9243be08228bdbd",
-      "size": 24734
+      "sha256": "7f267e0df8df65142f7e6243055aecf255127ccf1ef778e0d65068cb11ade6cb",
+      "size": 25221
     },
     {
       "path": "ui/i18n.ts",
-      "sha256": "d4457c38d305571f2c72a3712c1f0f46d204e03ecfb333b5c96f9d879b9a598c",
-      "size": 5499
+      "sha256": "a652ebd8007725fdc110150cefd78d57b272462e2fda08be97155fe0358f1e7b",
+      "size": 3842
     },
     {
       "path": "ui/theme.ts",
-      "sha256": "b97d8a22bb5268ca2b75391876befd04045fa4a86e8312f0cf22c36d9e8ff72c",
-      "size": 4529
+      "sha256": "a219cb3ff428e37dc63e384687153afc2a30045a38b25d1b8ca944d7836272d2",
+      "size": 4736
     }
   ]
 }

@@ -65,7 +65,25 @@ func TestServiceSymbolToolAndUIRPCFlow(t *testing.T) {
 		t.Fatalf("unexpected tool output: %s", out.Result.Content)
 	}
 
-	// 2. UI bootstrap returns projects, active workspace, and warm cached stats from tool call above.
+	// 2. Real tsxhost lifecycle: MountUI must succeed before ui.rpc calls.
+	if err := h.MountUI(pluginapi.UIMountRequest{
+		SurfaceID: "settings:symbol-index",
+		SlotID:    SettingsSlotID,
+		Kind:      pluginapi.UISlotSettings,
+		MountSeq:  1,
+	}); err != nil {
+		t.Fatalf("MountUI failed: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := h.UnmountUI(pluginapi.UIUnmountBody{
+			SurfaceID: "settings:symbol-index",
+			MountSeq:  1,
+		}); err != nil {
+			t.Errorf("UnmountUI failed: %v", err)
+		}
+	})
+
+	// UI bootstrap returns projects, active workspace, and warm cached stats from tool call above.
 	bootResp, err := h.CallUIRPC(pluginapi.UIRPCRequest{
 		SurfaceID: "settings:symbol-index",
 		Method:    rpcMethodBootstrap,
@@ -166,5 +184,62 @@ func TestServiceSymbolToolAndUIRPCFlow(t *testing.T) {
 		Args:      badOpenArgs,
 	}); err == nil {
 		t.Fatal("path traversal in symbols.openFile must be rejected")
+	}
+}
+
+func TestBootstrapListsAllProjectsWithoutActiveSessionWorkspace(t *testing.T) {
+	wsA := seedSampleWorkspace(t)
+	wsB := t.TempDir()
+
+	svc, err := NewService(ServiceOptions{DataDir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("NewService failed: %v", err)
+	}
+	defer svc.Close()
+
+	h := plugintest.New(t, svc.Server(),
+		plugintest.WithAllCapabilities(),
+		plugintest.WithCapabilityHandler(pluginapi.CapSessionsRead, func(_ context.Context, req pluginapi.CapabilityRequest) (pluginapi.CapabilityResult, error) {
+			switch req.Action {
+			case "projects":
+				raw, _ := json.Marshal(map[string]any{
+					"projects": []map[string]any{
+						{"id": "p-a", "name": "Alpha", "path": wsA},
+						{"id": "p-b", "name": "Beta", "path": wsB},
+					},
+				})
+				return pluginapi.CapabilityResult{Data: raw}, nil
+			case "active":
+				raw, _ := json.Marshal(pluginapi.ActiveSessionContext{})
+				return pluginapi.CapabilityResult{Data: raw}, nil
+			default:
+				return pluginapi.CapabilityResult{}, pluginapi.NewError(pluginapi.CodeUnsupported, "unsupported action")
+			}
+		}),
+	)
+
+	if err := h.MountUI(pluginapi.UIMountRequest{
+		SurfaceID: "settings:symbol-index",
+		SlotID:    SettingsSlotID,
+		Kind:      pluginapi.UISlotSettings,
+		MountSeq:  1,
+	}); err != nil {
+		t.Fatalf("MountUI failed: %v", err)
+	}
+
+	resp, err := h.CallUIRPC(pluginapi.UIRPCRequest{
+		SurfaceID: "settings:symbol-index",
+		Method:    rpcMethodBootstrap,
+		Args:      json.RawMessage(`{}`),
+	})
+	if err != nil {
+		t.Fatalf("bootstrap RPC failed: %v", err)
+	}
+	var boot bootstrapResponse
+	if err := json.Unmarshal(resp.Result, &boot); err != nil {
+		t.Fatalf("decode bootstrap: %v", err)
+	}
+	if len(boot.Projects) != 2 || boot.WorkspaceRoot != wsA || boot.WorkspaceName != "Alpha" {
+		t.Fatalf("expected all projects returned and fallback to projects[0], got %+v", boot)
 	}
 }

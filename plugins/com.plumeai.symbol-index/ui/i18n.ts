@@ -53,8 +53,7 @@ export interface SearchResponse {
 }
 
 export interface SymbolIndexCopy {
-  title: string
-  subtitle: string
+  sectionTitle: string
   workspaceLabel: string
   noWorkspaceHint: string
   rebuild: string
@@ -65,94 +64,63 @@ export interface SymbolIndexCopy {
   cacheReady: string
   cacheBuilt: string
   cacheCold: string
-  cacheColdHint: string
-  languagesTitle: string
-  languagesSummary: (active: number, total: number) => string
   truncatedTitle: string
   truncatedDetail: (cap: number) => string
   searchLabel: string
   searchPlaceholder: string
   searchTooShort: string
-  searching: string
-  searchNoResults: (query: string) => string
+  searchNoResults: string
   searchSummary: (shown: number, total: number) => string
-  durationLabel: (ms: number) => string
-  skippedSummary: (large: number, binary: number) => string
 }
 
 const zhCopy: SymbolIndexCopy = {
-  title: "符号索引",
-  subtitle: "纯正则 20 语言工作区符号索引，提供 Agent symbol 工具与设置页快速试搜跳转（与语言服务 LSP 互补）。",
+  sectionTitle: "工作区符号索引",
   workspaceLabel: "当前工作区",
-  noWorkspaceHint: "请先选择或打开一个项目工作区以构建和检索符号索引。",
+  noWorkspaceHint: "请先选择或打开一个项目工作区以查看符号索引状态。",
   rebuild: "重建索引",
-  rebuilding: "构建中…",
+  rebuilding: "正在重建…",
   statFiles: "已索引文件",
-  statSymbols: "提取符号",
+  statSymbols: "符号定义",
   statCache: "缓存状态",
-  cacheReady: "缓存命中",
-  cacheBuilt: "刚构建",
-  cacheCold: "未构建",
-  cacheColdHint: "首次检索或点击重建时构建（10 分钟有效）",
-  languagesTitle: "语言覆盖",
-  languagesSummary: (active: number, total: number) => `已命中 ${active} / ${total} 种语言`,
-  truncatedTitle: "符号索引已达上限（已截断）",
+  cacheReady: "已就绪",
+  cacheBuilt: "已构建",
+  cacheCold: "尚未构建",
+  truncatedTitle: "已达 40,000 符号索引上限（已截断）",
   truncatedDetail: (cap: number) =>
-    `当前工作区已达 ${cap.toLocaleString()} 条符号上限，部分文件未完整收录；检索漏项时可配合 grep 兜底。`,
-  searchLabel: "试搜符号",
-  searchPlaceholder: "试搜符号名（函数、类型或驼峰首字母，至少 2 个字符）…",
+    `工作区定义数量超出单库上限 ${cap.toLocaleString()}，部分文件或符号未纳入索引；查找遗漏符号时请结合 grep 或缩小路径范围。`,
+  searchLabel: "符号试搜",
+  searchPlaceholder: "试搜符号名（至少 2 个字符，支持前缀、驼峰缩写与模糊匹配）",
   searchTooShort: "请输入至少 2 个字符",
-  searching: "检索中…",
-  searchNoResults: (query: string) => `未找到匹配「${query}」的符号定义。`,
+  searchNoResults: "未找到匹配的符号定义。",
   searchSummary: (shown: number, total: number) =>
     shown < total
-      ? `显示前 ${shown} / 共 ${total} 条命中 · 点击跳转到预览`
-      : `共 ${total} 条命中 · 点击跳转到预览`,
-  durationLabel: (ms: number) => (ms < 1 ? "耗时 <1 ms" : `耗时 ${ms} ms`),
-  skippedSummary: (large: number, binary: number) => {
-    const parts: string[] = []
-    if (large > 0) parts.push(`跳过大文件 ${large}`)
-    if (binary > 0) parts.push(`跳过二进制 ${binary}`)
-    return parts.join(" · ")
-  },
+      ? `显示前 ${shown} 条，共匹配 ${total} 个符号`
+      : `共匹配 ${total} 个符号`,
 }
 
 const enCopy: SymbolIndexCopy = {
-  title: "Symbol Index",
-  subtitle:
-    "Pure-regex 20-language workspace symbol index powering the Agent symbol tool and quick jump-to-definition preview (complementary to LSP).",
+  sectionTitle: "Workspace Symbol Index",
   workspaceLabel: "Workspace",
-  noWorkspaceHint: "Select or open a project workspace to build and search the symbol index.",
-  rebuild: "Rebuild",
-  rebuilding: "Building…",
-  statFiles: "Indexed files",
+  noWorkspaceHint: "Select or open a project workspace to view symbol index status.",
+  rebuild: "Rebuild Index",
+  rebuilding: "Rebuilding…",
+  statFiles: "Indexed Files",
   statSymbols: "Symbols",
-  statCache: "Cache status",
-  cacheReady: "Cached",
+  statCache: "Cache Status",
+  cacheReady: "Ready",
   cacheBuilt: "Built",
   cacheCold: "Not built",
-  cacheColdHint: "Builds on first search or Rebuild (10-min TTL)",
-  languagesTitle: "Language coverage",
-  languagesSummary: (active: number, total: number) => `${active} of ${total} languages`,
-  truncatedTitle: "Symbol index reached capacity",
+  truncatedTitle: "Reached 40,000 symbol cap (truncated)",
   truncatedDetail: (cap: number) =>
-    `Reached the ${cap.toLocaleString()}-symbol cap; some files were skipped. Fall back to grep if a target is missing.`,
-  searchLabel: "Search symbols",
-  searchPlaceholder: "Search symbol name, prefix, or initials (at least 2 chars)…",
+    `Workspace definitions exceeded the ${cap.toLocaleString()} limit; some files or symbols were omitted. Use grep or narrow paths to find missing symbols.`,
+  searchLabel: "Try Symbol Search",
+  searchPlaceholder: "Search symbols (at least 2 chars; prefix, camelCase & fuzzy)",
   searchTooShort: "Enter at least 2 characters",
-  searching: "Searching…",
-  searchNoResults: (query: string) => `No symbol definitions matching "${query}".`,
+  searchNoResults: "No matching symbol definitions found.",
   searchSummary: (shown: number, total: number) =>
     shown < total
-      ? `Showing ${shown} of ${total} matches · Click to open preview`
-      : `${total} matches · Click to open preview`,
-  durationLabel: (ms: number) => (ms < 1 ? "<1 ms" : `${ms} ms`),
-  skippedSummary: (large: number, binary: number) => {
-    const parts: string[] = []
-    if (large > 0) parts.push(`${large} large skipped`)
-    if (binary > 0) parts.push(`${binary} binary skipped`)
-    return parts.join(" · ")
-  },
+      ? `Showing first ${shown} of ${total} symbols`
+      : `${total} matching symbols`,
 }
 
 export function copyForLocale(locale?: string): SymbolIndexCopy {

@@ -88,6 +88,10 @@ export function withAlpha(color: string, alpha: number): string {
   return (color || "").trim() || "transparent"
 }
 
+export function radiusBtn(th: ThemeTokens): number {
+  return th.radiusBtn && th.radiusBtn > 0 ? th.radiusBtn : 10
+}
+
 export function radiusSM(th: ThemeTokens): number {
   return th.radiusSM && th.radiusSM > 0 ? th.radiusSM : 8
 }
@@ -96,50 +100,51 @@ export function radiusXS(th: ThemeTokens): number {
   return th.radiusXS && th.radiusXS > 0 ? th.radiusXS : 6
 }
 
+// Satin FileExtColor-aligned muted palette (matches plume/internal/ui/tokens/theme/tokens.go).
 const LANG_COLORS_LIGHT: Record<string, string> = {
-  go: "#0284c7",
-  typescript: "#2563eb",
-  javascript: "#d97706",
-  python: "#3b82f6",
-  rust: "#c2410c",
-  java: "#b45309",
-  kotlin: "#7c3aed",
-  c: "#4f46e5",
-  cpp: "#6366f1",
-  csharp: "#9333ea",
-  swift: "#ea580c",
-  ruby: "#dc2626",
-  php: "#4f5d95",
-  scala: "#be123c",
-  dart: "#0891b2",
-  lua: "#1d4ed8",
-  shell: "#059669",
-  sql: "#0d9488",
-  vue: "#16a34a",
-  svelte: "#f97316",
+  go: "#1c7d8e",
+  typescript: "#2f74c0",
+  javascript: "#b8860b",
+  python: "#2f6fa8",
+  rust: "#a3562a",
+  java: "#a8442a",
+  kotlin: "#7c5cbf",
+  c: "#4a6f9c",
+  cpp: "#6b7da8",
+  csharp: "#4a8a3a",
+  swift: "#c1502a",
+  ruby: "#a8242a",
+  php: "#5b6ba8",
+  scala: "#9e3b52",
+  dart: "#217a96",
+  lua: "#3c5ea8",
+  shell: "#16a34a",
+  sql: "#b0632a",
+  vue: "#2f8f66",
+  svelte: "#c1502a",
 }
 
 const LANG_COLORS_DARK: Record<string, string> = {
-  go: "#38bdf8",
-  typescript: "#60a5fa",
-  javascript: "#fbbf24",
-  python: "#60a5fa",
-  rust: "#fb923c",
-  java: "#f59e0b",
-  kotlin: "#a78bfa",
-  c: "#818cf8",
-  cpp: "#818cf8",
-  csharp: "#c084fc",
-  swift: "#fb923c",
-  ruby: "#fb7185",
-  php: "#93c5fd",
-  scala: "#fda4af",
-  dart: "#22d3ee",
-  lua: "#60a5fa",
-  shell: "#34d399",
-  sql: "#2dd4bf",
-  vue: "#4ade80",
-  svelte: "#fb923c",
+  go: "#5ec4d6",
+  typescript: "#63a6e8",
+  javascript: "#f7df1e",
+  python: "#6fa8dc",
+  rust: "#dd9160",
+  java: "#e08668",
+  kotlin: "#b69df8",
+  c: "#8fb2dd",
+  cpp: "#9db0dc",
+  csharp: "#8ccb73",
+  swift: "#ec8a63",
+  ruby: "#e06d72",
+  php: "#98a6e0",
+  scala: "#e08398",
+  dart: "#66c2de",
+  lua: "#7ea2ea",
+  shell: "#4ade80",
+  sql: "#e0955c",
+  vue: "#68c79e",
+  svelte: "#ec8a63",
 }
 
 export function langColor(lang: string, th: ThemeTokens): string {
@@ -156,8 +161,8 @@ const LANG_LABELS: Record<string, string> = {
   rust: "Rust",
   java: "Java",
   kotlin: "Kotlin",
-  c: "C",
-  cpp: "C++",
+  c: "C / C++",
+  cpp: "C / C++",
   csharp: "C#",
   swift: "Swift",
   ruby: "Ruby",
@@ -186,7 +191,6 @@ export function kindTone(kind: string): "info" | "success" | "warning" | "neutra
     case "interface":
     case "trait":
       return "success"
-    case "type":
     case "enum":
     case "const":
       return "warning"

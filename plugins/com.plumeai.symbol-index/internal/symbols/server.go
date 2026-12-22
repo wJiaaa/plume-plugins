@@ -20,8 +20,6 @@ const (
 	rpcMethodRebuild   = "symbols.rebuild"
 	rpcMethodSearch    = "symbols.search"
 	rpcMethodOpenFile  = "symbols.openFile"
-
-	defaultInteractiveLimit = 30
 )
 
 // ServiceOptions 配置符号索引插件的身份标识、插件私有数据目录与索引器选项。
@@ -80,6 +78,16 @@ func (s *Service) Close() {}
 
 func (s *Service) registerHandlers() error {
 	if err := s.srv.Tool(ToolName, symbolInputSchema(), s.handleSymbolTool); err != nil {
+		return err
+	}
+	if err := s.srv.OnUIMount(func(context.Context, pluginapi.UIMountRequest, *pluginsdk.Host) error {
+		return nil
+	}); err != nil {
+		return err
+	}
+	if err := s.srv.OnUIUnmount(func(context.Context, pluginapi.UIUnmountBody, *pluginsdk.Host) error {
+		return nil
+	}); err != nil {
 		return err
 	}
 	if err := s.srv.OnUIRPC(s.handleUIRPC); err != nil {
@@ -247,10 +255,13 @@ func (s *Service) rpcBootstrap(ctx context.Context, req pluginapi.UIRPCRequest, 
 		_ = json.Unmarshal(req.Args, &in)
 	}
 
-	projects := fetchHostProjects(ctx, host, req.SessionID)
+	projects, err := fetchHostProjects(ctx, host)
+	if err != nil {
+		return pluginapi.UIRPCResponse{}, pluginapi.NewError(pluginapi.CodeHandlerError, fmt.Sprintf("list projects: %v", err))
+	}
 	var active pluginapi.ActiveSessionContext
 	if host != nil {
-		if cur, err := host.Sessions().Active(ctx); err == nil {
+		if cur, actErr := host.Sessions().Active(ctx); actErr == nil {
 			active = cur
 		}
 	}
@@ -339,7 +350,7 @@ func (s *Service) rpcSearch(ctx context.Context, req pluginapi.UIRPCRequest, hos
 	}
 	limit := in.Limit
 	if limit <= 0 {
-		limit = defaultInteractiveLimit
+		limit = DefaultSearchLimit
 	}
 	res, err := QueryWorkspace(ctx, s.indexer, wsRoot, QueryOptions{
 		Query:       in.Query,
@@ -443,27 +454,31 @@ func resolveSafeWorkspaceFile(workspaceRoot, relFile string) (string, error) {
 	return joined, nil
 }
 
-func fetchHostProjects(ctx context.Context, host *pluginsdk.Host, sessionID string) []ProjectChoice {
+func fetchHostProjects(ctx context.Context, host *pluginsdk.Host) ([]ProjectChoice, error) {
 	if host == nil {
-		return nil
+		return nil, nil
 	}
-	res, err := host.Capability(ctx, pluginapi.CapSessionsRead, "projects", "", sessionID, nil)
-	if err != nil || len(res.Data) == 0 {
-		return nil
+	res, err := host.Capability(ctx, pluginapi.CapSessionsRead, "projects", "", "", nil)
+	if err != nil {
+		return nil, err
+	}
+	if len(res.Data) == 0 {
+		return nil, nil
 	}
 	var env struct {
 		Projects []struct {
 			ID   string `json:"id"`
 			Name string `json:"name"`
 			Path string `json:"path"`
+			Root string `json:"root"`
 		} `json:"projects"`
 	}
 	if err := json.Unmarshal(res.Data, &env); err != nil {
-		return nil
+		return nil, err
 	}
 	out := make([]ProjectChoice, 0, len(env.Projects))
 	for _, p := range env.Projects {
-		root := strings.TrimSpace(p.Path)
+		root := firstNonEmpty(p.Path, p.Root)
 		if root == "" {
 			continue
 		}
@@ -477,7 +492,7 @@ func fetchHostProjects(ctx context.Context, host *pluginsdk.Host, sessionID stri
 			RootPath: root,
 		})
 	}
-	return out
+	return out, nil
 }
 
 func resolveActiveWorkspace(requested string, active pluginapi.ActiveSessionContext, projects []ProjectChoice) (string, string) {
