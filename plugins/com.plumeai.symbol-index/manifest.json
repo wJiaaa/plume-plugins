@@ -1,0 +1,126 @@
+{
+  "manifestVersion": 2,
+  "id": "com.plumeai.symbol-index",
+  "version": "0.1.0",
+  "displayName": "符号索引",
+  "description": "纯正则 20 语言工作区符号索引，提供只读 symbol 工具与设置页快速试搜跳转（与内置 LSP 互补）",
+  "category": "workspace",
+  "icon": "braces",
+  "api": {
+    "major": 2,
+    "minMinor": 9,
+    "maxMinor": 9
+  },
+  "runtime": "native-bin",
+  "artifacts": {
+    "darwin-arm64": {
+      "path": "bin/darwin-arm64/plugin",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "size": 1
+    }
+  },
+  "activation": {
+    "mode": "onDemand"
+  },
+  "capabilities": [
+    {
+      "name": "sessions.read",
+      "reason": "读取已登记项目工作区列表与当前活跃会话目录，供符号索引解析工作区根目录与切换项目"
+    },
+    {
+      "name": "ui.host_action",
+      "reason": "在设置页点击符号搜索结果时，通过受控宿主动作打开文件预览面板并定位到对应行"
+    }
+  ],
+  "tools": [
+    {
+      "name": "symbol",
+      "title": "Symbol Index Search",
+      "description": "Search workspace symbol definitions (functions, methods, classes, structs, interfaces, types, enums, traits, modules, tables) across 20 languages using the cached pure-regex symbol index.",
+      "readOnly": true,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string",
+            "description": "Symbol name or fuzzy query (exact, prefix, camelCase/snake_case initials, substring, or subsequence)."
+          },
+          "exact": {
+            "type": "boolean",
+            "description": "Only return exact symbol name matches (case-insensitive)."
+          },
+          "language": {
+            "type": "string",
+            "description": "Optional language filter (e.g. go, typescript, python, rust, java, cpp)."
+          },
+          "kind": {
+            "type": "string",
+            "description": "Optional symbol kind filter (func, method, class, struct, interface, type, enum, const, var, trait, module, table)."
+          },
+          "path_prefix": {
+            "type": "string",
+            "description": "Optional workspace-relative path prefix (e.g. internal/core/)."
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 200,
+            "description": "Maximum number of matches to return (default 50, max 200)."
+          }
+        }
+      }
+    }
+  ],
+  "uiSlots": [
+    {
+      "kind": "settings",
+      "id": "settings",
+      "presentation": "tsx",
+      "entry": "ui/SymbolIndexSettings.tsx",
+      "title": "符号索引",
+      "description": "工作区多语言符号索引与快速试搜跳转",
+      "icon": "braces",
+      "settingsNavGroup": "agent",
+      "order": 55,
+      "locales": {
+        "en": {
+          "title": "Symbol Index",
+          "description": "Multi-language workspace symbol index and quick jump"
+        }
+      }
+    },
+    {
+      "kind": "tool_line",
+      "id": "symbol-tool-line",
+      "title": "Find symbols",
+      "tools": [
+        "symbol"
+      ],
+      "toolLine": {
+        "tool": "symbol",
+        "verb": "Find symbols",
+        "verbByLang": {
+          "zh": "查找符号"
+        },
+        "targetExpr": "args.query"
+      }
+    }
+  ],
+  "uiAssets": [
+    {
+      "path": "ui/SymbolIndexSettings.tsx",
+      "sha256": "236ed2d652240e2c8ec4834af95fedeec48c9b24a192c155a9243be08228bdbd",
+      "size": 24734
+    },
+    {
+      "path": "ui/i18n.ts",
+      "sha256": "d4457c38d305571f2c72a3712c1f0f46d204e03ecfb333b5c96f9d879b9a598c",
+      "size": 5499
+    },
+    {
+      "path": "ui/theme.ts",
+      "sha256": "b97d8a22bb5268ca2b75391876befd04045fa4a86e8312f0cf22c36d9e8ff72c",
+      "size": 4529
+    }
+  ]
+}

@@ -267,6 +267,26 @@
       "license": "MIT"
     },
     {
+      "id": "com.plumeai.symbol-index",
+      "kind": "plugin",
+      "source": "./plugins/com.plumeai.symbol-index",
+      "author": "Plume",
+      "category": "工具",
+      "keywords": [
+        "symbol",
+        "symbols",
+        "index",
+        "search",
+        "code",
+        "navigation",
+        "符号索引",
+        "符号检索",
+        "索引库"
+      ],
+      "homepage": "https://github.com/wJiaaa/plume-plugins/tree/main/plugins/com.plumeai.symbol-index",
+      "license": "MIT"
+    },
+    {
       "id": "arxiv",
       "kind": "connector",
       "source": "./connectors/arxiv"
