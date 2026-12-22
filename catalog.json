@@ -246,6 +246,27 @@
       "license": "MIT"
     },
     {
+      "id": "com.plumeai.trace",
+      "kind": "plugin",
+      "source": "./plugins/com.plumeai.trace",
+      "author": "Plume",
+      "category": "工具",
+      "keywords": [
+        "trace",
+        "diagnostics",
+        "telemetry",
+        "timeline",
+        "hooks",
+        "调用轨迹",
+        "诊断",
+        "遥测",
+        "工具调用",
+        "提示词"
+      ],
+      "homepage": "https://github.com/wJiaaa/plume-plugins/tree/main/plugins/com.plumeai.trace",
+      "license": "MIT"
+    },
+    {
       "id": "arxiv",
       "kind": "connector",
       "source": "./connectors/arxiv"

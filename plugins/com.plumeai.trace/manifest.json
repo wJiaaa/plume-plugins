@@ -1,0 +1,103 @@
+{
+  "manifestVersion": 2,
+  "id": "com.plumeai.trace",
+  "version": "0.1.0",
+  "displayName": "调用轨迹",
+  "description": "按轮排查系统提示词、工具调用、模型请求与钩子记录，统一覆盖默认引擎与外置引擎",
+  "category": "workflow",
+  "icon": "history",
+  "api": {
+    "major": 2,
+    "minMinor": 9,
+    "maxMinor": 9
+  },
+  "runtime": "native-bin",
+  "artifacts": {
+    "darwin-arm64": {
+      "path": "bin/darwin-arm64/plugin",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "size": 1
+    }
+  },
+  "activation": {
+    "mode": "onStartup",
+    "reason": "持续接收受控执行遥测事件并本地落盘，供调用轨迹面板随时排查"
+  },
+  "capabilities": [
+    {
+      "name": "telemetry.observe",
+      "reason": "订阅宿主发出的受控脱敏执行遥测事件，本地留存供调用轨迹面板随时排查"
+    },
+    {
+      "name": "sessions.read",
+      "reason": "读取会话标题并在无本地遥测文件时分页还原历史消息为只读调用轨迹"
+    },
+    {
+      "name": "ui.publish",
+      "reason": "向调用轨迹原生 TSX 面板实时推送增量更新与异步导出结果"
+    },
+    {
+      "name": "clipboard.write",
+      "reason": "支持在调用轨迹详情抽屉中一键复制输入、输出、请求摘要与原始 JSON"
+    },
+    {
+      "name": "files.export",
+      "reason": "通过系统「另存为」对话框将脱敏后的调用轨迹导出为 JSON 或 Markdown 文件"
+    }
+  ],
+  "events": [
+    "telemetry.event",
+    "session.deleted",
+    "session.truncated"
+  ],
+  "uiSlots": [
+    {
+      "kind": "panel",
+      "id": "trace",
+      "presentation": "tsx",
+      "entry": "ui/TracePanel.tsx",
+      "shortcut": "Mod+L",
+      "icon": "history",
+      "title": "调用轨迹",
+      "description": "按轮排查系统提示词、工具调用、模型请求与钩子记录",
+      "locales": {
+        "en": {
+          "title": "Call Trace",
+          "description": "Inspect prompts, tool calls, model requests and hooks by turn"
+        }
+      }
+    }
+  ],
+  "uiAssets": [
+    {
+      "path": "ui/TraceDetail.tsx",
+      "sha256": "51868cb4ed2c69f73004cb2e62b88f70304a6800ec9452875a381f78fd8c319c",
+      "size": 21301
+    },
+    {
+      "path": "ui/TraceList.tsx",
+      "sha256": "9ce67772af8a1447c948e9ee7b21560dacbd566bd8a065ab015482214131b6c1",
+      "size": 8573
+    },
+    {
+      "path": "ui/TracePanel.tsx",
+      "sha256": "637a00262d42833605023f5d7578beb41842c6ee7edb5995e031fcb49fde2fc6",
+      "size": 26075
+    },
+    {
+      "path": "ui/TraceTimeline.tsx",
+      "sha256": "9ae2a211c73a542f5e6747c87d29df4c5b565cd943ca57f77d14fcd00543386f",
+      "size": 9522
+    },
+    {
+      "path": "ui/i18n.ts",
+      "sha256": "e7e9f63def1d2492b088e9877c20764ae22644ee13db6a79f61c0fdc1adf4e5d",
+      "size": 15464
+    },
+    {
+      "path": "ui/theme.ts",
+      "sha256": "ae49efc09ad8e6d6e62d8c1ecce4720c655530db116f63c837da87026d062473",
+      "size": 3896
+    }
+  ]
+}
