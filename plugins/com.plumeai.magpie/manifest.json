@@ -1,7 +1,7 @@
 {
   "manifestVersion": 2,
   "id": "com.plumeai.magpie",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "displayName": "Magpie",
   "description": "将 Magpie 的模型网关、默认模型、全局指令、技能与 MCP 服务同步到 Plume（连接与密钥由 Magpie 统一管理）。",
   "api": {
@@ -11,6 +11,9 @@
   },
   "runtime": "native-bin",
   "providers": true,
+  "inject": [
+    "plume.mcp"
+  ],
   "artifacts": {
     "darwin-arm64": {
       "path": "bin/darwin-arm64/plugin",

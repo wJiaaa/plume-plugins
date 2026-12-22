@@ -16,7 +16,7 @@ const (
 	// PluginID 是本市场插件在 Plume v2 插件生态中的唯一标识。
 	PluginID = "com.plumeai.magpie"
 	// PluginVersion 是当前插件发布版本（必须与 manifest.json 的 version 字段严格一致）。
-	PluginVersion = "0.1.0"
+	PluginVersion = "0.1.1"
 
 	// ProviderID 是插件向 Plume 暴露的模型供应商标识及默认模型引用前缀。
 	ProviderID  = "magpie"

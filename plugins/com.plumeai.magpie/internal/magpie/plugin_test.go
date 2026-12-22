@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -265,6 +267,77 @@ func TestPluginMCPPermissionDeniedShownCleanlyInUI(t *testing.T) {
 	})
 	if err := doc.Validate(); err != nil {
 		t.Fatalf("english settings doc invalid: %v", err)
+	}
+}
+
+func TestManifestDeclaresPlumeMCPInject(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "manifest.json"))
+	if err != nil {
+		t.Fatalf("read manifest.json: %v", err)
+	}
+	m, err := pluginapi.ParseManifest(raw)
+	if err != nil {
+		t.Fatalf("ParseManifest: %v", err)
+	}
+	if m.Version != PluginVersion {
+		t.Fatalf("manifest version = %q, want PluginVersion %q", m.Version, PluginVersion)
+	}
+	hasExternalMCPCap := false
+	for _, c := range m.Capabilities {
+		if c.Name == pluginapi.CapMCPExternalManage {
+			hasExternalMCPCap = true
+			break
+		}
+	}
+	if !hasExternalMCPCap {
+		t.Fatalf("manifest must declare %q capability", pluginapi.CapMCPExternalManage)
+	}
+	if !slices.Contains(m.Inject, pluginapi.MCPServiceName) {
+		t.Fatalf("manifest must declare inject %q to call plume.mcp/sync, got inject=%v", pluginapi.MCPServiceName, m.Inject)
+	}
+}
+
+func TestPluginMCPNonAuthPermissionDeniedShownAsError(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(MCPConfigPath(dir), []byte(`{"mcpServers":{"s1":{"command":"echo"}}}`), 0o600); err != nil {
+		t.Fatalf("write mcp.json: %v", err)
+	}
+
+	p, err := New(Options{
+		DataDir:     dir,
+		HomeDir:     dir,
+		DisablePoll: true,
+		Logf:        func(string, ...any) {},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	_ = plugintest.New(t, p.Server(),
+		plugintest.WithAllCapabilities(),
+		plugintest.WithServiceHandler(pluginapi.MCPServiceName, func(_ context.Context, _ pluginapi.ServiceCallRequest) (pluginapi.ServiceCallResponse, error) {
+			return pluginapi.ServiceCallResponse{}, pluginapi.NewError(
+				pluginapi.CodePermissionDenied,
+				`plugin "com.plumeai.magpie" did not declare inject dependency on service "plume.mcp"`,
+			)
+		}),
+	)
+
+	waitUntil(t, 2*time.Second, func() bool {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		return p.lastMCPReady
+	}, "initial mcp sync finished")
+
+	p.mu.Lock()
+	status := p.lastMCPStatus
+	errText := p.lastMCPErr
+	p.mu.Unlock()
+	if status != mcpSyncError {
+		t.Fatalf("non-authorization permission_denied must map to mcpSyncError, got status=%v", status)
+	}
+	if !strings.Contains(errText, "inject") {
+		t.Fatalf("expected original error message preserved, got %q", errText)
 	}
 }
 

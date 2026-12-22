@@ -15,6 +15,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -183,6 +184,12 @@ func validatePluginEntry(dir, expectedID string, strictI18n bool, report, warn f
 	if err != nil {
 		report(where, fmt.Sprintf("manifest.json 校验失败：%v", err))
 		return
+	}
+	for _, cap := range m.Capabilities {
+		if cap.Name == pluginapi.CapMCPExternalManage && !slices.Contains(m.Inject, pluginapi.MCPServiceName) {
+			report(where, fmt.Sprintf("manifest 声明能力 %q 时必须在 inject 中声明 %q", pluginapi.CapMCPExternalManage, pluginapi.MCPServiceName))
+			break
+		}
 	}
 	if m.ID != expectedID {
 		report(where, fmt.Sprintf("manifest.id (%q) 与目录名 (%q) 不一致", m.ID, expectedID))

@@ -344,7 +344,7 @@ func (p *Plugin) syncMCP(ctx context.Context, host *pluginsdk.Host, force bool) 
 	case err == nil:
 		p.lastMCPStatus = mcpSyncOK
 		p.lastMCPErr = ""
-	case isPermissionDenied(err):
+	case isExternalMCPAuthDenied(err):
 		p.lastMCPStatus = mcpSyncAuthDenied
 		p.lastMCPErr = ""
 	default:
@@ -665,7 +665,14 @@ func statFileSig(path string) fileSig {
 	}
 }
 
-func isPermissionDenied(err error) bool {
+// isExternalMCPAuthDenied 仅识别宿主因缺少「托管外部 MCP」显式用户授权返回的拒绝错误，
+// 避免将缺失 inject 声明、插件停用等其他 permission_denied 误判为「待授权」并吞掉原始错误。
+func isExternalMCPAuthDenied(err error) bool {
 	var perr *pluginapi.Error
-	return errors.As(err, &perr) && perr.Code == pluginapi.CodePermissionDenied
+	if !errors.As(err, &perr) || perr.Code != pluginapi.CodePermissionDenied {
+		return false
+	}
+	msg := strings.ToLower(perr.Message)
+	return strings.Contains(msg, "explicit user authorization") ||
+		(strings.Contains(msg, "external") && strings.Contains(msg, "authorization"))
 }
