@@ -5,6 +5,7 @@ package acpruntime
 import (
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"sort"
 	"strings"
 
@@ -12,16 +13,19 @@ import (
 	"github.com/wJiaaa/plume/pkg/pluginapi"
 )
 
+var dispatchChildIDPattern = regexp.MustCompile(`(?i)(?:conversation[_\s-]?id|child[_\s-]?(?:session[_\s-]?)?id|subagent[_\s-]?id|thread[_\s-]?id)\s*[:=]\s*["'\x60]?([0-9a-f]{8,}(?:-[0-9a-f]{4,}){0,4}|[A-Za-z0-9][A-Za-z0-9._-]{5,})`)
+
 type trackedToolCall struct {
-	toolName       string
-	kind           string
-	rawInput       map[string]any
-	started        bool
-	done           bool
-	lastOutput     string
-	hasOutput      bool
-	diffs          []acpkit.FileDiff
-	willWriteState map[string]pluginapi.EngineFilePreImageState
+	toolName          string
+	kind              string
+	rawInput          map[string]any
+	started           bool
+	done              bool
+	lastOutput        string
+	hasOutput         bool
+	dispatchedChildID string
+	diffs             []acpkit.FileDiff
+	willWriteState    map[string]pluginapi.EngineFilePreImageState
 }
 
 type pendingWillWrite struct {
@@ -224,6 +228,8 @@ func (s *turnStreamState) handleToolEvent(upd acpkit.RawSessionUpdate) {
 		s.emit(ev)
 	}
 
+	s.observeSubagentDispatch(rawID, toolName, firstExplicitToolName(upd), inputCopy, upd, finalOut, norm.IsError)
+
 	if guard := s.backgroundGuard(); guard != nil && s.nativeSessionID != "" {
 		rawInMap := rawInputMapFromUpdate(upd)
 		rawName := firstExplicitToolName(upd)
@@ -246,15 +252,24 @@ func (s *turnStreamState) handleToolEvent(upd acpkit.RawSessionUpdate) {
 
 func (s *turnStreamState) relayToolToSubagent(childID, toolCallID string, upd acpkit.RawSessionUpdate) {
 	norm := NormalizeToolUpdate(upd)
-	line := norm.Title
-	if line == "" {
-		line = norm.ToolName
+	line := strings.TrimSpace(norm.Title)
+	if line == "" || strings.EqualFold(line, "tool") || strings.EqualFold(line, "other") {
+		if cmd := strings.TrimSpace(strField(norm.RawInput, "command")); cmd != "" {
+			line = cmd
+		} else if norm.ToolName != "" {
+			line = norm.ToolName
+		}
 	}
 	if p := strings.TrimSpace(strField(norm.RawInput, "path")); p != "" && !strings.Contains(line, p) {
 		line = strings.TrimSpace(line + " " + p)
 	}
-	if norm.Status != "" {
-		line = fmt.Sprintf("[%s] %s", norm.Status, line)
+	status := strings.ToLower(strings.TrimSpace(norm.Status))
+	// 丢弃尚无具体命令或工具名的空白 pending 占位更新，避免在子代理活动流中刷入 "[pending] tool"。
+	if (line == "" || strings.EqualFold(line, "tool") || strings.EqualFold(line, "other")) && (status == "" || status == "pending") {
+		return
+	}
+	if status != "" {
+		line = fmt.Sprintf("[%s] %s", status, line)
 	}
 	s.subagent.HandleActivity(acpkit.ChildActivity{
 		ChildID:     childID,
@@ -262,6 +277,141 @@ func (s *turnStreamState) relayToolToSubagent(childID, toolCallID string, upd ac
 		ToolCallKey: toolCallID,
 		IsToolCall:  true,
 	})
+}
+
+// observeSubagentDispatch 将主会话的 invoke_subagent / spawn_agent 派发入参（Role、Prompt、Model、Description）
+// 与返回结果中的子会话 ID 关联至 SubagentTranslator，补齐后续中继子工具流缺失的角色、标题与任务简报。
+func (s *turnStreamState) observeSubagentDispatch(
+	toolCallID, canonName, rawName string,
+	input map[string]any,
+	upd acpkit.RawSessionUpdate,
+	outputText string,
+	isError bool,
+) {
+	if isError || s.subagent == nil || !isSubagentDispatchToolName(canonName, rawName) {
+		return
+	}
+	childID := extractDispatchedSubagentID(upd, outputText)
+	if childID == "" {
+		return
+	}
+	s.mu.Lock()
+	tc := s.tools[toolCallID]
+	if tc != nil && tc.dispatchedChildID == childID {
+		s.mu.Unlock()
+		return
+	}
+	if tc != nil {
+		tc.dispatchedChildID = childID
+	}
+	s.mu.Unlock()
+
+	agent := FirstStr(input, "Role", "role", "agent", "Agent", "TypeName", "typeName", "type_name", "subagent_type")
+	prompt := FirstStr(input, "Prompt", "prompt", "instruction", "Instruction", "task", "Task")
+	desc := FirstStr(input, "Description", "description", "Title", "title", "Label", "label")
+	if desc == "" {
+		desc = firstNonEmptySummaryLine(prompt, 72)
+	}
+	label := FirstNonEmpty(FirstStr(input, "Role", "role"), desc, agent)
+	model := FirstStr(input, "Model", "model")
+	if strings.EqualFold(model, "inherit") {
+		model = ""
+	}
+	s.subagent.HandleActivity(acpkit.ChildActivity{
+		ChildID:     childID,
+		Label:       label,
+		Agent:       agent,
+		Description: desc,
+		Prompt:      prompt,
+		Model:       model,
+	})
+}
+
+func isSubagentDispatchToolName(canonName, rawName string) bool {
+	for _, cand := range []string{canonName, rawName} {
+		switch strings.ToLower(strings.TrimSpace(cand)) {
+		case "invoke_subagent", "spawn_agent", "run_subagent":
+			return true
+		}
+	}
+	return false
+}
+
+func extractDispatchedSubagentID(upd acpkit.RawSessionUpdate, outputText string) string {
+	for _, key := range []string{"rawOutput", "output", "content", "_meta"} {
+		if id := findChildIDInAny(upd[key], 0); id != "" {
+			return id
+		}
+	}
+	return extractChildIDFromText(outputText)
+}
+
+func findChildIDInAny(raw any, depth int) string {
+	if raw == nil || depth > 4 {
+		return ""
+	}
+	switch v := raw.(type) {
+	case map[string]any:
+		if id := FirstStr(v,
+			"conversationId", "conversation_id",
+			"childSessionId", "child_session_id",
+			"childId", "child_id",
+			"subagentId", "subagent_id",
+			"threadId", "thread_id",
+		); id != "" {
+			return id
+		}
+		for _, k := range []string{"result", "data", "content", "payload", "subagent", "meta", "_meta", "text"} {
+			if sub, ok := v[k]; ok {
+				if id := findChildIDInAny(sub, depth+1); id != "" {
+					return id
+				}
+			}
+		}
+	case []any:
+		for _, item := range v {
+			if id := findChildIDInAny(item, depth+1); id != "" {
+				return id
+			}
+		}
+	case string:
+		return extractChildIDFromText(v)
+	}
+	return ""
+}
+
+func extractChildIDFromText(text string) string {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return ""
+	}
+	if strings.HasPrefix(trimmed, "{") {
+		var parsed map[string]any
+		if json.Unmarshal([]byte(trimmed), &parsed) == nil {
+			if id := findChildIDInAny(parsed, 0); id != "" {
+				return id
+			}
+		}
+	}
+	if m := dispatchChildIDPattern.FindStringSubmatch(trimmed); len(m) >= 2 {
+		return strings.TrimSpace(m[1])
+	}
+	return ""
+}
+
+func firstNonEmptySummaryLine(s string, maxRunes int) string {
+	for _, rawLine := range strings.Split(strings.ReplaceAll(strings.TrimSpace(s), "\r\n", "\n"), "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" {
+			continue
+		}
+		runes := []rune(line)
+		if len(runes) > maxRunes {
+			return string(runes[:maxRunes-1]) + "…"
+		}
+		return line
+	}
+	return ""
 }
 
 func rollingOutputDelta(prev, next string) string {

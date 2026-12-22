@@ -92,7 +92,7 @@ func newTurnStreamState(
 	st.subagent = acpkit.NewSubagentTranslator(engine.ID, acpkit.DefaultSubagentCoalesce, acpkit.SubagentEmitter{
 		OnStart: func(toolCallID, toolName string, toolInput map[string]any) {
 			rawIn, _ := json.Marshal(toolInput)
-			st.emit(pluginapi.EngineTurnEvent{Kind: "tool_use_start", ToolCallID: toolCallID, ToolName: toolName})
+			st.emit(pluginapi.EngineTurnEvent{Kind: "tool_use_start", ToolCallID: toolCallID, ToolName: toolName, ToolInput: rawIn})
 			st.emit(pluginapi.EngineTurnEvent{Kind: "tool_start", ToolCallID: toolCallID, ToolName: toolName, ToolInput: rawIn})
 		},
 		OnUpdateStart: func(toolCallID, toolName string, toolInput map[string]any) {

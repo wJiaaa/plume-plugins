@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -426,5 +427,119 @@ func TestGenericMetaNamespaceAndVerificationGating(t *testing.T) {
 	}
 	if n := ParseRPCErrorNotice("Verification required (#3501)", func(any) string { return "https://accounts.google.com/ok" }); n == nil || !n.IsVerificationRequired || n.VerificationURL == "" {
 		t.Fatalf("engine with verification hook must classify #3501, got %+v", n)
+	}
+}
+
+func TestTurnStreamObserveInvokeSubagentCorrelatesRelayedTools(t *testing.T) {
+	var (
+		mu     sync.Mutex
+		events []pluginapi.EngineTurnEvent
+	)
+	st := newTurnStreamState(
+		"com.plumeai.antigravity",
+		context.Background(),
+		pluginsdk.EngineTurnRun{},
+		EngineSpec{ID: "antigravity", DisplayName: "Antigravity (ACP)"},
+		EngineHooks{
+			ExtractSubagentParentID: func(toolCallID string, _ acpkit.RawSessionUpdate) (string, bool) {
+				childID, _, ok := strings.Cut(toolCallID, ":")
+				return childID, ok && childID != ""
+			},
+		},
+		acpkit.ApprovalBridgeContext{},
+	)
+	defer st.dispose()
+	// 用内存 emitter 替换真实宿主发射通道，捕获完整子代理工具流。
+	st.subagent = acpkit.NewSubagentTranslator("antigravity", 15*time.Millisecond, acpkit.SubagentEmitter{
+		OnStart: func(toolCallID, toolName string, toolInput map[string]any) {
+			rawIn, _ := json.Marshal(toolInput)
+			mu.Lock()
+			events = append(events,
+				pluginapi.EngineTurnEvent{Kind: "tool_use_start", ToolCallID: toolCallID, ToolName: toolName, ToolInput: rawIn},
+				pluginapi.EngineTurnEvent{Kind: "tool_start", ToolCallID: toolCallID, ToolName: toolName, ToolInput: rawIn},
+			)
+			mu.Unlock()
+		},
+		OnUpdateStart: func(toolCallID, toolName string, toolInput map[string]any) {
+			rawIn, _ := json.Marshal(toolInput)
+			mu.Lock()
+			events = append(events, pluginapi.EngineTurnEvent{Kind: "tool_start", ToolCallID: toolCallID, ToolName: toolName, ToolInput: rawIn})
+			mu.Unlock()
+		},
+		OnDelta: func(toolCallID, delta string) {
+			mu.Lock()
+			events = append(events, pluginapi.EngineTurnEvent{Kind: "tool_output_delta", ToolCallID: toolCallID, ToolName: "subagent", ToolOutput: delta})
+			mu.Unlock()
+		},
+		OnDone: func(toolCallID, toolName, output string, isErr bool) {
+			mu.Lock()
+			events = append(events, pluginapi.EngineTurnEvent{Kind: "tool_done", ToolCallID: toolCallID, ToolName: toolName, ToolOutput: output, IsError: isErr})
+			mu.Unlock()
+		},
+	})
+
+	// 1. 先由主会话调用 invoke_subagent 并在完成结果中返回 conversationId。
+	st.handleToolEvent(acpkit.RawSessionUpdate{
+		"sessionUpdate": "tool_call",
+		"toolCallId":    "call-invoke-1",
+		"toolName":      "invoke_subagent",
+		"status":        "in_progress",
+		"rawInput": map[string]any{
+			"Role":     "Business Reviewer",
+			"TypeName": "research",
+			"Prompt":   "审查重要业务规则与场景对照\n列出所有偏差",
+			"Model":    "inherit",
+		},
+	})
+	st.handleToolEvent(acpkit.RawSessionUpdate{
+		"sessionUpdate": "tool_call_update",
+		"toolCallId":    "call-invoke-1",
+		"toolName":      "invoke_subagent",
+		"status":        "completed",
+		"rawOutput": map[string]any{
+			"conversationId": "d7daf9d7-1111-2222",
+			"status":         "launched",
+		},
+	})
+
+	// 2. 紧随其后的中继子工具经历 pending(空占位应丢弃) -> pending -> in_progress -> completed。
+	st.handleToolEvent(acpkit.RawSessionUpdate{
+		"sessionUpdate": "tool_call",
+		"toolCallId":    "d7daf9d7-1111-2222:cmd-1",
+		"title":         "tool",
+		"status":        "pending",
+	})
+	for _, status := range []string{"pending", "in_progress", "completed"} {
+		st.handleToolEvent(acpkit.RawSessionUpdate{
+			"sessionUpdate": "tool_call_update",
+			"toolCallId":    "d7daf9d7-1111-2222:cmd-1",
+			"title":         "git show HEAD:opsx.mjs",
+			"status":        status,
+		})
+	}
+	st.finishAll()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(events) < 3 {
+		t.Fatalf("expected subagent events emitted, got %+v", events)
+	}
+	if events[0].Kind != "tool_use_start" || len(events[0].ToolInput) == 0 {
+		t.Fatalf("tool_use_start must carry initial ToolInput, got %+v", events[0])
+	}
+	var startIn map[string]any
+	if err := json.Unmarshal(events[0].ToolInput, &startIn); err != nil {
+		t.Fatalf("decode start ToolInput: %v", err)
+	}
+	if startIn["agent"] != "Business Reviewer" || startIn["label"] != "Business Reviewer" ||
+		startIn["description"] != "审查重要业务规则与场景对照" || startIn["prompt"] != "审查重要业务规则与场景对照\n列出所有偏差" {
+		t.Fatalf("invoke_subagent metadata not propagated to subagent start: %+v", startIn)
+	}
+	if _, hasModel := startIn["model"]; hasModel {
+		t.Fatalf("sentinel model=inherit must be omitted, got %+v", startIn)
+	}
+	doneEv := events[len(events)-1]
+	if doneEv.Kind != "tool_done" || doneEv.ToolOutput != "[completed] git show HEAD:opsx.mjs" {
+		t.Fatalf("expected single deduplicated completed line in final output, got %+v", doneEv)
 	}
 }

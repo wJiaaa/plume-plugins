@@ -28,25 +28,28 @@ type SubagentEmitter struct {
 }
 
 type subagentTrackState struct {
-	childID     string
-	toolCallID  string
-	label       string
-	agent       string
-	description string
-	prompt      string
-	model       string
-	activity    string
-	toolCalls   int
-	seenTools   map[string]bool
-	lines       []string
-	linesBytes  int
-	truncated   bool
-	pending     []string
-	status      string
-	tokens      int
-	finished    bool
-	isError     bool
-	flushTimer  *time.Timer
+	childID        string
+	toolCallID     string
+	label          string
+	agent          string
+	description    string
+	prompt         string
+	model          string
+	activity       string
+	toolCalls      int
+	seenTools      map[string]bool
+	toolLineIdx    map[string]int
+	toolPendingIdx map[string]int
+	toolLastLine   map[string]string
+	lines          []string
+	linesBytes     int
+	truncated      bool
+	pending        []string
+	status         string
+	tokens         int
+	finished       bool
+	isError        bool
+	flushTimer     *time.Timer
 }
 
 // SubagentTranslator 将协议层子代理活动翻译为标准 `subagent-<childId>` 工具事件流。
@@ -91,6 +94,7 @@ func (t *SubagentTranslator) HandleActivity(act ChildActivity) {
 	}
 	st, exists := t.children[childID]
 	var startInput, updateInput map[string]any
+	metaChanged := false
 	if !exists {
 		lbl := strings.TrimSpace(act.Label)
 		if lbl == "" {
@@ -103,14 +107,11 @@ func (t *SubagentTranslator) HandleActivity(act ChildActivity) {
 		}
 		st.mergeMeta(act)
 		t.children[childID] = st
-		startInput = t.buildToolInput(st)
 	} else if st.finished {
 		t.mu.Unlock()
 		return
 	} else {
-		if st.mergeMeta(act) {
-			updateInput = t.buildToolInput(st)
-		}
+		metaChanged = st.mergeMeta(act)
 	}
 
 	if act.IsToolCall {
@@ -121,29 +122,38 @@ func (t *SubagentTranslator) HandleActivity(act ChildActivity) {
 			if !st.seenTools[act.ToolCallKey] {
 				st.seenTools[act.ToolCallKey] = true
 				st.toolCalls++
-				updateInput = t.buildToolInput(st)
+				metaChanged = true
 			}
 		} else {
 			st.toolCalls++
-			updateInput = t.buildToolInput(st)
+			metaChanged = true
 		}
 	}
 	if act.Tokens > st.tokens {
 		st.tokens = act.Tokens
 	}
 	if line := strings.TrimSpace(enginekit.SanitizeUTF8(act.Line)); line != "" {
-		st.appendLine(line)
-		st.activity = line
-		if st.flushTimer == nil {
-			cid := childID
-			st.flushTimer = time.AfterFunc(t.coalesce, func() { t.flushChild(cid) })
+		if st.appendOrUpdateLine(strings.TrimSpace(act.ToolCallKey), line) {
+			if cleanAct := stripSubagentStatusTag(line); cleanAct != "" {
+				st.activity = cleanAct
+			}
+			if st.flushTimer == nil {
+				cid := childID
+				st.flushTimer = time.AfterFunc(t.coalesce, func() { t.flushChild(cid) })
+			}
 		}
 	}
 	if act.IsError {
 		st.isError = true
 	}
-	if act.Status != "" {
+	if act.Status != "" && act.Status != st.status {
 		st.status = act.Status
+		metaChanged = true
+	}
+	if !exists {
+		startInput = t.buildToolInput(st)
+	} else if metaChanged {
+		updateInput = t.buildToolInput(st)
 	}
 
 	var doneCallID, doneOut string
@@ -155,6 +165,7 @@ func (t *SubagentTranslator) HandleActivity(act ChildActivity) {
 			st.flushTimer = nil
 		}
 		st.pending = nil
+		st.toolPendingIdx = nil
 		st.finished = true
 		if isErrorSubagentStatus(act.Status) {
 			st.isError = true
@@ -357,12 +368,13 @@ func (t *SubagentTranslator) FinishAll(isError bool, reason string) {
 			continue
 		}
 		st.pending = nil
+		st.toolPendingIdx = nil
 		st.finished = true
 		if isError {
 			st.isError = true
 		}
 		if r := strings.TrimSpace(reason); r != "" && len(st.lines) == 0 {
-			st.appendLine(r)
+			st.appendOrUpdateLine("", r)
 		}
 		toEmit = append(toEmit, pendingDone{
 			callID: st.toolCallID,
@@ -386,6 +398,7 @@ func (t *SubagentTranslator) Dispose() {
 			st.flushTimer = nil
 		}
 		st.pending = nil
+		st.toolPendingIdx = nil
 	}
 	t.mu.Unlock()
 }
@@ -406,6 +419,7 @@ func (t *SubagentTranslator) flushChild(childID string) {
 	}
 	delta := strings.Join(st.pending, "\n") + "\n"
 	st.pending = nil
+	st.toolPendingIdx = nil
 	st.flushTimer = nil
 	callID := st.toolCallID
 	t.mu.Unlock()
@@ -433,9 +447,10 @@ func (t *SubagentTranslator) emitDoneOnce(callID, out string, isErr bool) {
 
 func (t *SubagentTranslator) buildToolInput(st *subagentTrackState) map[string]any {
 	in := map[string]any{
-		"childId":  st.childID,
-		"label":    st.label,
-		"provider": t.provider,
+		"childId":        st.childID,
+		"childSessionId": st.childID,
+		"label":          st.label,
+		"provider":       t.provider,
 	}
 	if st.agent != "" {
 		in["agent"] = st.agent
@@ -449,6 +464,12 @@ func (t *SubagentTranslator) buildToolInput(st *subagentTrackState) map[string]a
 	if st.model != "" {
 		in["model"] = st.model
 	}
+	if st.status != "" {
+		in["status"] = st.status
+	}
+	if st.activity != "" {
+		in["activity"] = st.activity
+	}
 	if st.toolCalls > 0 {
 		in["toolCalls"] = st.toolCalls
 	}
@@ -458,8 +479,10 @@ func (t *SubagentTranslator) buildToolInput(st *subagentTrackState) map[string]a
 func (st *subagentTrackState) mergeMeta(act ChildActivity) bool {
 	changed := false
 	if lbl := strings.TrimSpace(act.Label); lbl != "" && lbl != st.label {
-		st.label = lbl
-		changed = true
+		if isPlaceholderSubagentLabel(st.label) || !isPlaceholderSubagentLabel(lbl) {
+			st.label = lbl
+			changed = true
+		}
 	}
 	if a := strings.TrimSpace(act.Agent); a != "" && a != st.agent {
 		st.agent = a
@@ -473,6 +496,22 @@ func (st *subagentTrackState) mergeMeta(act ChildActivity) bool {
 		st.prompt = p
 		changed = true
 	}
+	if st.description == "" && st.prompt != "" {
+		if derived := summarizeSubagentPrompt(st.prompt, 72); derived != "" {
+			st.description = derived
+			changed = true
+		}
+	}
+	if isPlaceholderSubagentLabel(st.label) {
+		preferred := strings.TrimSpace(st.description)
+		if preferred == "" {
+			preferred = strings.TrimSpace(st.agent)
+		}
+		if preferred != "" && preferred != st.label {
+			st.label = preferred
+			changed = true
+		}
+	}
 	if m := strings.TrimSpace(act.Model); m != "" && m != st.model {
 		st.model = m
 		changed = true
@@ -480,14 +519,97 @@ func (st *subagentTrackState) mergeMeta(act ChildActivity) bool {
 	return changed
 }
 
-func (st *subagentTrackState) appendLine(line string) {
+// appendOrUpdateLine 按 toolCallKey 原地更新同一条中继工具的状态跃迁（如 pending -> in_progress -> completed），
+// 并在 250ms 合并窗口内折叠重复行，避免单次调用膨胀为多条重复记录。
+func (st *subagentTrackState) appendOrUpdateLine(toolCallKey, line string) bool {
+	if toolCallKey != "" {
+		if st.toolLastLine == nil {
+			st.toolLastLine = make(map[string]string)
+		}
+		if st.toolLastLine[toolCallKey] == line {
+			return false
+		}
+		if st.toolLineIdx == nil {
+			st.toolLineIdx = make(map[string]int)
+		}
+		if idx, exists := st.toolLineIdx[toolCallKey]; exists && idx >= 0 && idx < len(st.lines) {
+			deltaBytes := len(line) - len(st.lines[idx])
+			if st.linesBytes+deltaBytes > maxSubagentOutputBytes {
+				st.truncated = true
+				return false
+			}
+			st.lines[idx] = line
+			st.linesBytes += deltaBytes
+			st.toolLastLine[toolCallKey] = line
+			if st.toolPendingIdx == nil {
+				st.toolPendingIdx = make(map[string]int)
+			}
+			if pIdx, pOK := st.toolPendingIdx[toolCallKey]; pOK && pIdx >= 0 && pIdx < len(st.pending) {
+				st.pending[pIdx] = line
+			} else {
+				st.pending = append(st.pending, line)
+				st.toolPendingIdx[toolCallKey] = len(st.pending) - 1
+			}
+			return true
+		}
+	}
 	if st.linesBytes+len(line)+1 > maxSubagentOutputBytes {
 		st.truncated = true
-		return
+		return false
 	}
 	st.lines = append(st.lines, line)
 	st.linesBytes += len(line) + 1
 	st.pending = append(st.pending, line)
+	if toolCallKey != "" {
+		st.toolLastLine[toolCallKey] = line
+		st.toolLineIdx[toolCallKey] = len(st.lines) - 1
+		if st.toolPendingIdx == nil {
+			st.toolPendingIdx = make(map[string]int)
+		}
+		st.toolPendingIdx[toolCallKey] = len(st.pending) - 1
+	}
+	return true
+}
+
+func isPlaceholderSubagentLabel(label string) bool {
+	trimmed := strings.TrimSpace(label)
+	return trimmed == "" || trimmed == "Subagent" || strings.HasPrefix(trimmed, "Subagent ")
+}
+
+func summarizeSubagentPrompt(prompt string, maxRunes int) string {
+	for _, rawLine := range strings.Split(strings.ReplaceAll(strings.TrimSpace(prompt), "\r\n", "\n"), "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" {
+			continue
+		}
+		runes := []rune(line)
+		if len(runes) > maxRunes {
+			return string(runes[:maxRunes-1]) + "…"
+		}
+		return line
+	}
+	return ""
+}
+
+func stripSubagentStatusTag(line string) string {
+	trimmed := strings.TrimSpace(line)
+	if !strings.HasPrefix(trimmed, "[") {
+		return trimmed
+	}
+	closeIdx := strings.IndexByte(trimmed, ']')
+	if closeIdx <= 1 || closeIdx > 24 {
+		return trimmed
+	}
+	tag := strings.ToLower(strings.TrimSpace(trimmed[1:closeIdx]))
+	switch tag {
+	case "pending", "queued", "in_progress", "in-progress", "running", "working",
+		"completed", "done", "succeeded", "success",
+		"failed", "error", "errored", "cancelled", "canceled", "stopped":
+		if body := strings.TrimSpace(trimmed[closeIdx+1:]); body != "" {
+			return body
+		}
+	}
+	return trimmed
 }
 
 func (st *subagentTrackState) finalOutput() string {

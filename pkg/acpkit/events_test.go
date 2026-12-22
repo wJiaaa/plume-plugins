@@ -422,3 +422,108 @@ func TestWave3CSessionInfoPlanNoticeTerminalAndFileURIDiffs(t *testing.T) {
 		t.Fatalf("BuildFileWillWriteEvent must normalize file:// URI: ev=%+v err=%v", evURI, err)
 	}
 }
+
+func TestSubagentTranslatorDeduplicatesStatusTransitionsAndUpgradesMeta(t *testing.T) {
+	var (
+		mu      sync.Mutex
+		starts  []map[string]any
+		updates []map[string]any
+		deltas  []string
+		dones   []string
+	)
+	deltaCh := make(chan struct{}, 8)
+
+	tr := NewSubagentTranslator("antigravity", 15*time.Millisecond, SubagentEmitter{
+		OnStart: func(_, _ string, in map[string]any) {
+			mu.Lock()
+			starts = append(starts, in)
+			mu.Unlock()
+		},
+		OnUpdateStart: func(_, _ string, in map[string]any) {
+			mu.Lock()
+			updates = append(updates, in)
+			mu.Unlock()
+		},
+		OnDelta: func(_, delta string) {
+			mu.Lock()
+			deltas = append(deltas, delta)
+			mu.Unlock()
+			select {
+			case deltaCh <- struct{}{}:
+			default:
+			}
+		},
+		OnDone: func(_, _, out string, _ bool) {
+			mu.Lock()
+			dones = append(dones, out)
+			mu.Unlock()
+		},
+	})
+	defer tr.Dispose()
+
+	// 1. 同一窗口内 3 条命令各自 pending -> in_progress -> completed，必须原地折叠为 3 条记录。
+	cmds := []struct {
+		id  string
+		cmd string
+	}{
+		{"c1", "git rev-parse HEAD"},
+		{"c2", "git grep -n progress"},
+		{"c3", "git show HEAD:opsx.mjs"},
+	}
+	for _, item := range cmds {
+		for _, st := range []string{"pending", "in_progress", "completed"} {
+			tr.HandleActivity(ChildActivity{
+				ChildID:     "d7daf9d7-1234",
+				Line:        "[" + st + "] " + item.cmd,
+				ToolCallKey: "d7daf9d7-1234:" + item.id,
+				IsToolCall:  true,
+			})
+		}
+	}
+
+	select {
+	case <-deltaCh:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for coalesced delta")
+	}
+
+	// 2. 迟到的派发元数据必须覆盖占位 label，并同步补齐 agent/description/prompt/model/childSessionId。
+	tr.HandleActivity(ChildActivity{
+		ChildID:     "d7daf9d7-1234",
+		Label:       "业务规则复核",
+		Agent:       "业务规则复核",
+		Description: "审查重要业务规则与场景对照",
+		Prompt:      "审查重要业务规则与场景对照\n核验全部边界条件",
+		Model:       "gemini-pro",
+	})
+	tr.FinishAll(false, "")
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(starts) != 1 || starts[0]["childSessionId"] != "d7daf9d7-1234" {
+		t.Fatalf("expected initial start with childSessionId, got %+v", starts)
+	}
+	if len(updates) == 0 {
+		t.Fatal("expected metadata upgrade emitted via OnUpdateStart")
+	}
+	lastUpd := updates[len(updates)-1]
+	if lastUpd["label"] != "业务规则复核" || lastUpd["agent"] != "业务规则复核" ||
+		lastUpd["description"] != "审查重要业务规则与场景对照" || lastUpd["model"] != "gemini-pro" ||
+		lastUpd["activity"] != "git show HEAD:opsx.mjs" || lastUpd["toolCalls"] != 3 {
+		t.Fatalf("unexpected upgraded subagent tool input: %+v", lastUpd)
+	}
+	if len(deltas) == 0 {
+		t.Fatal("expected coalesced delta")
+	}
+	deltaLines := strings.Split(strings.TrimSpace(deltas[0]), "\n")
+	if len(deltaLines) != 3 {
+		t.Fatalf("expected 3 deduplicated lines in delta instead of 9, got %d: %q", len(deltaLines), deltaLines)
+	}
+	if len(dones) != 1 {
+		t.Fatalf("expected 1 done event, got %d", len(dones))
+	}
+	doneLines := strings.Split(strings.TrimSpace(dones[0]), "\n")
+	if len(doneLines) != 3 || doneLines[0] != "[completed] git rev-parse HEAD" || doneLines[2] != "[completed] git show HEAD:opsx.mjs" {
+		t.Fatalf("expected 3 deduplicated final lines, got %q", doneLines)
+	}
+}
