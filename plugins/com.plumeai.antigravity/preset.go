@@ -16,7 +16,7 @@ import (
 
 const (
 	PluginID       = "com.plumeai.antigravity"
-	PluginVersion  = "0.1.1"
+	PluginVersion  = "0.1.2"
 	EngineID       = antigravity.EngineID
 	SettingsSlotID = "antigravity-settings"
 )
