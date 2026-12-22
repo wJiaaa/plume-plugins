@@ -239,31 +239,6 @@ func packPluginForDist(opts distOptions, workDir string, se SourceEntry) (Regist
 		}
 		m = built
 
-	case pluginapi.RuntimeNode:
-		tgtStage := filepath.Join(workDir, "pkg-"+se.ID+"-any")
-		if err := copyNodePluginPayload(srcDir, tgtStage, m); err != nil {
-			return RegistryV2Entry{}, err
-		}
-		rawMan, err := os.ReadFile(filepath.Join(tgtStage, "manifest.json"))
-		if err != nil {
-			return RegistryV2Entry{}, err
-		}
-		if opts.Signer != nil {
-			sigBytes, err := signManifestV2(rawMan, opts.Signer.keyID, opts.Signer.priv)
-			if err != nil {
-				return RegistryV2Entry{}, err
-			}
-			if err := writeFileAtomic(filepath.Join(tgtStage, "manifest.sig"), sigBytes, 0o644); err != nil {
-				return RegistryV2Entry{}, err
-			}
-		}
-		relArchive := fmt.Sprintf("packages/%s/%s/any.tgz", se.ID, m.Version)
-		b, err := packStageDir(tgtStage, filepath.Join(opts.OutDir, filepath.FromSlash(relArchive)), relArchive)
-		if err != nil {
-			return RegistryV2Entry{}, err
-		}
-		builds["any"] = b
-
 	default:
 		return RegistryV2Entry{}, fmt.Errorf("不支持的插件 runtime %q", m.Runtime)
 	}

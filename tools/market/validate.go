@@ -216,10 +216,6 @@ func validatePluginEntry(dir, expectedID string, strictI18n bool, report, warn f
 		if err := checkGoPluginIdentityVersion(dir, m.Version); err != nil {
 			report(where, err.Error())
 		}
-	case pluginapi.RuntimeNode:
-		if !fileExists(filepath.Join(dir, "dist", "index.mjs")) && !fileExists(filepath.Join(dir, "package.json")) {
-			report(where, "node 插件缺少 package.json 或 dist/index.mjs")
-		}
 	default:
 		report(where, fmt.Sprintf("不支持的 runtime %q", m.Runtime))
 	}
