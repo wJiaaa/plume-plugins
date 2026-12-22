@@ -23,7 +23,7 @@ jobs:
       - name: 安装 Go
         uses: actions/setup-go@v7
         with:
-          go-version: "1.24"
+          go-version: "1.27.4"
           cache-dependency-path: |
             pkg/go.sum
             tools/market/go.sum
