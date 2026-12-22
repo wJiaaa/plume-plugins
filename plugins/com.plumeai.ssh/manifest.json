@@ -1,0 +1,291 @@
+{
+  "manifestVersion": 2,
+  "id": "com.plumeai.ssh",
+  "version": "0.1.0",
+  "displayName": "SSH 运维台",
+  "description": "加密 SSH 主机库、原生流式终端、SFTP 文件传输、资源监控与强制人工审批运维助手。",
+  "category": "workspace",
+  "icon": "server",
+  "api": {
+    "major": 2,
+    "minMinor": 8,
+    "maxMinor": 8
+  },
+  "runtime": "native-bin",
+  "artifacts": {
+    "darwin-arm64": {
+      "path": "bin/darwin-arm64/plugin",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "size": 1
+    }
+  },
+  "activation": {
+    "mode": "onDemand"
+  },
+  "capabilities": [
+    {
+      "name": "terminal.stream",
+      "reason": "向宿主原生终端控件推送双向 PTY 字节流与窗口尺寸控制"
+    },
+    {
+      "name": "human.request",
+      "reason": "在每次 ssh_run 执行前拉起可编辑命令的人工审批卡"
+    },
+    {
+      "name": "secrets.seal",
+      "reason": "使用宿主按插件派生的子密钥加密保存 SSH 密码与私钥口令"
+    },
+    {
+      "name": "secrets.unseal",
+      "reason": "在建连认证或输出脱敏时解密本插件已保存的 SSH 凭据"
+    },
+    {
+      "name": "store.read",
+      "reason": "读取插件运行偏好及侧栏置顶/分组折叠状态"
+    },
+    {
+      "name": "store.write",
+      "reason": "保存插件运行偏好及侧栏置顶/分组折叠状态"
+    },
+    {
+      "name": "ui.publish",
+      "reason": "向 SSH 独立页、侧栏与设置页实时推送连接、指标、传输与 TOFU 事件"
+    },
+    {
+      "name": "ui.host_action",
+      "reason": "同步活动栏待审批命令角标计数"
+    },
+    {
+      "name": "ui.notifications",
+      "reason": "在远端命令待审批时向顶栏通知中心推送提醒"
+    },
+    {
+      "name": "sessions.read",
+      "reason": "核验运维工具与提示段仅在归属本插件的专属助手会话内生效"
+    }
+  ],
+  "assistantPolicy": {
+    "denyBuiltinTools": [
+      "bash",
+      "powershell",
+      "monitor",
+      "bash_output"
+    ]
+  },
+  "tools": [
+    {
+      "name": "ssh_sessions",
+      "title": "SSH Sessions",
+      "description": "List active SSH terminal sessions, saved hosts, and sanitized ~/.ssh/config entries.",
+      "readOnly": true,
+      "sessionScope": "plugin_owned",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "group": {
+            "type": "string",
+            "description": "Optional host group filter."
+          },
+          "query": {
+            "type": "string",
+            "description": "Optional search keyword."
+          },
+          "offset": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 200
+          }
+        }
+      }
+    },
+    {
+      "name": "ssh_connect",
+      "title": "SSH Connect",
+      "description": "Connect to a saved host or ~/.ssh/config alias using strict TOFU host key verification.",
+      "readOnly": false,
+      "sessionScope": "plugin_owned",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "host_id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "config_alias": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    {
+      "name": "ssh_run",
+      "title": "SSH Run",
+      "description": "Propose and execute a single remote command after mandatory editable human approval.",
+      "readOnly": false,
+      "sessionScope": "plugin_owned",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "session_id": {
+            "type": "string"
+          },
+          "connection_id": {
+            "type": "string"
+          },
+          "command": {
+            "type": "string"
+          },
+          "timeout_sec": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 1800
+          }
+        },
+        "required": [
+          "command"
+        ]
+      }
+    }
+  ],
+  "interceptors": [
+    {
+      "hook": "model.context",
+      "phase": "before",
+      "order": 40
+    }
+  ],
+  "uiSlots": [
+    {
+      "kind": "page",
+      "id": "ssh",
+      "presentation": "tsx",
+      "entry": "ui/SSHPage.tsx",
+      "title": "SSH",
+      "description": "远程服务器监控与流式终端",
+      "icon": "server",
+      "locales": {
+        "en": {
+          "title": "SSH",
+          "description": "Remote monitoring and streaming terminals"
+        }
+      },
+      "order": 40
+    },
+    {
+      "kind": "page_sidebar",
+      "id": "ssh-hosts",
+      "pageId": "ssh",
+      "presentation": "tsx",
+      "entry": "ui/SSHSidebar.tsx",
+      "title": "SSH 主机",
+      "icon": "server",
+      "locales": {
+        "en": {
+          "title": "SSH Hosts"
+        }
+      }
+    },
+    {
+      "kind": "request_card",
+      "id": "ssh-run-card",
+      "presentation": "tsx",
+      "entry": "ui/ApprovalCard.tsx",
+      "title": "SSH 命令审批",
+      "tools": [
+        "ssh_run"
+      ]
+    },
+    {
+      "kind": "settings",
+      "id": "settings",
+      "presentation": "tsx",
+      "entry": "ui/SSHSettings.tsx",
+      "title": "SSH 运维台",
+      "icon": "server",
+      "locales": {
+        "en": {
+          "title": "SSH"
+        }
+      },
+      "order": 40
+    }
+  ],
+  "uiAssets": [
+    {
+      "path": "ui/ApprovalCard.tsx",
+      "sha256": "c61431178e1df8d1038f18926191c5e39f39a4be802a8bdaf5406ead6073ee98",
+      "size": 5561
+    },
+    {
+      "path": "ui/ConnectingStage.tsx",
+      "sha256": "97eb7b078150237359ad45071adb4850cfc65d25e139d7d93945a416d3862b27",
+      "size": 5993
+    },
+    {
+      "path": "ui/HostFormDialog.tsx",
+      "sha256": "1a71f2aaf8627e2074db9e27c7bf65b6f5e7b65c40cd7a4394aca3985fbb0918",
+      "size": 16976
+    },
+    {
+      "path": "ui/ImportBatchDialogs.tsx",
+      "sha256": "f26beb248578bf2778c9d7c393f25f260c2e9da14cbfd4d00f5d5148ef29df5a",
+      "size": 16437
+    },
+    {
+      "path": "ui/PageBanners.tsx",
+      "sha256": "21a1f65b2d1d143e658b862f88759bee2a9152176d2ea637305e79c797531760",
+      "size": 19151
+    },
+    {
+      "path": "ui/SFTPDrawer.tsx",
+      "sha256": "3ba86f0fcb9f542e2d43c24fac0eb055450c3ec448ba469697b9e50061a9d806",
+      "size": 16499
+    },
+    {
+      "path": "ui/SFTPRows.tsx",
+      "sha256": "c6f53db10d2e0b98ea1395ec878e489438dee0a8f1d77061adf4b64ec8fad2d7",
+      "size": 7373
+    },
+    {
+      "path": "ui/SSHPage.tsx",
+      "sha256": "60e78a09af5c440c4818bc68c71e594c37bd391b07a252314a1387df0dd815e6",
+      "size": 27615
+    },
+    {
+      "path": "ui/SSHSettings.tsx",
+      "sha256": "f1a6746a532163b1c637b8a7f3f52a68faf19215cf181beffd9a93b34e4a0d6b",
+      "size": 8633
+    },
+    {
+      "path": "ui/SSHSidebar.tsx",
+      "sha256": "9d8af70b1f94f4395fa121d346c971b6d4c3c741e134eb0df38979cab694c370",
+      "size": 23097
+    },
+    {
+      "path": "ui/SessionTabPill.tsx",
+      "sha256": "6ea6a46f25e603ba1b0778bf3e3c087c4cb17bfc1572798d9df4a15ed909ba52",
+      "size": 3768
+    },
+    {
+      "path": "ui/SidebarRows.tsx",
+      "sha256": "6fede5a901ff7814933e29ea6f71ecb304031af227027d9593725ee530703199",
+      "size": 12994
+    },
+    {
+      "path": "ui/i18n.ts",
+      "sha256": "5b21dbaf0b83b311ca89dd7037e918ec0e89591b81372736e3eb1e72180c8a76",
+      "size": 16790
+    },
+    {
+      "path": "ui/theme.ts",
+      "sha256": "fcc121be64c5d4f6d7866f1ca9e8853d6169ee64621e461befb674508a6e9fa4",
+      "size": 6840
+    }
+  ]
+}

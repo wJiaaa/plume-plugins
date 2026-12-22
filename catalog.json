@@ -228,6 +228,24 @@
       "license": "MIT"
     },
     {
+      "id": "com.plumeai.ssh",
+      "kind": "plugin",
+      "source": "./plugins/com.plumeai.ssh",
+      "author": "Plume",
+      "category": "工具",
+      "keywords": [
+        "ssh",
+        "sftp",
+        "terminal",
+        "ops",
+        "运维",
+        "终端",
+        "服务器"
+      ],
+      "homepage": "https://github.com/wJiaaa/plume-plugins/tree/main/plugins/com.plumeai.ssh",
+      "license": "MIT"
+    },
+    {
       "id": "arxiv",
       "kind": "connector",
       "source": "./connectors/arxiv"
