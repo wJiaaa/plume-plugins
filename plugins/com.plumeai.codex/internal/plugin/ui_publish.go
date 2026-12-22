@@ -90,6 +90,9 @@ func (p *Plugin) hydrateCachesFromStore(ctx context.Context, h *pluginsdk.Host) 
 			} else if p.lastRateLimits == nil && cached.Snapshot != nil {
 				p.lastRateLimits = cached.Snapshot.Clone()
 				p.lastRateLimitsAt = cached.FetchedAtMs
+				if p.lastRateLimits.HasValidWindow() {
+					p.hadActiveRailMeter = true
+				}
 			}
 			p.mu.Unlock()
 		}
@@ -169,10 +172,6 @@ func (p *Plugin) drainRateLimitsPush() {
 			return
 		}
 		p.ratePushPending = false
-		snap := p.lastRateLimits.Clone()
-		authReq := p.lastRateAuthReq
-		isThirdParty := p.lastRateIsThirdParty
-		rateErr := p.lastRateErr
 		settingsMounted := p.settingsMounted
 		p.mu.Unlock()
 
@@ -180,7 +179,7 @@ func (p *Plugin) drainRateLimitsPush() {
 		if h == nil {
 			continue
 		}
-		p.publishRailMeter(h, snap, authReq, isThirdParty, rateErr)
+		p.publishRailMeter(h)
 		if settingsMounted {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			p.publishNativeSettings(ctx, h)
@@ -189,23 +188,30 @@ func (p *Plugin) drainRateLimitsPush() {
 	}
 }
 
-func (p *Plugin) publishRailMeter(h *pluginsdk.Host, snap *protocol.AccountRateLimitSnapshot, authRequired, isThirdParty bool, errMsg string) {
+func (p *Plugin) publishRailMeter(h *pluginsdk.Host) {
 	if h == nil {
 		return
 	}
+	// 因为手动刷新与 account/rateLimits/updated 推送可能并发触发，所以串行化修订号递增与文档发布，防止旧态乱序覆盖新态。
+	p.railPublishMu.Lock()
+	defer p.railPublishMu.Unlock()
+
 	p.mu.Lock()
 	p.railMeterRev++
 	rev := p.railMeterRev
+	in := RailMeterInput{
+		Locale:         h.Locale(),
+		Snapshot:       p.lastRateLimits.Clone(),
+		AuthRequired:   p.lastRateAuthReq,
+		IsThirdParty:   p.lastRateIsThirdParty,
+		Error:          p.lastRateErr,
+		Loading:        p.readingQuota,
+		HadActiveMeter: p.hadActiveRailMeter,
+		NowMs:          time.Now().UnixMilli(),
+	}
 	p.mu.Unlock()
 
-	doc := BuildRailMeterDocument(RailMeterInput{
-		Locale:       h.Locale(),
-		Snapshot:     snap,
-		AuthRequired: authRequired,
-		IsThirdParty: isThirdParty,
-		Error:        errMsg,
-		NowMs:        time.Now().UnixMilli(),
-	})
+	doc := BuildRailMeterDocument(in)
 	if err := enginekit.PublishDocumentExplicit(h, RailMeterID, string(uischema.SlotRailMeter), rev, doc); err != nil && p.logger != nil {
 		p.logger.Warn("Failed to publish rail_meter document", "error", err.Error())
 	}
@@ -238,16 +244,12 @@ func (p *Plugin) handleLocaleChanged(ctx context.Context, _ string, h *pluginsdk
 	p.mu.Lock()
 	settingsMounted := p.settingsMounted
 	railMounted := p.railMeterMounted
-	snap := p.lastRateLimits.Clone()
-	authReq := p.lastRateAuthReq
-	isThirdParty := p.lastRateIsThirdParty
-	rateErr := p.lastRateErr
 	p.mu.Unlock()
 	if settingsMounted {
 		p.publishNativeSettings(ctx, h)
 	}
 	if railMounted {
-		p.publishRailMeter(h, snap, authReq, isThirdParty, rateErr)
+		p.publishRailMeter(h)
 	}
 	return nil
 }

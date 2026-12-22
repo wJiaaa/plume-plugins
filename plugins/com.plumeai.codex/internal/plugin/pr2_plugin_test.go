@@ -5,18 +5,21 @@ import (
 	"context"
 	"encoding/json"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.codex/internal/engine"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.codex/internal/protocol"
 	"github.com/wJiaaa/plume/pkg/pluginapi"
 	"github.com/wJiaaa/plume/pkg/pluginsdk/plugintest"
+	"github.com/wJiaaa/plume/pkg/uischema"
 )
 
 func TestPR2RailMeterThirdPartyToggleAndVersion(t *testing.T) {
-	if PluginVersion != "0.1.1" {
-		t.Fatalf("expected PluginVersion=0.1.1, got %q", PluginVersion)
+	if PluginVersion != "0.1.2" {
+		t.Fatalf("expected PluginVersion=0.1.2, got %q", PluginVersion)
 	}
 	snap := &protocol.AccountRateLimitSnapshot{
 		Primary: &protocol.AccountRateLimitWindow{UsedPercent: 20},
@@ -36,6 +39,248 @@ func TestPR2RailMeterThirdPartyToggleAndVersion(t *testing.T) {
 	})
 	if len(visible.Nodes) == 0 {
 		t.Fatalf("expected visible rail_meter nodes when IsThirdParty=false with valid snapshot")
+	}
+}
+
+func TestRailMeterRefreshPreservesBadgeOnCustomProviderAndErrors(t *testing.T) {
+	rt := newFakeCodexRuntime()
+	var (
+		mu            sync.Mutex
+		modelProvider = "custom"
+		rateLimitMode = "custom_ok"
+		rateReadCount int
+		releaseRateCh = make(chan struct{})
+		blockNextRead bool
+	)
+	rt.onFrame = func(procID, method string, id any, _ map[string]any) bool {
+		switch method {
+		case protocol.MethodConfigRead:
+			mu.Lock()
+			mp := modelProvider
+			mu.Unlock()
+			cfg := map[string]any{}
+			if mp != "" {
+				cfg["model_provider"] = mp
+			}
+			rt.emitJSON(procID, map[string]any{
+				"id":     id,
+				"result": map[string]any{"config": cfg},
+			})
+			return true
+		case protocol.MethodAccountRead:
+			rt.emitJSON(procID, map[string]any{
+				"id":     id,
+				"result": map[string]any{"account": map[string]any{"type": "chatgpt"}},
+			})
+			return true
+		case protocol.MethodAccountRateLimitsRead:
+			mu.Lock()
+			rateReadCount++
+			mode := rateLimitMode
+			shouldBlock := blockNextRead
+			blockNextRead = false
+			ch := releaseRateCh
+			mu.Unlock()
+			if shouldBlock {
+				<-ch
+			}
+			switch mode {
+			case "custom_ok":
+				rt.emitJSON(procID, map[string]any{
+					"id": id,
+					"result": map[string]any{
+						"rateLimits": map[string]any{
+							"planType":  "plus",
+							"primary":   map[string]any{"usedPercent": 36, "windowDurationMins": 300},
+							"secondary": map[string]any{"usedPercent": 92, "windowDurationMins": 10080},
+						},
+					},
+				})
+			case "transient_err":
+				rt.emitJSON(procID, map[string]any{
+					"id":    id,
+					"error": map[string]any{"code": -32000, "message": "upstream 502 bad gateway"},
+				})
+			case "auth_err":
+				rt.emitJSON(procID, map[string]any{
+					"id":    id,
+					"error": map[string]any{"code": 401, "message": "HTTP 401 token_revoked"},
+				})
+			}
+			return true
+		}
+		return false
+	}
+
+	p, err := New(Options{ResolveBinary: rt.Resolve, SpawnProcess: rt.Spawn, DisableIdleTimeout: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Shutdown("test_done")
+
+	h := plugintest.New(t, p.Server(), plugintest.WithAllCapabilities())
+	if err := h.MountUI(pluginapi.UIMountRequest{
+		SurfaceID: RailMeterID,
+		SlotID:    string(uischema.SlotRailMeter),
+		Kind:      pluginapi.UISlotKind(uischema.SlotRailMeter),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 模拟对话推送先建立有效配额快照（与录屏 00:12 一致）。
+	plan := "plus"
+	min5h, minWeek := 300.0, 10080.0
+	p.onRateLimitsPush(&protocol.AccountRateLimitSnapshot{
+		PlanType:  &plan,
+		Primary:   &protocol.AccountRateLimitWindow{UsedPercent: 34, WindowDurationMins: &min5h},
+		Secondary: &protocol.AccountRateLimitWindow{UsedPercent: 92, WindowDurationMins: &minWeek},
+	})
+
+	waitRailDoc := func(afterIdx int, pred func(uischema.Document) bool) (uischema.Document, int) {
+		t.Helper()
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			pubs := h.PublishedUIs()
+			for i := len(pubs) - 1; i >= afterIdx; i-- {
+				if pubs[i].SurfaceID != RailMeterID {
+					continue
+				}
+				doc, derr := uischema.DecodeDocument(pubs[i].Document)
+				if derr == nil && pred(doc) {
+					return doc, len(pubs)
+				}
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for rail_meter doc after index %d (total=%d)", afterIdx, len(h.PublishedUIs()))
+		return uischema.Document{}, len(h.PublishedUIs())
+	}
+
+	hasRefreshBtn := func(doc uischema.Document, wantDisabled bool) bool {
+		for _, n := range doc.Nodes {
+			if n.Kind == uischema.NodeButton && n.ID == "refresh" && n.Disabled == wantDisabled {
+				return true
+			}
+		}
+		return false
+	}
+
+	_, baseIdx := waitRailDoc(0, func(doc uischema.Document) bool {
+		return len(doc.Nodes) >= 3 && hasRefreshBtn(doc, false)
+	})
+
+	// 1. model_provider="custom" 手动刷新：刷新期间应先推 loading 态且全程不得推空文档，完成后更新为 64% 剩余。
+	mu.Lock()
+	blockNextRead = true
+	releaseRateCh = make(chan struct{})
+	mu.Unlock()
+	if err := h.TriggerUIAction(pluginapi.UIActionRequest{
+		SurfaceID: RailMeterID,
+		SlotID:    string(uischema.SlotRailMeter),
+		ActionID:  "refresh",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	loadingDoc, afterLoadingIdx := waitRailDoc(baseIdx, func(doc uischema.Document) bool {
+		return len(doc.Nodes) >= 3 && hasRefreshBtn(doc, true)
+	})
+	if len(loadingDoc.Nodes) == 0 {
+		t.Fatalf("loading rail_meter doc must not hide badge")
+	}
+	close(releaseRateCh)
+
+	refreshedDoc, afterRefreshIdx := waitRailDoc(afterLoadingIdx, func(doc uischema.Document) bool {
+		if !hasRefreshBtn(doc, false) || len(doc.Nodes) < 3 {
+			return false
+		}
+		for _, n := range doc.Nodes {
+			if n.Kind == uischema.NodeProgress {
+				if v, ok := n.NumberValue(); ok && v == 64 {
+					return true
+				}
+			}
+		}
+		return false
+	})
+	if err := refreshedDoc.Validate(); err != nil {
+		t.Fatalf("refreshed rail_meter doc invalid: %v", err)
+	}
+	for i := baseIdx; i < afterRefreshIdx; i++ {
+		pub := h.PublishedUIs()[i]
+		if pub.SurfaceID != RailMeterID {
+			continue
+		}
+		doc, derr := uischema.DecodeDocument(pub.Document)
+		if derr == nil && len(doc.Nodes) == 0 {
+			t.Fatalf("publish[%d] hid rail_meter badge during custom-provider refresh", i)
+		}
+	}
+
+	// 2. 临时 RPC 报错：保留原有配额环并展示错误告警与重试按钮，不得隐藏徽章。
+	mu.Lock()
+	rateLimitMode = "transient_err"
+	mu.Unlock()
+	if err := h.TriggerUIAction(pluginapi.UIActionRequest{
+		SurfaceID: RailMeterID,
+		SlotID:    string(uischema.SlotRailMeter),
+		ActionID:  "refresh",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	errDoc, afterErrIdx := waitRailDoc(afterRefreshIdx, func(doc uischema.Document) bool {
+		if !hasRefreshBtn(doc, false) {
+			return false
+		}
+		hasProgress, hasErr := false, false
+		for _, n := range doc.Nodes {
+			if n.Kind == uischema.NodeProgress {
+				hasProgress = true
+			}
+			if n.Kind == uischema.NodeCallout && strings.Contains(n.Text, "502") {
+				hasErr = true
+			}
+		}
+		return hasProgress && hasErr
+	})
+	if err := errDoc.Validate(); err != nil {
+		t.Fatalf("transient error rail_meter doc invalid: %v", err)
+	}
+
+	// 3. 曾经激活过表盘后遇到明确 401 鉴权错误：保留错误提示与重试按钮，不得静默消失。
+	mu.Lock()
+	modelProvider = ""
+	rateLimitMode = "auth_err"
+	mu.Unlock()
+	// 清掉进程级 config 缓存以反映最新配置。
+	if _, rerr := p.hostPool.Restart(context.Background(), "switch_to_official", "0.179.0"); rerr != nil {
+		t.Fatalf("Restart failed: %v", rerr)
+	}
+	if err := h.TriggerUIAction(pluginapi.UIActionRequest{
+		SurfaceID: RailMeterID,
+		SlotID:    string(uischema.SlotRailMeter),
+		ActionID:  "refresh",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	authDoc, _ := waitRailDoc(afterErrIdx, func(doc uischema.Document) bool {
+		if !hasRefreshBtn(doc, false) {
+			return false
+		}
+		for _, n := range doc.Nodes {
+			if n.Kind == uischema.NodeCallout && strings.Contains(n.Text, "codex login") {
+				return true
+			}
+		}
+		return false
+	})
+	if err := authDoc.Validate(); err != nil {
+		t.Fatalf("auth error rail_meter doc invalid: %v", err)
+	}
+	mu.Lock()
+	gotReads := rateReadCount
+	mu.Unlock()
+	if gotReads != 3 {
+		t.Fatalf("expected 3 manual account/rateLimits/read RPCs, got %d", gotReads)
 	}
 }
 
@@ -115,8 +360,8 @@ func TestPR5PluginExtV1HandshakeCWDCommandsAndBranchActions(t *testing.T) {
 
 	h := plugintest.New(t, p.Server(), plugintest.WithAllCapabilities())
 	hello := h.Hello()
-	if hello.PluginVersion != "0.1.1" {
-		t.Fatalf("expected Hello.PluginVersion=0.1.1, got %q", hello.PluginVersion)
+	if hello.PluginVersion != "0.1.2" {
+		t.Fatalf("expected Hello.PluginVersion=0.1.2, got %q", hello.PluginVersion)
 	}
 	if !slices.Contains(hello.Features, pluginapi.FeatureEngineExtV1) {
 		t.Fatalf("expected FeatureEngineExtV1 in Hello.Features, got %v", hello.Features)

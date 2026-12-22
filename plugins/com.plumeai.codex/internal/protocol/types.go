@@ -203,6 +203,17 @@ func (s *AccountRateLimitSnapshot) Clone() *AccountRateLimitSnapshot {
 	return &cp
 }
 
+// HasValidWindow 报告配额快照是否至少包含一个有效数值的主/次配额窗口。
+func (s *AccountRateLimitSnapshot) HasValidWindow() bool {
+	if s == nil {
+		return false
+	}
+	if s.Primary != nil && !math.IsNaN(s.Primary.UsedPercent) && !math.IsInf(s.Primary.UsedPercent, 0) {
+		return true
+	}
+	return s.Secondary != nil && !math.IsNaN(s.Secondary.UsedPercent) && !math.IsInf(s.Secondary.UsedPercent, 0)
+}
+
 // PluginSettings 表示宿主池与会话协调器读取的 Codex 插件配置。
 type PluginSettings struct {
 	OverridePath  string   `json:"overridePath"`

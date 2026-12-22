@@ -22,27 +22,20 @@ func (p *Plugin) handleUIMount(ctx context.Context, req pluginapi.UIMountRequest
 	if string(req.Kind) == string(uischema.SlotRailMeter) || req.SurfaceID == RailMeterID {
 		p.mu.Lock()
 		p.railMeterMounted = true
-		snap := p.lastRateLimits.Clone()
-		authReq := p.lastRateAuthReq
-		isThirdParty := p.lastRateIsThirdParty
-		errMsg := p.lastRateErr
 		p.mu.Unlock()
-		p.publishRailMeter(h, snap, authReq, isThirdParty, errMsg)
+		p.publishRailMeter(h)
 		return nil
 	}
 
 	if string(req.Kind) == string(uischema.SlotNativeSettings) || req.SlotID == NativeSettingsID || req.SurfaceID == NativeSettingsID {
 		p.mu.Lock()
 		p.settingsMounted = true
-		snap := p.lastRateLimits.Clone()
-		authReq := p.lastRateAuthReq
-		isThirdParty := p.lastRateIsThirdParty
-		errMsg := p.lastRateErr
+		hasSnap := p.lastRateLimits != nil
 		p.mu.Unlock()
 
 		p.publishNativeSettings(ctx, h)
-		if snap != nil {
-			p.publishRailMeter(h, snap, authReq, isThirdParty, errMsg)
+		if hasSnap {
+			p.publishRailMeter(h)
 		}
 		go func() {
 			probeCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -276,6 +269,8 @@ func (p *Plugin) triggerReadQuotaAsync(ctx context.Context, h *pluginsdk.Host) {
 		return
 	}
 	p.readingQuota = true
+	p.lastRateErr = ""
+	shouldPublishLoading := p.hadActiveRailMeter || p.lastRateLimits.HasValidWindow()
 	p.mu.Unlock()
 	go func() {
 		defer func() {
@@ -283,6 +278,9 @@ func (p *Plugin) triggerReadQuotaAsync(ctx context.Context, h *pluginsdk.Host) {
 			p.readingQuota = false
 			p.mu.Unlock()
 		}()
+		if shouldPublishLoading {
+			p.publishRailMeter(h)
+		}
 		bgCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		p.performReadQuota(bgCtx, h)
@@ -355,15 +353,43 @@ func (p *Plugin) performRestartServer(ctx context.Context, h *pluginsdk.Host) {
 func (p *Plugin) performReadQuota(ctx context.Context, h *pluginsdk.Host) engine.RateLimitsResult {
 	res := p.discovery.ReadRateLimits(ctx)
 	p.mu.Lock()
-	p.lastRateLimits = res.Snapshot.Clone()
-	p.lastRateLimitsAt = res.FetchedAtMs
-	p.lastRateAuthReq = res.AuthRequired
-	p.lastRateIsThirdParty = res.IsThirdParty
-	p.lastRateErr = res.Error
+	// 在发布终态文档前先清掉 readingQuota，避免 publishRailMeter 仍以 Loading=true 禁用刷新按钮。
+	p.readingQuota = false
+	switch {
+	case res.IsThirdParty:
+		p.lastRateLimits = nil
+		p.lastRateLimitsAt = res.FetchedAtMs
+		p.lastRateAuthReq = false
+		p.lastRateIsThirdParty = true
+		p.lastRateErr = ""
+		p.hadActiveRailMeter = false
+	case res.AuthRequired:
+		p.lastRateLimits = nil
+		p.lastRateLimitsAt = res.FetchedAtMs
+		p.lastRateAuthReq = true
+		p.lastRateIsThirdParty = false
+		p.lastRateErr = res.Error
+	case res.Snapshot.HasValidWindow():
+		p.lastRateLimits = res.Snapshot.Clone()
+		p.lastRateLimitsAt = res.FetchedAtMs
+		p.lastRateAuthReq = false
+		p.lastRateIsThirdParty = false
+		p.lastRateErr = res.Error
+		p.hadActiveRailMeter = true
+	default:
+		// 因为单次网络/RPC 抖动或空窗口回包不应抹掉已展示的有效配额，所以保留既有快照仅更新错误提示。
+		p.lastRateAuthReq = false
+		p.lastRateIsThirdParty = false
+		p.lastRateErr = res.Error
+		if p.lastRateLimits == nil && res.Snapshot != nil {
+			p.lastRateLimits = res.Snapshot.Clone()
+			p.lastRateLimitsAt = res.FetchedAtMs
+		}
+	}
 	settingsMounted := p.settingsMounted
 	p.mu.Unlock()
 
-	p.publishRailMeter(h, res.Snapshot, res.AuthRequired, res.IsThirdParty, res.Error)
+	p.publishRailMeter(h)
 	if settingsMounted {
 		p.publishNativeSettings(ctx, h)
 	}

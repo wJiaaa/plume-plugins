@@ -337,12 +337,12 @@ func (d *DiscoveryService) readEffectiveConfig(ctx context.Context, codexVersion
 	}, true
 }
 
-func (d *DiscoveryService) isAPIKeyAccount(ctx context.Context, codexVersion string) bool {
+func (d *DiscoveryService) readAccountType(ctx context.Context, codexVersion string) string {
 	actx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	raw, err := d.host.Request(actx, protocol.MethodAccountRead, map[string]any{"refreshToken": false}, 3*time.Second, codexVersion)
 	if err != nil {
-		return false
+		return ""
 	}
 	var parsed struct {
 		Account struct {
@@ -350,9 +350,9 @@ func (d *DiscoveryService) isAPIKeyAccount(ctx context.Context, codexVersion str
 		} `json:"account"`
 	}
 	if json.Unmarshal(raw, &parsed) != nil {
-		return false
+		return ""
 	}
-	return strings.EqualFold(strings.TrimSpace(parsed.Account.Type), "apiKey")
+	return strings.TrimSpace(parsed.Account.Type)
 }
 
 func filterNormalizedEfforts(in []string) []string {

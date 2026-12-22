@@ -35,7 +35,7 @@ func TestV22ManifestContractAndIdentityParity(t *testing.T) {
 		t.Fatalf("manifest.Validate() failed: %v", err)
 	}
 
-	if m.ID != PluginID || m.Version != "0.1.1" || PluginVersion != "0.1.1" {
+	if m.ID != PluginID || m.Version != "0.1.2" || PluginVersion != "0.1.2" {
 		t.Fatalf("unexpected manifest identity: id=%q version=%q const=%q", m.ID, m.Version, PluginVersion)
 	}
 	if m.API != PluginAPIRange {

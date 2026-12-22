@@ -17,17 +17,18 @@ const RailMeterID = "codex-quota"
 
 // RailMeterInput 封装构建侧栏配额环形指示器文档所需的输入快照。
 type RailMeterInput struct {
-	Locale       string
-	Snapshot     *protocol.AccountRateLimitSnapshot
-	AuthRequired bool
-	Error        string
-	NowMs        int64
-	IsThirdParty bool
-	Loading      bool
+	Locale         string
+	Snapshot       *protocol.AccountRateLimitSnapshot
+	AuthRequired   bool
+	Error          string
+	NowMs          int64
+	IsThirdParty   bool
+	Loading        bool
+	HadActiveMeter bool
 }
 
 // BuildRailMeterDocument 基于 enginekit.BuildRailMeterDocument 将账号配额快照映射为纯手动刷新的 rail_meter 文档。
-// 第三方提供商、鉴权失效或无有效配额窗口时返回空节点数组以隐藏侧栏指示器。
+// 第三方提供商、初始未激活且无报错时返回空节点数组以隐藏侧栏指示器；已激活表盘遇刷新报错时保留错误提示与重试按钮。
 func BuildRailMeterDocument(in RailMeterInput) uischema.Document {
 	m := messagesFor(in.Locale)
 	now := time.Now()
@@ -42,9 +43,21 @@ func BuildRailMeterDocument(in RailMeterInput) uischema.Document {
 		Locale:          in.Locale,
 		Now:             now,
 		Loading:         in.Loading,
+		HadActiveMeter:  in.HadActiveMeter,
 		RefreshActionID: enginekit.DefaultRefreshQuotaActionID,
 	}
-	if in.IsThirdParty || in.AuthRequired || in.Snapshot == nil {
+	if in.IsThirdParty {
+		spec.HadActiveMeter = false
+		return enginekit.BuildRailMeterDocument(spec).Document
+	}
+	spec.Error = strings.TrimSpace(in.Error)
+	if in.AuthRequired {
+		if !in.HadActiveMeter {
+			spec.Error = ""
+		}
+		return enginekit.BuildRailMeterDocument(spec).Document
+	}
+	if in.Snapshot == nil {
 		return enginekit.BuildRailMeterDocument(spec).Document
 	}
 
@@ -73,7 +86,6 @@ func BuildRailMeterDocument(in RailMeterInput) uischema.Document {
 			Mono:  true,
 		}}
 	}
-	spec.Error = strings.TrimSpace(in.Error)
 	return enginekit.BuildRailMeterDocument(spec).Document
 }
 

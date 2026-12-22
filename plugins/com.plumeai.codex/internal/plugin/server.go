@@ -21,7 +21,7 @@ const (
 	// PluginID 是本插件的唯一反向域名标识。
 	PluginID = "com.plumeai.codex"
 	// PluginVersion 是本插件编译期语义版本（与 manifest.json 保持一致）。
-	PluginVersion = "0.1.1"
+	PluginVersion = "0.1.2"
 	// EngineID 是 manifest.json 中声明的外部引擎 ID。
 	EngineID = "codex"
 	// defaultHostRequestTimeout 为共享 app-server 的默认单次 RPC 超时，防止零超时永久挂起。
@@ -98,10 +98,12 @@ type Plugin struct {
 	logger     protocol.Logger
 
 	mu                   sync.Mutex
+	railPublishMu        sync.Mutex
 	settingsRev          uint64
 	railMeterRev         uint64
 	settingsMounted      bool
 	railMeterMounted     bool
+	hadActiveRailMeter   bool
 	lastCLI              engine.CLIInfo
 	lastModels           []pluginapi.EngineModel
 	lastModelsCache      bool
@@ -312,6 +314,9 @@ func (p *Plugin) onRateLimitsPush(snap *protocol.AccountRateLimitSnapshot) {
 	p.lastRateAuthReq = false
 	p.lastRateIsThirdParty = false
 	p.lastRateErr = ""
+	if snap.HasValidWindow() {
+		p.hadActiveRailMeter = true
+	}
 	p.ratePushPending = true
 	shouldStart := !p.ratePushRunning
 	if shouldStart {

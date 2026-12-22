@@ -46,6 +46,44 @@ func TestPR2RateLimitThirdPartyVsLocalProxyAndDeterministicCodex(t *testing.T) {
 			t.Fatalf("iteration %d: local proxy with valid codex bucket should stay visible at 12%%, got %+v", i, res2)
 		}
 	}
+
+	// 场景 3：自定义 model_provider="custom"（如 ChatGPT 代理）但 account/rateLimits/read 返回有效配额时，不得前置短路误判为第三方。
+	shCustom := newStubSessionHost()
+	storeCustom := newMemKV()
+	shCustom.onRequest = func(method string, _ map[string]any) (json.RawMessage, error) {
+		switch method {
+		case protocol.MethodConfigRead:
+			return json.RawMessage(`{"config":{"model_provider":"custom"}}`), nil
+		case protocol.MethodAccountRateLimitsRead:
+			return json.RawMessage(`{"rateLimits":{"planType":"plus","primary":{"usedPercent":34,"windowDurationMins":300},"secondary":{"usedPercent":92,"windowDurationMins":10080}}}`), nil
+		}
+		return json.RawMessage(`{}`), nil
+	}
+	disc3 := newTestDiscovery(&stubDiscoveryRuntime{found: true, path: "/usr/bin/codex", fp: "fp-c", ver: "0.179.0"}, shCustom, storeCustom)
+	res3 := disc3.ReadRateLimits(context.Background())
+	if res3.IsThirdParty || res3.AuthRequired || res3.Error != "" || res3.Snapshot == nil || res3.Snapshot.Primary == nil || res3.Snapshot.Secondary == nil {
+		t.Fatalf("custom model_provider with valid rate limits should stay visible, got %+v", res3)
+	}
+	if res3.Snapshot.Primary.UsedPercent != 34 || res3.Snapshot.Secondary.UsedPercent != 92 {
+		t.Fatalf("unexpected custom provider windows: primary=%+v secondary=%+v", res3.Snapshot.Primary, res3.Snapshot.Secondary)
+	}
+
+	// 场景 4：显式第三方 model_provider=bedrock 且 account/rateLimits/read 报 401 时，仍降级为 IsThirdParty=true 且不报鉴权失效。
+	shBedrockErr := newStubSessionHost()
+	shBedrockErr.onRequest = func(method string, _ map[string]any) (json.RawMessage, error) {
+		switch method {
+		case protocol.MethodConfigRead:
+			return json.RawMessage(`{"config":{"model_provider":"bedrock"}}`), nil
+		case protocol.MethodAccountRateLimitsRead:
+			return nil, &protocol.RPCError{Code: 401, Message: "HTTP 401 unauthorized"}
+		}
+		return json.RawMessage(`{}`), nil
+	}
+	disc4 := newTestDiscovery(&stubDiscoveryRuntime{found: true, path: "/usr/bin/codex", fp: "fp-be", ver: "0.179.0"}, shBedrockErr, nil)
+	res4 := disc4.ReadRateLimits(context.Background())
+	if !res4.IsThirdParty || res4.AuthRequired || res4.Error != "" {
+		t.Fatalf("bedrock provider failing rateLimits/read should downgrade to IsThirdParty=true without auth error, got %+v", res4)
+	}
 }
 
 func TestPR2ServerOverloadedAutoContinuationAndTitleNameSync(t *testing.T) {

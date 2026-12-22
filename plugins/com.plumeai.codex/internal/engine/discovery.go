@@ -254,6 +254,8 @@ func (d *DiscoveryService) ListModels(ctx context.Context, forceRefresh bool) (L
 }
 
 // ReadRateLimits 手动查询账号配额，遇可恢复 401 token_expired 自动执行一次 account/read({refreshToken:true}) 重试。
+// 优先直查 account/rateLimits/read，仅在接口失败或返回空配额窗口时再降级检查第三方 provider / apiKey 账号，
+// 避免自定义 model_provider（如代理官方 ChatGPT 账号）被前置短路误隐藏配额。
 func (d *DiscoveryService) ReadRateLimits(ctx context.Context) RateLimitsResult {
 	cli, err := d.ProbeCLI(ctx, false)
 	if err != nil {
@@ -271,28 +273,18 @@ func (d *DiscoveryService) ReadRateLimits(ctx context.Context) RateLimitsResult 
 	if _, err := d.host.EnsureStarted(ctx, ver); err != nil {
 		return d.handleRateLimitsError(ctx, err)
 	}
-	if cfg, ok := d.readEffectiveConfig(ctx, ver); ok && cfg.IsThirdPartyProvider() {
-		fetchedAt := time.Now().UnixMilli()
-		if d.store != nil {
-			_ = d.store.Set(ctx, RateLimitsStoreKey, StoredRateLimitsSnapshot{FetchedAtMs: fetchedAt, IsThirdParty: true})
-		}
-		return RateLimitsResult{FetchedAtMs: fetchedAt, IsThirdParty: true}
-	}
 
 	raw, err := d.host.Request(ctx, protocol.MethodAccountRateLimitsRead, nil, rateLimitsTimeout, ver)
 	if err != nil && isRetryableTokenExpiredError(err) {
 		if _, refErr := d.host.Request(ctx, protocol.MethodAccountRead, map[string]any{"refreshToken": true}, accountRefreshTimeout, ver); refErr != nil {
-			return d.handleRateLimitsError(ctx, refErr)
+			err = refErr
+		} else {
+			raw, err = d.host.Request(ctx, protocol.MethodAccountRateLimitsRead, nil, rateLimitsTimeout, ver)
 		}
-		raw, err = d.host.Request(ctx, protocol.MethodAccountRateLimitsRead, nil, rateLimitsTimeout, ver)
 	}
 	if err != nil {
-		if d.isAPIKeyAccount(ctx, ver) {
-			fetchedAt := time.Now().UnixMilli()
-			if d.store != nil {
-				_ = d.store.Set(ctx, RateLimitsStoreKey, StoredRateLimitsSnapshot{FetchedAtMs: fetchedAt, IsThirdParty: true})
-			}
-			return RateLimitsResult{FetchedAtMs: fetchedAt, IsThirdParty: true}
+		if d.shouldTreatAsThirdPartyQuota(ctx, ver) {
+			return d.persistThirdPartyRateLimits(ctx)
 		}
 		return d.handleRateLimitsError(ctx, err)
 	}
@@ -303,16 +295,45 @@ func (d *DiscoveryService) ReadRateLimits(ctx context.Context) RateLimitsResult 
 	if rawEntry := extractRawRateLimitEntry(respMap); rawEntry != nil {
 		snap = protocol.NormalizeAccountRateLimitSnapshot(rawEntry)
 	}
-	if snap == nil {
-		snap = d.host.GetLatestRateLimits()
+	if !snap.HasValidWindow() {
+		if d.shouldTreatAsThirdPartyQuota(ctx, ver) {
+			return d.persistThirdPartyRateLimits(ctx)
+		}
+		if snap == nil {
+			snap = d.host.GetLatestRateLimits()
+		}
 	}
 	fetchedAt := time.Now().UnixMilli()
-	if d.store != nil {
+	if d.store != nil && snap.HasValidWindow() {
 		if err := d.store.Set(ctx, RateLimitsStoreKey, StoredRateLimitsSnapshot{Snapshot: snap, FetchedAtMs: fetchedAt}); err != nil && d.logger != nil {
 			d.logger.Warn("Failed to persist codex rate limits snapshot", "error", err.Error())
 		}
 	}
 	return RateLimitsResult{Snapshot: snap, FetchedAtMs: fetchedAt}
+}
+
+func (d *DiscoveryService) shouldTreatAsThirdPartyQuota(ctx context.Context, codexVersion string) bool {
+	accountType := d.readAccountType(ctx, codexVersion)
+	if strings.EqualFold(accountType, "apiKey") {
+		return true
+	}
+	// 因为自定义 model_provider 若使用 ChatGPT 账号登录，遇到临时网络/5xx 报错应保留配额并提示重试而非误判隐藏，
+	// 所以仅在非 chatgpt 账号时才按第三方 model_provider 降级。
+	if strings.EqualFold(accountType, "chatgpt") {
+		return false
+	}
+	cfg, ok := d.readEffectiveConfig(ctx, codexVersion)
+	return ok && cfg.IsThirdPartyProvider()
+}
+
+func (d *DiscoveryService) persistThirdPartyRateLimits(ctx context.Context) RateLimitsResult {
+	fetchedAt := time.Now().UnixMilli()
+	if d.store != nil {
+		if err := d.store.Set(ctx, RateLimitsStoreKey, StoredRateLimitsSnapshot{FetchedAtMs: fetchedAt, IsThirdParty: true}); err != nil && d.logger != nil {
+			d.logger.Warn("Failed to persist third-party codex rate limits marker", "error", err.Error())
+		}
+	}
+	return RateLimitsResult{FetchedAtMs: fetchedAt, IsThirdParty: true}
 }
 
 func (d *DiscoveryService) handleRateLimitsError(ctx context.Context, err error) RateLimitsResult {

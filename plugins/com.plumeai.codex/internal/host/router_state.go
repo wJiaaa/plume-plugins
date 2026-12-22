@@ -44,11 +44,18 @@ func (h *AppServerHost) captureRateLimitsPayload(payload map[string]any, mergeWi
 		return
 	}
 	normalized := protocol.NormalizeAccountRateLimitSnapshot(target)
+	if normalized == nil {
+		return
+	}
 	h.mu.Lock()
 	if mergeWithExisting && h.latestRateLimits != nil {
 		h.latestRateLimits = mergeRateLimitSnapshots(h.latestRateLimits, normalized)
-	} else {
+	} else if normalized.HasValidWindow() || h.latestRateLimits == nil {
 		h.latestRateLimits = normalized
+	} else {
+		// 因为空窗口全量回包不应覆盖既有有效配额快照，所以这里直接保留旧缓存。
+		h.mu.Unlock()
+		return
 	}
 	snap := h.latestRateLimits.Clone()
 	cb := h.onRateLimitsUpdate
