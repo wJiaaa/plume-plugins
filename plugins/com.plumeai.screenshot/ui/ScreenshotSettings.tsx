@@ -1,4 +1,4 @@
-import { Box, Column, Row, Text, Spacer, Show, createSignal, createMemo } from "mygo/ui"
+import { Box, Column, Row, Text, Show, createSignal, createMemo } from "mygo/ui"
 import {
   PlumeHost,
   PlumeButton,
@@ -162,15 +162,6 @@ export default function ScreenshotSettings() {
     }
   }
 
-  const handleTriggerCapture = async () => {
-    setActionError("")
-    try {
-      await PlumeHost.rpcWithGesture("screenshot.trigger", {})
-    } catch (err: any) {
-      setActionError(String(err?.message || err || copy().actionFailedPrefix))
-    }
-  }
-
   const handlePickDir = async (forDownload: boolean) => {
     setActionError("")
     try {
@@ -277,33 +268,6 @@ export default function ScreenshotSettings() {
 
   return (
     <Column key="screenshot-settings-root" style={{ width: "100%", gap: 16 }}>
-      {/* 顶部状态栏与立即截屏入口（宿主 SettingsPageHeader 已渲染顶层标题与说明） */}
-      <Row key="screenshot-top-bar" style={{ width: "100%", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-        <PlumeBadge
-          text={() => (enabled() ? copy().statusEnabled : copy().statusDisabled)}
-          tone={() => (enabled() ? "success" : "neutral")}
-          dot={true}
-        />
-        <Show when={enabled() && activeShortcut() !== ""}>
-          <PlumeBadge
-            text={() => formatShortcutLabel(activeShortcut(), snap().goos)}
-            tone={() => (hasShortcutProblem() ? "danger" : "neutral")}
-            dot={false}
-            outlined={true}
-          />
-        </Show>
-        <Spacer />
-        <PlumeButton
-          key="screenshot-trigger-btn"
-          text={() => copy().triggerNow}
-          icon="camera"
-          tone="primary"
-          size="sm"
-          disabled={() => !enabled() || busy()}
-          onClick={() => void handleTriggerCapture()}
-        />
-      </Row>
-
       <Show when={hasShortcutProblem()}>
         <PlumeCallout
           tone="danger"

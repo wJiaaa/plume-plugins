@@ -91,13 +91,13 @@
   "uiAssets": [
     {
       "path": "ui/ScreenshotSettings.tsx",
-      "sha256": "6fa56d8212e77cadb186e246d1dc5bc925eb7ce680d4d3b0fa9b2d46a33a31fb",
-      "size": 25163
+      "sha256": "1e6f3a3dd47accb81b9b4e07083ba9d96649d22aa94178320175be0b3b2ac6ac",
+      "size": 23857
     },
     {
       "path": "ui/i18n.ts",
-      "sha256": "b604c367adc0747e1a53fb1963880d978c9ef981b1ef757a6051abf70e8d36f7",
-      "size": 8247
+      "sha256": "eec30495216f3a46d002541ccd867c9a76d08487d95b572d7ead6b5795053f42",
+      "size": 7977
     },
     {
       "path": "ui/theme.ts",

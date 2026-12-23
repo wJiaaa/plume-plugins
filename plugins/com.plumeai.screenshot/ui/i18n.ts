@@ -34,9 +34,6 @@ export interface ScreenshotStateSnapshot {
 }
 
 export interface ScreenshotCopy {
-  statusEnabled: string
-  statusDisabled: string
-  triggerNow: string
   sectionShortcut: string
   sectionSave: string
   sectionReset: string
@@ -91,9 +88,6 @@ export function isEnglishLocale(locale: string): boolean {
 export function copyForLocale(locale: string): ScreenshotCopy {
   if (isEnglishLocale(locale)) {
     return {
-      statusEnabled: "Enabled",
-      statusDisabled: "Disabled",
-      triggerNow: "Take Screenshot",
       sectionShortcut: "Shortcut & Entry",
       sectionSave: "Save & Actions",
       sectionReset: "Reset",
@@ -145,9 +139,6 @@ export function copyForLocale(locale: string): ScreenshotCopy {
     }
   }
   return {
-    statusEnabled: "已启用",
-    statusDisabled: "已停用",
-    triggerNow: "立即截屏",
     sectionShortcut: "快捷键与入口",
     sectionSave: "保存与动作",
     sectionReset: "恢复默认",
