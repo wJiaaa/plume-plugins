@@ -201,7 +201,7 @@ func (c *Client) initializeLoop() {
 	defer close(c.readyCh)
 	params := map[string]any{
 		"processId":        os.Getpid(),
-		"clientInfo":       map[string]any{"name": "plume-lsp", "version": DefaultVersion},
+		"clientInfo":       map[string]any{"name": "plume-lsp", "version": "0.1.0"},
 		"rootUri":          c.rootURI,
 		"rootPath":         c.workspaceRoot,
 		"workspaceFolders": []map[string]any{{"uri": c.rootURI, "name": filepath.Base(c.workspaceRoot)}},

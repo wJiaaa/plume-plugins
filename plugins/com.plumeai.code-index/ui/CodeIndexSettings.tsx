@@ -76,7 +76,7 @@ function sortedLanguageSegments(stats: IndexStats | null): LangSegment[] {
   }))
 }
 
-export default function SymbolIndexSettings() {
+export default function CodeIndexSettings() {
   const [hostLocale] = useSignal<string>("locale")
   const [hostSessionId] = useSignal<string>("sessionId")
   const [themeSig] = useSignal<ThemeTokens>("theme")

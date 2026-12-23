@@ -51,7 +51,7 @@ func NewService(opts ServiceOptions) (*Service, error) {
 		id.Version = DefaultVersion
 	}
 	if id.API == (pluginapi.VersionRange{}) {
-		id.API = pluginapi.V2_9Range
+		id.API = pluginapi.V2_10Range
 	}
 
 	ixOpts := opts.IndexerOptions
@@ -95,6 +95,14 @@ func (s *Service) Close() {
 }
 
 func (s *Service) registerHandlers() error {
+	// OnShutdown 仅负责本地 LSP 进程池回收，严禁在回调内发起任何 Host 出站 RPC。
+	if err := s.srv.OnShutdown(func(ctx context.Context) {
+		if s.lspMgr != nil {
+			_ = s.lspMgr.CloseAll(ctx)
+		}
+	}); err != nil {
+		return err
+	}
 	if err := s.srv.Tool(ToolName, symbolInputSchema(), s.handleSymbolTool); err != nil {
 		return err
 	}

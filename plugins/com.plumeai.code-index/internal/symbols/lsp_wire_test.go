@@ -1,10 +1,15 @@
 package symbols
 
 import (
+	"bufio"
+	"context"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -281,4 +286,148 @@ func TestServiceLSPRenameRejectsMissingServer(t *testing.T) {
 	if !res.Result.IsError || !strings.Contains(res.Result.Content, "拒绝执行 rename") {
 		t.Fatalf("expected rename hard-rejected when server missing, got %+v", res.Result)
 	}
+}
+
+func TestServiceOnShutdownClosesActiveLSPBeforeOK(t *testing.T) {
+	ws := t.TempDir()
+	goPath := filepath.Join(ws, "sample.go")
+	if err := os.WriteFile(goPath, []byte("package sample\nfunc oldName() {}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var stoppedCount atomic.Int32
+	var stoppedMu sync.Mutex
+	var stoppedReasons []string
+
+	svc, err := NewService(ServiceOptions{
+		DataDir: t.TempDir(),
+		LSPOptions: lsp.Options{
+			ServerOverrides: mockServiceLSPOverride(t),
+			StartupTimeout:  5 * time.Second,
+			OnServerStopped: func(_ string, _ lsp.Language, reason string) {
+				stoppedMu.Lock()
+				stoppedReasons = append(stoppedReasons, reason)
+				stoppedMu.Unlock()
+				stoppedCount.Add(1)
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewService failed: %v", err)
+	}
+	defer svc.Close()
+
+	hostToPlugR, hostToPlugW := io.Pipe()
+	plugToHostR, plugToHostW := io.Pipe()
+	serveDone := make(chan error, 1)
+	go func() {
+		serveDone <- svc.Server().RunStream(context.Background(), hostToPlugR, plugToHostW)
+		_ = plugToHostW.Close()
+	}()
+	defer func() {
+		_ = hostToPlugW.Close()
+		_ = hostToPlugR.Close()
+		_ = plugToHostR.Close()
+	}()
+
+	br := bufio.NewReader(plugToHostR)
+	writeReq := func(id string, op pluginapi.Op, timeoutMs int, body any) {
+		t.Helper()
+		raw, merr := json.Marshal(body)
+		if merr != nil {
+			t.Fatalf("marshal %s body: %v", op, merr)
+		}
+		if werr := pluginapi.WriteFrame(hostToPlugW, pluginapi.Envelope{
+			V:         pluginapi.ProtocolVersion,
+			Kind:      pluginapi.KindRequest,
+			ID:        id,
+			Op:        op,
+			TimeoutMs: timeoutMs,
+			Body:      raw,
+		}); werr != nil {
+			t.Fatalf("write frame %s: %v", id, werr)
+		}
+	}
+
+	// 1. Hello handshake negotiates v2.10.
+	writeReq("h:1", pluginapi.OpHello, 2000, pluginapi.HelloRequest{
+		PluginID:       PluginID,
+		PluginVersion:  DefaultVersion,
+		ManifestSHA256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		API:            pluginapi.HostAPIRange,
+		Nonce:          "0123456789abcdef0123456789abcdef",
+	})
+	helloFrame, err := pluginapi.ReadFrame(br)
+	if err != nil || helloFrame.OK == nil || !*helloFrame.OK {
+		t.Fatalf("hello failed: frame=%+v err=%v", helloFrame, err)
+	}
+	hr, err := pluginapi.DecodeHelloResponse(helloFrame.Body)
+	if err != nil || hr.Selected.Major != 2 || hr.Selected.Minor != 10 {
+		t.Fatalf("expected v2.10 negotiated, got %+v err=%v", hr, err)
+	}
+
+	// 2. Invoke lsp read tool to start a live language server child process.
+	writeReq("h:2", pluginapi.OpToolCall, 5000, pluginapi.ToolCall{
+		CallID:    "call-lsp-shutdown",
+		Tool:      lsp.ReadToolName,
+		SessionID: "sess-shutdown",
+		CWD:       ws,
+		Input:     json.RawMessage(`{"operation":"definition","path":"sample.go","symbol":"oldName"}`),
+	})
+	toolFrame, err := pluginapi.ReadFrame(br)
+	if err != nil || toolFrame.ID != "h:2" || toolFrame.OK == nil || !*toolFrame.OK {
+		t.Fatalf("lsp tool call failed: frame=%+v err=%v", toolFrame, err)
+	}
+	active := svc.LSP().ActiveServers()
+	if len(active) != 1 || active[0].PID <= 0 {
+		t.Fatalf("expected 1 active LSP server before shutdown, got %+v", active)
+	}
+
+	// 3. Send OpShutdown and assert OnShutdown closes active LSP servers before replying OK with zero outbound RPCs.
+	writeReq("h:3", pluginapi.OpShutdown, 2000, map[string]any{})
+	gotShutdownOK := false
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		f, rerr := pluginapi.ReadFrame(br)
+		if rerr != nil {
+			t.Fatalf("read frame waiting for shutdown OK: %v", rerr)
+		}
+		if f.Kind == pluginapi.KindRequest {
+			t.Fatalf("OnShutdown must not emit outbound host RPC, got %+v", f)
+		}
+		if f.ID == "h:3" {
+			if f.OK == nil || !*f.OK {
+				t.Fatalf("shutdown reply not ok: %+v", f)
+			}
+			if got := stoppedCount.Load(); got != 1 {
+				t.Fatalf("expected active LSP closed before shutdown OK, stoppedCount=%d", got)
+			}
+			if rem := svc.LSP().ActiveServers(); len(rem) != 0 {
+				t.Fatalf("expected 0 active LSP servers when shutdown OK arrived, got %+v", rem)
+			}
+			stoppedMu.Lock()
+			reasons := append([]string(nil), stoppedReasons...)
+			stoppedMu.Unlock()
+			if len(reasons) != 1 || reasons[0] != "manager_closed" {
+				t.Fatalf("expected stop reason manager_closed, got %v", reasons)
+			}
+			gotShutdownOK = true
+			break
+		}
+	}
+	if !gotShutdownOK {
+		t.Fatal("did not receive OpShutdown OK frame")
+	}
+
+	select {
+	case serr := <-serveDone:
+		if serr != nil {
+			t.Fatalf("RunStream returned error after OpShutdown: %v", serr)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("RunStream did not exit after OpShutdown")
+	}
+
+	// 4. Subsequent Service.Close() after OnShutdown must remain idempotent.
+	svc.Close()
 }

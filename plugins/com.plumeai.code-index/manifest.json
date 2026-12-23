@@ -8,8 +8,8 @@
   "icon": "code",
   "api": {
     "major": 2,
-    "minMinor": 9,
-    "maxMinor": 9
+    "minMinor": 10,
+    "maxMinor": 10
   },
   "runtime": "native-bin",
   "artifacts": {
@@ -50,7 +50,8 @@
     {
       "hook": "tool.execute",
       "phase": "after",
-      "order": 200
+      "order": 200,
+      "timeoutMs": 2500
     }
   ],
   "tools": [
@@ -204,7 +205,7 @@
       "kind": "settings",
       "id": "settings",
       "presentation": "tsx",
-      "entry": "ui/SymbolIndexSettings.tsx",
+      "entry": "ui/CodeIndexSettings.tsx",
       "title": "索引库",
       "description": "管理工作区 20 语言纯磁盘符号索引与 5 大语言本地 LSP 服务器，支持快速试搜跳转与一键复制安装指引。",
       "icon": "code",
@@ -268,9 +269,9 @@
   ],
   "uiAssets": [
     {
-      "path": "ui/SymbolIndexSettings.tsx",
-      "sha256": "5c952c5dbad79f572281fa14b278d5024b5f5d6f6e9de7e42850225b1accae4a",
-      "size": 42526
+      "path": "ui/CodeIndexSettings.tsx",
+      "sha256": "07fda4b56b4fcbb3b4620f0d26336dd9558621ac9311e841e6d9a8df8ccaac39",
+      "size": 42524
     },
     {
       "path": "ui/i18n.ts",

@@ -1,4 +1,4 @@
-// protocol.go 定义插件身份常量、默认超时、哨兵错误、LSP 3.17 协议类型、file:// URI 与 UTF-16 偏移转换。
+// protocol.go 定义 LSP 工具名、默认超时、哨兵错误、LSP 3.17 协议类型、file:// URI 与 UTF-16 偏移转换。
 package lsp
 
 import (
@@ -15,12 +15,6 @@ import (
 )
 
 const (
-	// PluginID 是本插件在官方市场与宿主清单中的唯一反向域名标识。
-	PluginID = "com.plumeai.lsp"
-	// DefaultVersion 与 manifest.json 保持一致，供 hello 握手与市场校验门禁核验。
-	DefaultVersion = "0.1.0"
-	// SettingsSlotID 是设置页 TSX 槽位标识。
-	SettingsSlotID = "settings"
 	// ReadToolName 是暴露给模型的只读语义查询工具名。
 	ReadToolName = "lsp"
 	// RenameToolName 是暴露给模型的写操作跨文件语义重命名工具名。
