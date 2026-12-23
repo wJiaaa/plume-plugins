@@ -287,6 +287,27 @@
       "license": "MIT"
     },
     {
+      "id": "com.plumeai.hooks",
+      "kind": "plugin",
+      "source": "./plugins/com.plumeai.hooks",
+      "author": "Plume",
+      "category": "工作流",
+      "keywords": [
+        "hooks",
+        "lifecycle",
+        "automation",
+        "claude-code",
+        "guard",
+        "webhook",
+        "钩子",
+        "生命周期",
+        "自动化",
+        "拦截器"
+      ],
+      "homepage": "https://github.com/wJiaaa/plume-plugins/tree/main/plugins/com.plumeai.hooks",
+      "license": "MIT"
+    },
+    {
       "id": "arxiv",
       "kind": "connector",
       "source": "./connectors/arxiv"

@@ -1,0 +1,184 @@
+{
+  "manifestVersion": 2,
+  "id": "com.plumeai.hooks",
+  "version": "0.1.0",
+  "displayName": "钩子",
+  "description": "在会话与工具调用的 9 个生命周期节点执行自定义命令；项目级钩子按内容指纹逐条审核后才会生效。",
+  "category": "workflow",
+  "icon": "webhook",
+  "api": {
+    "major": 2,
+    "minMinor": 10,
+    "maxMinor": 10
+  },
+  "runtime": "native-bin",
+  "artifacts": {
+    "darwin-arm64": {
+      "path": "bin/darwin-arm64/plugin",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "size": 1
+    }
+  },
+  "activation": {
+    "mode": "onStartup",
+    "reason": "监听会话生命周期、拦截工具执行并实时扫描工作区待审核项目钩子"
+  },
+  "limits": {
+    "maxToolConcurrency": 8
+  },
+  "capabilities": [
+    {
+      "name": "sessions.read",
+      "reason": "读取已登记项目工作区列表、活跃会话及工作目录，用于定位项目级钩子与按工作树独立审核"
+    },
+    {
+      "name": "ui.publish",
+      "reason": "发布会话级输入框待审核横幅、回复底栏入口，并向原生设置页与运行记录弹窗推送实时更新"
+    },
+    {
+      "name": "ui.host_action",
+      "reason": "响应待审横幅点击直达「设置 › 钩子」，响应回复底栏按钮打开当前会话的运行记录弹窗"
+    },
+    {
+      "name": "clipboard.write",
+      "reason": "在运行记录详情中一键复制脱敏后的钩子执行命令"
+    }
+  ],
+  "events": [
+    "session.opened",
+    "session.deleted",
+    "session.archived",
+    "session.workspace_changed",
+    "session.truncated",
+    "turn.finished",
+    "turn.recovered",
+    "app.quitting"
+  ],
+  "interceptors": [
+    {
+      "hook": "prompt.submit",
+      "phase": "before",
+      "order": 0,
+      "timeoutMs": 65000
+    },
+    {
+      "hook": "tool.execute",
+      "phase": "both",
+      "order": 0,
+      "timeoutMs": 65000
+    },
+    {
+      "hook": "tool.approve",
+      "phase": "prompt",
+      "order": 0,
+      "timeoutMs": 65000
+    },
+    {
+      "hook": "step.end",
+      "phase": "after",
+      "order": 0,
+      "timeoutMs": 65000
+    }
+  ],
+  "uiSlots": [
+    {
+      "kind": "settings",
+      "id": "hooks-settings",
+      "presentation": "tsx",
+      "entry": "ui/HooksSettings.tsx",
+      "title": "钩子",
+      "description": "在会话与工具调用的 9 个生命周期节点执行自定义命令；项目级钩子按内容指纹逐条审核后才会生效。",
+      "icon": "webhook",
+      "settingsNavGroup": "agent",
+      "order": 30,
+      "locales": {
+        "en": {
+          "title": "Hooks",
+          "description": "Run custom commands at 9 session and tool lifecycle points; project hooks require fingerprint approval before running."
+        }
+      }
+    },
+    {
+      "kind": "composer_above",
+      "id": "hooks-pending-banner",
+      "title": "待审核项目钩子",
+      "icon": "shield-alert",
+      "order": 30,
+      "locales": {
+        "en": {
+          "title": "Pending Project Hooks"
+        }
+      }
+    },
+    {
+      "kind": "reply_action",
+      "id": "hooks-runs-action",
+      "title": "钩子",
+      "icon": "webhook",
+      "order": 30,
+      "locales": {
+        "en": {
+          "title": "Hooks"
+        }
+      }
+    },
+    {
+      "kind": "modal",
+      "id": "hooks-pending-modal",
+      "presentation": "tsx",
+      "entry": "ui/PendingHooksModal.tsx",
+      "title": "审查当前工作树待审核项目钩子",
+      "icon": "shield-alert",
+      "locales": {
+        "en": {
+          "title": "Review Pending Project Hooks"
+        }
+      }
+    },
+    {
+      "kind": "modal",
+      "id": "hooks-runs-modal",
+      "presentation": "tsx",
+      "entry": "ui/HookRunsModal.tsx",
+      "title": "钩子运行记录（最近 500 条）",
+      "icon": "history",
+      "locales": {
+        "en": {
+          "title": "Hook Run History (Last 500)"
+        }
+      }
+    }
+  ],
+  "uiAssets": [
+    {
+      "path": "ui/HookEditorDialog.tsx",
+      "sha256": "0b327f4a0a023516df0bbd97e834a272ac1c1c1e783c5afa51a32ac62c925f99",
+      "size": 17168
+    },
+    {
+      "path": "ui/HookRunsModal.tsx",
+      "sha256": "e62fd7b704fd8781329a61bf65bdaa2a71b1ade8907f1641ae816e0a301fa71f",
+      "size": 18267
+    },
+    {
+      "path": "ui/HooksSettings.tsx",
+      "sha256": "e6234acd71b2102843d6c110ac0a1aeb2be4b39cdf0db275b0a1b627b791104f",
+      "size": 23755
+    },
+    {
+      "path": "ui/PendingHooksModal.tsx",
+      "sha256": "fb95c599ba5dfd5b3a4c43a2eb8a7ad1b02e9b652017468246b40823dc5fff65",
+      "size": 14851
+    },
+    {
+      "path": "ui/i18n.ts",
+      "sha256": "bbd68794d6c5329e803ed368c6d9082ed6a6e3c568b97b27042958031ed1ae26",
+      "size": 18869
+    },
+    {
+      "path": "ui/theme.ts",
+      "sha256": "31b6200a7c84328f493e98ab9b954632cde11145d48e6a59758f4ebb1e13118c",
+      "size": 5493
+    }
+  ]
+}
