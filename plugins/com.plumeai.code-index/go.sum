@@ -1,2 +1,4 @@
 github.com/wJiaaa/plume/pkg v0.0.0-20261223011206-1579b04538f0 h1:fMFRtBAwtoORChY+hNk8M0Xd9hpEDngH3ahTsqUtprA=
 github.com/wJiaaa/plume/pkg v0.0.0-20261223011206-1579b04538f0/go.mod h1:kVW9ORq+SolKKowNpZilwFqRhS9UuBLNZSGtw4OJ8FM=
+golang.org/x/sys v0.50.0 h1:dkKZEFTEKaLr1sjhs0WiKqoi8Jj5nHbS3Njmx1UoMJs=
+golang.org/x/sys v0.50.0/go.mod h1:hNLxWAXmnKAxqDtdwIYC4bM9oQPEecfsnNMuSxOs3og=
