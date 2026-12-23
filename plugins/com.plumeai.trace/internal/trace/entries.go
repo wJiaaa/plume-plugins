@@ -93,18 +93,20 @@ func BuildEntries(events []pluginapi.TelemetryEvent) []TraceEntry {
 		if ev.Source == pluginapi.TelemetrySourceHook && ev.HookTrace != nil && (ev.CallID != "" || ev.RequestID != "") {
 			continue
 		}
-		if ev.Source == pluginapi.TelemetrySourceUser {
-			turn++
-		}
 		curTurn := ev.Turn
-		if curTurn <= 0 {
+		if curTurn > 0 {
+			if curTurn > turn {
+				turn = curTurn
+			}
+		} else {
+			if ev.Source == pluginapi.TelemetrySourceUser {
+				turn++
+			}
 			if turn > 0 {
 				curTurn = turn
 			} else {
 				curTurn = 1
 			}
-		} else if curTurn > turn {
-			turn = curTurn
 		}
 
 		// 若同一 CallID 收到后续 tool-call 更新（如 running -> done），原地合并而非产生重复行。

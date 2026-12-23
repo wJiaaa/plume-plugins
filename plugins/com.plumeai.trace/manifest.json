@@ -1,7 +1,7 @@
 {
   "manifestVersion": 2,
   "id": "com.plumeai.trace",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "displayName": "调用轨迹",
   "description": "按轮排查系统提示词、工具调用、模型请求与钩子记录，统一覆盖默认引擎与外置引擎",
   "category": "workflow",

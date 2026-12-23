@@ -340,3 +340,107 @@ func TestBuildEntriesAggregationAndToolMerge(t *testing.T) {
 			toolCall.Status, toolCall.DurationMs, toolCall.FinishedAt)
 	}
 }
+
+func TestBuildEntriesExplicitTurnMixedWithZeroTurnEvents(t *testing.T) {
+	// 验证带显式 Turn 的 lifecycle/user/request 与缺省 Turn=0 的 tool-call/tool-result/turn-end 混排时，
+	// user 绝不会把轮次重复加一导致同一轮被撕成交替的「第 1 轮 / 第 2 轮」。
+	events := []pluginapi.TelemetryEvent{
+		{Seq: 1, SessionID: "s1", At: 1000, Turn: 1, Source: pluginapi.TelemetrySourceLifecycle, Status: pluginapi.TelemetryStatusRunning, Summary: "turn start"},
+		{Seq: 2, SessionID: "s1", At: 1001, Turn: 1, Source: pluginapi.TelemetrySourceUser, Status: pluginapi.TelemetryStatusDone, Summary: "turn 1 prompt"},
+		{Seq: 3, SessionID: "s1", At: 1002, Turn: 1, Source: pluginapi.TelemetrySourceSystem, Status: pluginapi.TelemetryStatusDone, Summary: "system"},
+		{Seq: 4, SessionID: "s1", At: 1010, Turn: 1, Source: pluginapi.TelemetrySourceRequest, Status: pluginapi.TelemetryStatusDone, Summary: "req 1"},
+		{Seq: 5, SessionID: "s1", At: 1020, Turn: 0, Source: pluginapi.TelemetrySourceToolCall, Status: pluginapi.TelemetryStatusRunning, Summary: "tool read", CallID: "c1"},
+		{Seq: 6, SessionID: "s1", At: 1030, Turn: 0, Source: pluginapi.TelemetrySourceToolResult, Status: pluginapi.TelemetryStatusDone, Summary: "read done", CallID: "c1"},
+		{Seq: 7, SessionID: "s1", At: 1040, Turn: 1, Source: pluginapi.TelemetrySourceRequest, Status: pluginapi.TelemetryStatusDone, Summary: "req 2"},
+		{Seq: 8, SessionID: "s1", At: 1050, Turn: 0, Source: pluginapi.TelemetrySourceLifecycle, Status: pluginapi.TelemetryStatusDone, Summary: "turn end: done"},
+		{Seq: 9, SessionID: "s1", At: 2000, Turn: 2, Source: pluginapi.TelemetrySourceLifecycle, Status: pluginapi.TelemetryStatusRunning, Summary: "turn start"},
+		{Seq: 10, SessionID: "s1", At: 2001, Turn: 2, Source: pluginapi.TelemetrySourceUser, Status: pluginapi.TelemetryStatusDone, Summary: "turn 2 prompt"},
+		{Seq: 11, SessionID: "s1", At: 2020, Turn: 0, Source: pluginapi.TelemetrySourceToolCall, Status: pluginapi.TelemetryStatusRunning, Summary: "tool bash", CallID: "c2"},
+		{Seq: 12, SessionID: "s1", At: 2030, Turn: 0, Source: pluginapi.TelemetrySourceLifecycle, Status: pluginapi.TelemetryStatusDone, Summary: "turn end: done"},
+	}
+	entries := BuildEntries(events)
+	if len(entries) != 12 {
+		t.Fatalf("expected 12 entries, got %d", len(entries))
+	}
+	for i := 0; i < 8; i++ {
+		if entries[i].Turn != 1 {
+			t.Fatalf("entry %d (%s) should stay in turn 1, got turn %d", i, entries[i].Source, entries[i].Turn)
+		}
+	}
+	for i := 8; i < 12; i++ {
+		if entries[i].Turn != 2 {
+			t.Fatalf("entry %d (%s) should stay in turn 2, got turn %d", i, entries[i].Source, entries[i].Turn)
+		}
+	}
+
+	// 纯 Turn=0（如历史消息还原）时，每次 user 仍须正常递增轮次号。
+	histLike := []pluginapi.TelemetryEvent{
+		{Seq: 1, SessionID: "s2", At: 1000, Source: pluginapi.TelemetrySourceUser, Summary: "u1"},
+		{Seq: 2, SessionID: "s2", At: 1010, Source: pluginapi.TelemetrySourceAssistant, Summary: "a1"},
+		{Seq: 3, SessionID: "s2", At: 2000, Source: pluginapi.TelemetrySourceUser, Summary: "u2"},
+		{Seq: 4, SessionID: "s2", At: 2010, Source: pluginapi.TelemetrySourceAssistant, Summary: "a2"},
+	}
+	histEntries := BuildEntries(histLike)
+	if histEntries[0].Turn != 1 || histEntries[1].Turn != 1 || histEntries[2].Turn != 2 || histEntries[3].Turn != 2 {
+		t.Fatalf("expected zero-turn events grouped as [1,1,2,2], got %+v", histEntries)
+	}
+}
+
+func TestStoreOutOfOrderReconciliationAndRestartEpoch(t *testing.T) {
+	dir := t.TempDir()
+	st := NewStore(StoreOptions{DataDir: dir})
+
+	// 1. 中段乱序 [1, 2, 4, 3, 5]：迟到的 seq=3 必须回补 droppedCount 至 0 并按 Seq 归位（内存与冷读一致）。
+	for _, seq := range []int64{1, 2, 4, 3, 5} {
+		if _, err := st.Append(makeTestEvent("s-ooo", seq, 1000+seq, pluginapi.TelemetrySourceRequest, fmt.Sprintf("e-%d", seq))); err != nil {
+			t.Fatalf("append %d: %v", seq, err)
+		}
+	}
+	for label, loader := range map[string]*Store{
+		"live":   st,
+		"reload": NewStore(StoreOptions{DataDir: dir}),
+	} {
+		snap, found, err := loader.Events("s-ooo")
+		if err != nil || !found {
+			t.Fatalf("%s events: found=%v err=%v", label, found, err)
+		}
+		if snap.DroppedCount != 0 || len(snap.Events) != 5 {
+			t.Fatalf("%s expected 5 events and droppedCount=0, got len=%d dropped=%d", label, len(snap.Events), snap.DroppedCount)
+		}
+		for i, ev := range snap.Events {
+			if ev.Seq != int64(i+1) {
+				t.Fatalf("%s event[%d] seq=%d want=%d", label, i, ev.Seq, i+1)
+			}
+		}
+	}
+
+	// 2. 起跑乱序 [2, 1, 3]：seq=1 晚于 seq=2 到达时同样归位为 [1, 2, 3] 且零误报。
+	for _, seq := range []int64{2, 1, 3} {
+		if _, err := st.Append(makeTestEvent("s-start", seq, 2000+seq, pluginapi.TelemetrySourceRequest, fmt.Sprintf("s-%d", seq))); err != nil {
+			t.Fatalf("append start %d: %v", seq, err)
+		}
+	}
+	startSnap, found, err := NewStore(StoreOptions{DataDir: dir}).Events("s-start")
+	if err != nil || !found || startSnap.DroppedCount != 0 || len(startSnap.Events) != 3 {
+		t.Fatalf("unexpected start reorder snap: found=%v len=%d dropped=%d err=%v", found, len(startSnap.Events), startSnap.DroppedCount, err)
+	}
+	if startSnap.Events[0].Seq != 1 || startSnap.Events[1].Seq != 2 || startSnap.Events[2].Seq != 3 {
+		t.Fatalf("expected start events sorted [1,2,3], got [%d,%d,%d]", startSnap.Events[0].Seq, startSnap.Events[1].Seq, startSnap.Events[2].Seq)
+	}
+
+	// 3. 宿主重启新纪元：旧纪元 [1, 2, 5] 真实丢 3、4（dropped=2），重启后新纪元 [1, 2, 3] 绝不能误消旧纪元的缺口。
+	for _, seq := range []int64{1, 2, 5} {
+		if _, err := st.Append(makeTestEvent("s-restart", seq, 3000+seq, pluginapi.TelemetrySourceRequest, fmt.Sprintf("old-%d", seq))); err != nil {
+			t.Fatalf("append old %d: %v", seq, err)
+		}
+	}
+	for _, seq := range []int64{1, 2, 3} {
+		if _, err := st.Append(makeTestEvent("s-restart", seq, 4000+seq, pluginapi.TelemetrySourceRequest, fmt.Sprintf("new-%d", seq))); err != nil {
+			t.Fatalf("append new %d: %v", seq, err)
+		}
+	}
+	restartSnap, found, err := NewStore(StoreOptions{DataDir: dir}).Events("s-restart")
+	if err != nil || !found || restartSnap.DroppedCount != 2 || len(restartSnap.Events) != 6 {
+		t.Fatalf("expected restart snap len=6 dropped=2, got found=%v len=%d dropped=%d err=%v", found, len(restartSnap.Events), restartSnap.DroppedCount, err)
+	}
+}

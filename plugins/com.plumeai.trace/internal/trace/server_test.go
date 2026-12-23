@@ -596,3 +596,91 @@ func TestServerAsyncExportLongDialog(t *testing.T) {
 	}
 	waitTempRemoved(t, tmpPath)
 }
+
+func TestServerAsyncTelemetryBurstOrderAndZeroFalseDrop(t *testing.T) {
+	svc, err := New(Options{
+		DataDir:       t.TempDir(),
+		FlushDebounce: 15 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("new service: %v", err)
+	}
+	t.Cleanup(svc.Close)
+
+	h := plugintest.New(t, svc.Server(), plugintest.WithAllCapabilities())
+
+	const total = 20
+	bigSys := strings.Repeat("S", 4096)
+	for seq := int64(1); seq <= total; seq++ {
+		ev := pluginapi.TelemetryEvent{
+			Seq:       seq,
+			SessionID: "s-burst",
+			EngineID:  "plume.default-harness",
+			At:        1000 + seq,
+			Turn:      1,
+			Source:    pluginapi.TelemetrySourceRequest,
+			Status:    pluginapi.TelemetryStatusDone,
+			Summary:   fmt.Sprintf("ev-%d", seq),
+		}
+		switch seq {
+		case 1:
+			ev.Source = pluginapi.TelemetrySourceLifecycle
+			ev.Summary = "turn start"
+		case 2:
+			ev.Source = pluginapi.TelemetrySourceUser
+			ev.Summary = "user message"
+		case 3:
+			ev.Source = pluginapi.TelemetrySourceSystem
+			ev.Input = bigSys
+		case 5, 10:
+			ev.Turn = 0
+			ev.Source = pluginapi.TelemetrySourceToolCall
+			ev.CallID = fmt.Sprintf("call-%d", seq)
+		case 6, 11:
+			ev.Turn = 0
+			ev.Source = pluginapi.TelemetrySourceToolResult
+			ev.CallID = fmt.Sprintf("call-%d", seq-1)
+		case total:
+			ev.Turn = 0
+			ev.Source = pluginapi.TelemetrySourceLifecycle
+			ev.Summary = "turn end: done"
+		}
+		if err := h.EmitHook(pluginapi.HookEvent{
+			Name:      pluginapi.EventTelemetry,
+			SessionID: "s-burst",
+			Payload:   mustJSON(t, ev),
+		}); err != nil {
+			t.Fatalf("emit telemetry %d: %v", seq, err)
+		}
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	var snap snapshotRPCResult
+	for time.Now().Before(deadline) {
+		resp, err := h.CallUIRPC(pluginapi.UIRPCRequest{
+			SurfaceID: "surf-burst",
+			Method:    rpcMethodSnapshot,
+			SessionID: "s-burst",
+			Args:      mustJSON(t, map[string]any{"sessionId": "s-burst"}),
+		})
+		if err == nil && json.Unmarshal(resp.Result, &snap) == nil && snap.Total >= total {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if snap.Total != total || len(snap.Entries) != total {
+		t.Fatalf("expected %d entries from async burst, got total=%d len=%d sdkDropped=%d",
+			total, snap.Total, len(snap.Entries), svc.Server().DroppedEvents())
+	}
+	if snap.DroppedCount != 0 {
+		t.Fatalf("expected droppedCount=0 under async burst, got %d", snap.DroppedCount)
+	}
+	for i, ent := range snap.Entries {
+		if ent.Seq != int64(i+1) {
+			t.Fatalf("entry[%d] seq=%d want=%d", i, ent.Seq, i+1)
+		}
+		if ent.Turn != 1 {
+			t.Fatalf("entry[%d] (%s) turn=%d want=1", i, ent.Source, ent.Turn)
+		}
+	}
+}

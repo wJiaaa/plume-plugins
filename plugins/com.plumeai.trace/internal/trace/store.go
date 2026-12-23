@@ -28,6 +28,7 @@ const (
 	maxJSONLLineBytes      = 1 << 20         // 1 MiB 单行读取上限，防止畸形文件撑爆内存
 	gcCheckWriteInterval   = 32
 	traceMetaKindSeqFloor  = "seq_floor"
+	maxReorderWindow       = 1024
 )
 
 type traceMetaLine struct {
@@ -58,12 +59,17 @@ type SessionSnapshot struct {
 }
 
 type cachedSession struct {
-	events       []pluginapi.TelemetryEvent
-	markers      []seqFloorPoint
-	lastSeq      int64
-	droppedCount int64
-	version      uint64
-	engineID     string
+	events         []pluginapi.TelemetryEvent
+	markers        []seqFloorPoint
+	lastSeq        int64
+	epochFloor     int64
+	epochMinSeq    int64
+	epochStartIdx  int
+	missingSeqs    map[int64]struct{}
+	settledDropped int64
+	droppedCount   int64
+	version        uint64
+	engineID       string
 }
 
 // Store 维护按会话隔离的 JSONL 遥测持久化存储与内存 LRU 缓存（并发安全）。
@@ -330,19 +336,29 @@ func rebuildCachedSession(events []pluginapi.TelemetryEvent, markers []seqFloorP
 	mIdx := 0
 	for i, ev := range events {
 		for mIdx < len(markers) && markers[mIdx].afterIndex <= i {
-			if markers[mIdx].seq > rec.lastSeq {
-				rec.lastSeq = markers[mIdx].seq
-			}
+			applySeqFloorToRecord(rec, markers[mIdx].seq)
 			mIdx++
 		}
 		applyEventToRecord(rec, ev)
 	}
 	for ; mIdx < len(markers); mIdx++ {
-		if markers[mIdx].seq > rec.lastSeq {
-			rec.lastSeq = markers[mIdx].seq
-		}
+		applySeqFloorToRecord(rec, markers[mIdx].seq)
 	}
 	return rec
+}
+
+func applySeqFloorToRecord(rec *cachedSession, floorSeq int64) {
+	if floorSeq <= rec.lastSeq {
+		return
+	}
+	// 截断基线推进表示该位置之前（含 floorSeq）的事件属于有意裁除，不计入丢帧，同时收拢乱序重排窗口起点。
+	rec.settledDropped += int64(len(rec.missingSeqs))
+	clear(rec.missingSeqs)
+	rec.lastSeq = floorSeq
+	rec.epochFloor = floorSeq
+	rec.epochMinSeq = 0
+	rec.epochStartIdx = len(rec.events)
+	rec.droppedCount = rec.settledDropped
 }
 
 func appendSeqFloorPoint(list []seqFloorPoint, pt seqFloorPoint) []seqFloorPoint {
@@ -359,18 +375,112 @@ func appendSeqFloorPoint(list []seqFloorPoint, pt seqFloorPoint) []seqFloorPoint
 }
 
 func applyEventToRecord(rec *cachedSession, ev pluginapi.TelemetryEvent) {
-	if ev.Seq > 0 {
-		if rec.lastSeq > 0 && ev.Seq > rec.lastSeq+1 {
-			rec.droppedCount += ev.Seq - rec.lastSeq - 1
-		}
-		if ev.Seq > rec.lastSeq {
-			rec.lastSeq = ev.Seq
-		}
-	}
 	if strings.TrimSpace(ev.EngineID) != "" {
 		rec.engineID = strings.TrimSpace(ev.EngineID)
 	}
+	if ev.Seq <= 0 {
+		rec.events = append(rec.events, ev)
+		return
+	}
+	if rec.lastSeq == 0 {
+		rec.lastSeq = ev.Seq
+		rec.epochMinSeq = ev.Seq
+		rec.events = append(rec.events, ev)
+		return
+	}
+	if ev.Seq > rec.lastSeq {
+		if ev.Seq > rec.lastSeq+1 {
+			recordMissingGap(rec, rec.lastSeq+1, ev.Seq-1)
+		}
+		rec.lastSeq = ev.Seq
+		if rec.epochMinSeq == 0 {
+			rec.epochMinSeq = ev.Seq
+		}
+		rec.droppedCount = rec.settledDropped + int64(len(rec.missingSeqs))
+		rec.events = append(rec.events, ev)
+		return
+	}
+	// 迟到的小序号正好补齐当前纪元的跳号空洞（并发乱序或历史乱序 JSONL），回补丢帧计数并按 Seq 归位。
+	if _, isMissing := rec.missingSeqs[ev.Seq]; isMissing {
+		delete(rec.missingSeqs, ev.Seq)
+		rec.droppedCount = rec.settledDropped + int64(len(rec.missingSeqs))
+		insertEventOrderedInEpoch(rec, ev)
+		return
+	}
+	// 会话起跑阶段可能出现 seq=2 抢先于 seq=1 落盘；若落在截断基线之上且早于当前纪元最小序号，则归位补齐而非误判重启。
+	if rec.epochMinSeq > 0 && ev.Seq > rec.epochFloor && ev.Seq < rec.epochMinSeq && rec.epochMinSeq-ev.Seq <= maxReorderWindow {
+		if ev.Seq+1 < rec.epochMinSeq {
+			recordMissingGap(rec, ev.Seq+1, rec.epochMinSeq-1)
+		}
+		rec.epochMinSeq = ev.Seq
+		rec.droppedCount = rec.settledDropped + int64(len(rec.missingSeqs))
+		insertEventOrderedInEpoch(rec, ev)
+		return
+	}
+	// 命中已见序号或低于截断基线说明宿主重启开启了新的 seq 纪元：结算旧纪元未补齐缺口后从新起点追踪。
+	rec.settledDropped += int64(len(rec.missingSeqs))
+	clear(rec.missingSeqs)
+	rec.epochFloor = 0
+	rec.epochMinSeq = ev.Seq
+	rec.lastSeq = ev.Seq
+	rec.epochStartIdx = len(rec.events)
+	rec.droppedCount = rec.settledDropped
 	rec.events = append(rec.events, ev)
+}
+
+func recordMissingGap(rec *cachedSession, from, to int64) {
+	gap := to - from + 1
+	if gap <= 0 {
+		return
+	}
+	if gap > maxReorderWindow {
+		rec.settledDropped += gap
+		return
+	}
+	if rec.missingSeqs == nil {
+		rec.missingSeqs = make(map[int64]struct{}, min(int(gap), 16))
+	}
+	for seq := from; seq <= to; seq++ {
+		rec.missingSeqs[seq] = struct{}{}
+	}
+	if len(rec.missingSeqs) > maxReorderWindow {
+		evictOldestMissingSeqs(rec, len(rec.missingSeqs)-maxReorderWindow)
+	}
+}
+
+func evictOldestMissingSeqs(rec *cachedSession, excess int) {
+	if excess <= 0 || len(rec.missingSeqs) == 0 {
+		return
+	}
+	seqs := make([]int64, 0, len(rec.missingSeqs))
+	for seq := range rec.missingSeqs {
+		seqs = append(seqs, seq)
+	}
+	sort.Slice(seqs, func(i, j int) bool { return seqs[i] < seqs[j] })
+	if excess > len(seqs) {
+		excess = len(seqs)
+	}
+	for _, seq := range seqs[:excess] {
+		delete(rec.missingSeqs, seq)
+	}
+	rec.settledDropped += int64(excess)
+}
+
+func insertEventOrderedInEpoch(rec *cachedSession, ev pluginapi.TelemetryEvent) {
+	start := rec.epochStartIdx
+	if start < 0 || start > len(rec.events) {
+		start = len(rec.events)
+	}
+	insertAt := len(rec.events)
+	for i := start; i < len(rec.events); i++ {
+		if rec.events[i].Seq > ev.Seq {
+			insertAt = i
+			break
+		}
+	}
+	rec.events = append(rec.events, pluginapi.TelemetryEvent{})
+	copy(rec.events[insertAt+1:], rec.events[insertAt:])
+	rec.events[insertAt] = ev
 }
 
 func (s *Store) touchLRULocked(sessionID string) {

@@ -102,6 +102,10 @@ func New(opts Options) (*Service, error) {
 		pendingPushes:   make(map[string]*pendingPush),
 	}
 
+	// 抬高 UI/事件通道并发上限，避免遥测事件突发与面板 trace.snapshot RPC 争抢默认 8 槽位导致通知被丢弃。
+	if err := svc.srv.WithUIEventConcurrency(32); err != nil {
+		return nil, err
+	}
 	if err := svc.registerHandlers(); err != nil {
 		return nil, err
 	}
