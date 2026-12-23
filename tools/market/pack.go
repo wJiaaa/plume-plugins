@@ -436,30 +436,6 @@ func copyOptionalPluginAssets(srcDir, dstDir string) error {
 	return nil
 }
 
-func copyNodePluginPayload(srcDir, dstDir string, m pluginapi.Manifest) error {
-	if err := os.MkdirAll(dstDir, 0o755); err != nil {
-		return err
-	}
-	art, ok := m.Artifacts["any"]
-	if !ok {
-		return errors.New("node 插件 manifest.artifacts 缺少 \"any\" 条目")
-	}
-	if err := copyRegularFile(filepath.Join(srcDir, "manifest.json"), filepath.Join(dstDir, "manifest.json"), 0o644); err != nil {
-		return err
-	}
-	if err := copyRegularFile(filepath.Join(srcDir, filepath.FromSlash(art.Path)), filepath.Join(dstDir, filepath.FromSlash(art.Path)), 0o644); err != nil {
-		return err
-	}
-	if fileExists(filepath.Join(srcDir, "dist", "build.json")) {
-		if err := copyRegularFile(filepath.Join(srcDir, "dist", "build.json"), filepath.Join(dstDir, "dist", "build.json"), 0o644); err != nil {
-			return err
-		}
-	} else if err := writeBuildMeta(dstDir, m); err != nil {
-		return err
-	}
-	return copyOptionalPluginAssets(srcDir, dstDir)
-}
-
 func packStageDir(stageDir, archivePath, relArchive string) (RegistryV2Build, error) {
 	files, err := collectRegularFilesSorted(stageDir)
 	if err != nil {

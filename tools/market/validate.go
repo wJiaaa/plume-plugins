@@ -227,6 +227,10 @@ func validatePluginEntry(dir, expectedID string, strictI18n bool, report, warn f
 		report(where, fmt.Sprintf("不支持的 runtime %q", m.Runtime))
 	}
 
+	for _, assetErr := range validatePluginUIAssets(dir, m) {
+		report(where, assetErr)
+	}
+
 	if violations, err := checkPluginI18n(dir); err != nil {
 		report(where, fmt.Sprintf("i18n 扫描失败：%v", err))
 	} else if len(violations) > 0 {

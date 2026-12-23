@@ -225,10 +225,8 @@ func cmdInstall(args []string) error {
 				return err
 			}
 		} else {
-			if err := copyNodePluginPayload(srcDir, staging, m); err != nil {
-				cleanupStaging()
-				return err
-			}
+			cleanupStaging()
+			return fmt.Errorf("unsupported runtime %q", m.Runtime)
 		}
 
 		dest := filepath.Join(localRoot, e.ID)

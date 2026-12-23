@@ -473,3 +473,241 @@ func TestValidateV23EngineManifest(t *testing.T) {
 		t.Fatalf("roundtrip ParseManifest failed: err=%v", err)
 	}
 }
+
+func TestValidateTSXSecurityAndUIAssetsGuard(t *testing.T) {
+	writeTSXPluginRepo := func(t *testing.T, files map[string]string, manifestAssets []pluginapi.AssetDigest, slotsJSON string) string {
+		t.Helper()
+		root := t.TempDir()
+		sha := strings.Repeat("c", 64)
+		catRaw := `{
+  "registryVersion": 2,
+  "name": "test-market",
+  "description": "test",
+  "owner": {"name": "test", "url": "https://example.com"},
+  "entries": [
+    {"id": "com.example.tsxguard", "kind": "plugin", "source": "./plugins/com.example.tsxguard"}
+  ]
+}`
+		if err := os.WriteFile(filepath.Join(root, "catalog.json"), []byte(catRaw), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		plugDir := filepath.Join(root, "plugins", "com.example.tsxguard")
+		if err := os.MkdirAll(filepath.Join(plugDir, "ui"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for rel, content := range files {
+			full := filepath.Join(plugDir, filepath.FromSlash(rel))
+			if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if manifestAssets == nil {
+			var err error
+			manifestAssets, err = scanUIAssets(plugDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		assetsJSON, err := json.Marshal(manifestAssets)
+		if err != nil {
+			t.Fatal(err)
+		}
+		manifestRaw := `{
+  "manifestVersion": 2,
+  "id": "com.example.tsxguard",
+  "version": "0.1.0",
+  "displayName": "TSX Guard Demo",
+  "description": "tsx security validation test",
+  "api": {"major": 2, "minMinor": 8, "maxMinor": 10},
+  "runtime": "native-bin",
+  "artifacts": {
+    "darwin-arm64": {"path": "bin/darwin-arm64/plugin", "sha256": "` + sha + `", "size": 1}
+  },
+  "uiSlots": ` + slotsJSON + `,
+  "uiAssets": ` + string(assetsJSON) + `
+}`
+		if err := os.WriteFile(filepath.Join(plugDir, "manifest.json"), []byte(manifestRaw), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(plugDir, "README.md"), []byte("# demo\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(plugDir, "go.mod"), []byte("module example.com/tsxguard\n\ngo 1.22.0\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return root
+	}
+
+	defaultSlots := `[{"kind":"panel","id":"main","title":"Main","presentation":"tsx","entry":"ui/Panel.tsx"}]`
+
+	t.Run("valid tsx import graph passes", func(t *testing.T) {
+		root := writeTSXPluginRepo(t, map[string]string{
+			"ui/Panel.tsx": `import { Column, Text } from "mygo/ui"
+import { PlumeHost } from "mygo/go"
+import { Card } from "./Card"
+import type { Copy } from "./i18n"
+export default function Panel() { void PlumeHost; return <Column><Card /><Text>ok</Text></Column> }
+`,
+			"ui/Card.tsx": `import { Text } from "mygo/ui"
+import { copyForLocale } from "./i18n"
+export function Card() { return <Text>{copyForLocale("en").title}</Text> }
+`,
+			"ui/i18n.ts": `export interface Copy { title: string }
+export function copyForLocale(_: string): Copy { return { title: "Hi" } }
+`,
+		}, nil, defaultSlots)
+		problems, _, _, err := validateRepository(root, false)
+		if err != nil {
+			t.Fatalf("validateRepository err: %v", err)
+		}
+		if len(problems) != 0 {
+			t.Fatalf("expected valid TSX plugin to pass, got problems=%v", problems)
+		}
+	})
+
+	t.Run("forbidden mygo/ui imports rejected", func(t *testing.T) {
+		cases := []struct {
+			name string
+			src  string
+			want string
+		}{
+			{
+				name: "clipboard",
+				src:  `import { Column, clipboard } from "mygo/ui"` + "\nexport default function P() { clipboard.write(\"x\"); return <Column /> }\n",
+				want: `"clipboard"`,
+			},
+			{
+				name: "onShortcut",
+				src:  `import { Column, onShortcut } from "mygo/ui"` + "\nexport default function P() { onShortcut(\"Left\", () => {}); return <Column /> }\n",
+				want: `"onShortcut"`,
+			},
+			{
+				name: "namespace import",
+				src:  `import * as UI from "mygo/ui"` + "\nexport default function P() { return <UI.Column /> }\n",
+				want: "namespace import",
+			},
+			{
+				name: "mygo/app import",
+				src:  `import { quit } from "mygo/app"` + "\nexport default function P() { return null }\n",
+				want: `"mygo/app"`,
+			},
+			{
+				name: "internal global",
+				src:  `export default function P() { return (__mygo_ui as any) }\n`,
+				want: "internal mygo-tsx global",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				root := writeTSXPluginRepo(t, map[string]string{"ui/Panel.tsx": tc.src}, nil, defaultSlots)
+				problems, _, _, err := validateRepository(root, false)
+				if err != nil {
+					t.Fatalf("validateRepository err: %v", err)
+				}
+				joined := strings.Join(problems, "\n")
+				if !strings.Contains(joined, tc.want) {
+					t.Fatalf("expected error containing %q, got %v", tc.want, problems)
+				}
+			})
+		}
+	})
+
+	t.Run("forbidden JSX tags rejected", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			src  string
+			want string
+		}{
+			{
+				name: "iframe",
+				src:  `import { Column } from "mygo/ui"` + "\nexport default function P() { return <Column><iframe src=\"https://example.com\" /></Column> }\n",
+				want: "<iframe>",
+			},
+			{
+				name: "anchor",
+				src:  `import { Column } from "mygo/ui"` + "\nexport default function P() { return <Column><a href=\"https://example.com\">go</a></Column> }\n",
+				want: "<a>",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				root := writeTSXPluginRepo(t, map[string]string{"ui/Panel.tsx": tc.src}, nil, defaultSlots)
+				problems, _, _, err := validateRepository(root, false)
+				if err != nil {
+					t.Fatalf("validateRepository err: %v", err)
+				}
+				joined := strings.Join(problems, "\n")
+				if !strings.Contains(joined, tc.want) {
+					t.Fatalf("expected error containing %q, got %v", tc.want, problems)
+				}
+			})
+		}
+	})
+
+	t.Run("uiAssets sha256 mismatch rejected", func(t *testing.T) {
+		src := `import { Text } from "mygo/ui"` + "\nexport default function P() { return <Text>ok</Text> }\n"
+		root := writeTSXPluginRepo(t, map[string]string{"ui/Panel.tsx": src}, []pluginapi.AssetDigest{
+			{Path: "ui/Panel.tsx", SHA256: strings.Repeat("0", 64), Size: int64(len(src))},
+		}, defaultSlots)
+		problems, _, _, err := validateRepository(root, false)
+		if err != nil {
+			t.Fatalf("validateRepository err: %v", err)
+		}
+		joined := strings.Join(problems, "\n")
+		if !strings.Contains(joined, "摘要或大小与磁盘不一致") {
+			t.Fatalf("expected digest mismatch error, got %v", problems)
+		}
+	})
+
+	t.Run("orphan dead TSX asset rejected", func(t *testing.T) {
+		root := writeTSXPluginRepo(t, map[string]string{
+			"ui/Panel.tsx": `import { Text } from "mygo/ui"` + "\nexport default function P() { return <Text>ok</Text> }\n",
+			"ui/Dead.tsx":  `import { Text } from "mygo/ui"` + "\nexport function Dead() { return <Text>unused</Text> }\n",
+		}, nil, defaultSlots)
+		problems, _, _, err := validateRepository(root, false)
+		if err != nil {
+			t.Fatalf("validateRepository err: %v", err)
+		}
+		joined := strings.Join(problems, "\n")
+		if !strings.Contains(joined, "ui/Dead.tsx") || !strings.Contains(joined, "孤立死资产") {
+			t.Fatalf("expected orphan dead asset error for ui/Dead.tsx, got %v", problems)
+		}
+	})
+
+	t.Run("undeclared ui source file rejected", func(t *testing.T) {
+		panelSrc := `import { Text } from "mygo/ui"` + "\nexport default function P() { return <Text>ok</Text> }\n"
+		root := writeTSXPluginRepo(t, map[string]string{
+			"ui/Panel.tsx": panelSrc,
+			"ui/Extra.ts":  `export const x = 1` + "\n",
+		}, []pluginapi.AssetDigest{
+			{Path: "ui/Panel.tsx", SHA256: sha256HexBytes([]byte(panelSrc)), Size: int64(len(panelSrc))},
+		}, defaultSlots)
+		problems, _, _, err := validateRepository(root, false)
+		if err != nil {
+			t.Fatalf("validateRepository err: %v", err)
+		}
+		joined := strings.Join(problems, "\n")
+		if !strings.Contains(joined, "ui/Extra.ts") || !strings.Contains(joined, "未在 manifest.uiAssets 中声明") {
+			t.Fatalf("expected undeclared ui file error, got %v", problems)
+		}
+	})
+}
+
+func sha256HexBytes(b []byte) string {
+	dir, err := os.MkdirTemp("", "sha-helper-*")
+	if err != nil {
+		panic(err)
+	}
+	defer os.RemoveAll(dir)
+	p := filepath.Join(dir, "f")
+	if err := os.WriteFile(p, b, 0o644); err != nil {
+		panic(err)
+	}
+	sha, _, err := fileSHA256AndSize(p)
+	if err != nil {
+		panic(err)
+	}
+	return sha
+}
