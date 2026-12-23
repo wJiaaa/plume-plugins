@@ -61,13 +61,15 @@ func TestServiceSymbolToolAndUIRPCFlow(t *testing.T) {
 	if out.Result.IsError {
 		t.Fatalf("unexpected tool error: %s", out.Result.Content)
 	}
-	if !strings.Contains(out.Result.Content, "internal/auth/token.go:3") || !strings.Contains(out.Result.Content, "TokenStore.RefreshAccessToken") {
-		t.Fatalf("unexpected tool output: %s", out.Result.Content)
+	if !strings.Contains(out.Result.Content, "internal/auth/token.go:3") ||
+		!strings.Contains(out.Result.Content, "TokenStore.RefreshAccessToken") ||
+		!strings.Contains(out.Result.Content, "func (s *TokenStore) RefreshAccessToken() error { return nil }") {
+		t.Fatalf("unexpected tool output (expected hydrated signature): %s", out.Result.Content)
 	}
 
 	// 2. Real tsxhost lifecycle: MountUI must succeed before ui.rpc calls.
 	if err := h.MountUI(pluginapi.UIMountRequest{
-		SurfaceID: "settings:symbol-index",
+		SurfaceID: "settings:code-index",
 		SlotID:    SettingsSlotID,
 		Kind:      pluginapi.UISlotSettings,
 		MountSeq:  1,
@@ -76,7 +78,7 @@ func TestServiceSymbolToolAndUIRPCFlow(t *testing.T) {
 	}
 	t.Cleanup(func() {
 		if err := h.UnmountUI(pluginapi.UIUnmountBody{
-			SurfaceID: "settings:symbol-index",
+			SurfaceID: "settings:code-index",
 			MountSeq:  1,
 		}); err != nil {
 			t.Errorf("UnmountUI failed: %v", err)
@@ -85,7 +87,7 @@ func TestServiceSymbolToolAndUIRPCFlow(t *testing.T) {
 
 	// UI bootstrap returns projects, active workspace, and warm cached stats from tool call above.
 	bootResp, err := h.CallUIRPC(pluginapi.UIRPCRequest{
-		SurfaceID: "settings:symbol-index",
+		SurfaceID: "settings:code-index",
 		Method:    rpcMethodBootstrap,
 		SessionID: "sess-1",
 		Args:      json.RawMessage(`{}`),
@@ -107,7 +109,7 @@ func TestServiceSymbolToolAndUIRPCFlow(t *testing.T) {
 	// 3. Interactive search rejects 1-char query gracefully without RPC failure.
 	shortArgs, _ := json.Marshal(map[string]any{"workspaceRoot": wsA, "query": "r"})
 	shortResp, err := h.CallUIRPC(pluginapi.UIRPCRequest{
-		SurfaceID: "settings:symbol-index",
+		SurfaceID: "settings:code-index",
 		Method:    rpcMethodSearch,
 		Args:      shortArgs,
 	})
@@ -125,7 +127,7 @@ func TestServiceSymbolToolAndUIRPCFlow(t *testing.T) {
 	// 4. Interactive search finds hits and symbols.openFile dispatches openPanel file_preview with line & gestureToken.
 	searchArgs, _ := json.Marshal(map[string]any{"workspaceRoot": wsA, "query": "renderWorkspace"})
 	searchResp, err := h.CallUIRPC(pluginapi.UIRPCRequest{
-		SurfaceID: "settings:symbol-index",
+		SurfaceID: "settings:code-index",
 		Method:    rpcMethodSearch,
 		Args:      searchArgs,
 	})
@@ -136,6 +138,9 @@ func TestServiceSymbolToolAndUIRPCFlow(t *testing.T) {
 	if err := json.Unmarshal(searchResp.Result, &searchOut); err != nil || len(searchOut.Hits) == 0 {
 		t.Fatalf("expected hits in search response, err=%v raw=%s", err, string(searchResp.Result))
 	}
+	if searchOut.Hits[0].Symbol.Signature != "" {
+		t.Fatalf("interactive settings search must not hydrate/store full signatures, got %q", searchOut.Hits[0].Symbol.Signature)
+	}
 
 	openArgs, _ := json.Marshal(map[string]any{
 		"workspaceRoot": wsA,
@@ -144,7 +149,7 @@ func TestServiceSymbolToolAndUIRPCFlow(t *testing.T) {
 		"gestureToken":  "tok-123",
 	})
 	if _, err := h.CallUIRPC(pluginapi.UIRPCRequest{
-		SurfaceID: "settings:symbol-index",
+		SurfaceID: "settings:code-index",
 		Method:    rpcMethodOpenFile,
 		SessionID: "sess-1",
 		Args:      openArgs,
@@ -179,7 +184,7 @@ func TestServiceSymbolToolAndUIRPCFlow(t *testing.T) {
 		"gestureToken":  "tok-bad",
 	})
 	if _, err := h.CallUIRPC(pluginapi.UIRPCRequest{
-		SurfaceID: "settings:symbol-index",
+		SurfaceID: "settings:code-index",
 		Method:    rpcMethodOpenFile,
 		Args:      badOpenArgs,
 	}); err == nil {
@@ -219,7 +224,7 @@ func TestBootstrapListsAllProjectsWithoutActiveSessionWorkspace(t *testing.T) {
 	)
 
 	if err := h.MountUI(pluginapi.UIMountRequest{
-		SurfaceID: "settings:symbol-index",
+		SurfaceID: "settings:code-index",
 		SlotID:    SettingsSlotID,
 		Kind:      pluginapi.UISlotSettings,
 		MountSeq:  1,
@@ -228,7 +233,7 @@ func TestBootstrapListsAllProjectsWithoutActiveSessionWorkspace(t *testing.T) {
 	}
 
 	resp, err := h.CallUIRPC(pluginapi.UIRPCRequest{
-		SurfaceID: "settings:symbol-index",
+		SurfaceID: "settings:code-index",
 		Method:    rpcMethodBootstrap,
 		Args:      json.RawMessage(`{}`),
 	})

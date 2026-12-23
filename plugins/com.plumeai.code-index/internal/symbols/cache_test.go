@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -153,5 +154,97 @@ func TestSearchRankingAndInteractiveMinLength(t *testing.T) {
 	}
 	if len(res.Hits) < 2 || res.Hits[0].Symbol.Name != "rat" || res.Hits[1].Symbol.Name != "RefreshAccessToken" {
 		t.Fatalf("unexpected ranking order: %+v", res.Hits)
+	}
+}
+
+func TestIndexerDiskBackedZeroResidentAndSelfHealsMissingIdx(t *testing.T) {
+	ws := seedSampleWorkspace(t)
+	cacheDir := t.TempDir()
+
+	// Seed a legacy v1 JSON snapshot that should be pruned once v2 writes.
+	legacyFile := filepath.Join(cacheDir, "deadbeef0123456789abcdef.json")
+	if err := os.WriteFile(legacyFile, []byte(`{"version":1}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var scans atomic.Int32
+	ix := NewIndexer(IndexerOptions{CacheDir: cacheDir})
+	ix.scanHook = func(context.Context, string) { scans.Add(1) }
+
+	st, err := ix.RebuildStats(context.Background(), ws)
+	if err != nil {
+		t.Fatalf("RebuildStats failed: %v", err)
+	}
+	if st.SymbolCount < 3 || scans.Load() != 1 {
+		t.Fatalf("unexpected rebuild stats=%+v scans=%d", st, scans.Load())
+	}
+	if len(ix.mem) != 0 {
+		t.Fatalf("disk-backed indexer must not retain symbols in memory map, got %d entries", len(ix.mem))
+	}
+	if _, err := os.Stat(legacyFile); !os.IsNotExist(err) {
+		t.Fatalf("expected legacy v1 snapshot pruned, stat err=%v", err)
+	}
+
+	// Streaming search hits disk directly with zero rescan.
+	res, err := QueryWorkspace(context.Background(), ix, ws, QueryOptions{
+		Query:       "rat",
+		Language:    "go",
+		PathPrefix:  "internal/auth/",
+		Interactive: true,
+	})
+	if err != nil {
+		t.Fatalf("QueryWorkspace failed: %v", err)
+	}
+	if !res.Stats.CacheHit || scans.Load() != 1 || len(res.Hits) != 1 || res.Hits[0].Symbol.Name != "RefreshAccessToken" {
+		t.Fatalf("unexpected disk search result: hits=%+v stats=%+v scans=%d", res.Hits, res.Stats, scans.Load())
+	}
+
+	// Removing .idx makes Stats report miss and QueryWorkspace self-heal with a fresh scan.
+	key, err := normalizeWorkspaceRoot(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, idxPath := ix.diskPaths(key)
+	if err := os.Remove(idxPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := ix.Stats(ws); ok {
+		t.Fatal("Stats must report ok=false when .idx file is missing")
+	}
+	healed, err := QueryWorkspace(context.Background(), ix, ws, QueryOptions{Query: "renderWorkspace", Interactive: true})
+	if err != nil {
+		t.Fatalf("self-heal QueryWorkspace failed: %v", err)
+	}
+	if scans.Load() != 2 || len(healed.Hits) != 1 || healed.Hits[0].Symbol.Name != "renderWorkspaceBanner" {
+		t.Fatalf("expected self-heal rebuild: scans=%d hits=%+v", scans.Load(), healed.Hits)
+	}
+}
+
+func TestScoreSymbolMatchBytesParity(t *testing.T) {
+	cases := []struct {
+		name  string
+		query string
+		exact bool
+	}{
+		{"RefreshAccessToken", "RefreshAccessToken", false},
+		{"RefreshAccessToken", "refreshaccesstoken", false},
+		{"RefreshAccessToken", "refreshaccesstoken", true},
+		{"RefreshAccessToken", "Refresh", false},
+		{"RefreshAccessToken", "Refresh", true},
+		{"RefreshAccessToken", "rat", false},
+		{"snake_case_symbol", "scs", false},
+		{"RefreshAccessToken", "Access", false},
+		{"RefreshAccessToken", "rftkn", false},
+		{"RefreshAccessToken", "zzz", false},
+		{"符号索引函数", "索引", false},
+		{"handle符号RPC", "符号", false},
+	}
+	for _, tc := range cases {
+		wantRank, wantOK := scoreSymbolMatch(tc.name, tc.query, tc.exact)
+		gotRank, gotOK := scoreSymbolMatchBytes([]byte(tc.name), tc.query, strings.ToLower(tc.query), tc.exact)
+		if gotRank != wantRank || gotOK != wantOK {
+			t.Fatalf("parity mismatch for (%q, %q, exact=%v): got=(%d,%v) want=(%d,%v)",
+				tc.name, tc.query, tc.exact, gotRank, gotOK, wantRank, wantOK)
+		}
 	}
 }

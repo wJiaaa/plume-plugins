@@ -267,23 +267,32 @@
       "license": "MIT"
     },
     {
-      "id": "com.plumeai.symbol-index",
+      "id": "com.plumeai.code-index",
       "kind": "plugin",
-      "source": "./plugins/com.plumeai.symbol-index",
+      "source": "./plugins/com.plumeai.code-index",
       "author": "Plume",
       "category": "工具",
       "keywords": [
+        "code-index",
         "symbol",
         "symbols",
         "index",
+        "lsp",
+        "language-server",
+        "gopls",
+        "pyright",
+        "rust-analyzer",
+        "clangd",
         "search",
         "code",
         "navigation",
+        "rename",
         "符号索引",
         "符号检索",
-        "索引库"
+        "索引库",
+        "语言服务"
       ],
-      "homepage": "https://github.com/wJiaaa/plume-plugins/tree/main/plugins/com.plumeai.symbol-index",
+      "homepage": "https://github.com/wJiaaa/plume-plugins/tree/main/plugins/com.plumeai.code-index",
       "license": "MIT"
     },
     {

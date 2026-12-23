@@ -1,0 +1,286 @@
+{
+  "manifestVersion": 2,
+  "id": "com.plumeai.code-index",
+  "version": "0.1.0",
+  "displayName": "索引库",
+  "description": "20 语言纯磁盘工作区符号索引 + 5 语言 LSP 语义导航、跨文件重命名与写后实时错误诊断",
+  "category": "workspace",
+  "icon": "code",
+  "api": {
+    "major": 2,
+    "minMinor": 9,
+    "maxMinor": 9
+  },
+  "runtime": "native-bin",
+  "artifacts": {
+    "darwin-arm64": {
+      "path": "bin/darwin-arm64/plugin",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "size": 1
+    }
+  },
+  "activation": {
+    "mode": "onStartup",
+    "reason": "保持语言服务器（gopls/tsserver/pyright/rust-analyzer/clangd）温热进程池与写后 2 秒内实时诊断响应；插件内部自带 10 分钟单语言服务空闲回收，且符号索引采用纯磁盘流式存储零常驻堆。"
+  },
+  "capabilities": [
+    {
+      "name": "sessions.read",
+      "reason": "读取已登记项目工作区列表与当前活跃会话目录，供符号索引与 LSP 解析工作区根目录及切换项目"
+    },
+    {
+      "name": "ui.host_action",
+      "reason": "在设置页点击符号搜索结果时，通过受控宿主动作打开文件预览面板并定位到对应行"
+    },
+    {
+      "name": "workspace.file_read_lock",
+      "reason": "在 lsp_rename 应用跨文件重命名前经宿主读取文件并获取乐观 CAS 版本戳"
+    },
+    {
+      "name": "workspace.file_commit",
+      "reason": "在 lsp_rename(apply=true) 时经宿主受控写边界、审批与变更追踪原子落盘修改"
+    }
+  ],
+  "events": [
+    "session.closed",
+    "session.deleted",
+    "session.archived"
+  ],
+  "interceptors": [
+    {
+      "hook": "tool.execute",
+      "phase": "after",
+      "order": 200
+    }
+  ],
+  "tools": [
+    {
+      "name": "symbol",
+      "title": "Symbol Index Search",
+      "description": "Search workspace symbol definitions (functions, methods, classes, structs, interfaces, types, enums, traits, modules, tables) across 20 languages using the pure-disk regex symbol index.",
+      "readOnly": true,
+      "kind": "search",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string",
+            "description": "Symbol name or fuzzy query (exact, prefix, camelCase/snake_case initials, substring, or subsequence)."
+          },
+          "exact": {
+            "type": "boolean",
+            "description": "Only return exact symbol name matches (case-insensitive)."
+          },
+          "language": {
+            "type": "string",
+            "description": "Optional language filter (e.g. go, typescript, python, rust, java, cpp)."
+          },
+          "kind": {
+            "type": "string",
+            "description": "Optional symbol kind filter (func, method, class, struct, interface, type, enum, const, var, trait, module, table)."
+          },
+          "path_prefix": {
+            "type": "string",
+            "description": "Optional workspace-relative path prefix (e.g. internal/core/)."
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 200,
+            "description": "Maximum number of matches to return (default 50, max 200)."
+          }
+        }
+      }
+    },
+    {
+      "name": "lsp",
+      "title": "LSP Semantic Query",
+      "description": "Run read-only compiler-grade semantic queries (definition, references, hover, documentSymbol, workspaceSymbol, implementation, callHierarchy, diagnostics) via local language servers (TS/JS, Python, Go, Rust, C/C++).",
+      "readOnly": true,
+      "kind": "search",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "operation": {
+            "type": "string",
+            "enum": [
+              "definition",
+              "references",
+              "hover",
+              "documentSymbol",
+              "workspaceSymbol",
+              "implementation",
+              "callHierarchy",
+              "diagnostics"
+            ],
+            "description": "Read-only LSP semantic query operation."
+          },
+          "path": {
+            "type": "string",
+            "description": "Target workspace source file path (optional for workspaceSymbol)."
+          },
+          "symbol": {
+            "type": "string",
+            "description": "Symbol name to locate automatically when line is omitted."
+          },
+          "line": {
+            "type": "integer",
+            "description": "1-based line number (optional)."
+          },
+          "character": {
+            "type": "integer",
+            "description": "1-based column number (optional)."
+          },
+          "query": {
+            "type": "string",
+            "description": "Search query for workspaceSymbol."
+          },
+          "language": {
+            "type": "string",
+            "description": "Optional language hint for workspaceSymbol (ts/py/go/rust/cpp)."
+          },
+          "direction": {
+            "type": "string",
+            "enum": [
+              "incoming",
+              "outgoing",
+              "both"
+            ],
+            "description": "Call hierarchy direction (default both)."
+          },
+          "include_declaration": {
+            "type": "boolean",
+            "description": "Whether references include the declaration itself (default true)."
+          }
+        },
+        "required": [
+          "operation"
+        ]
+      }
+    },
+    {
+      "name": "lsp_rename",
+      "title": "LSP Semantic Rename",
+      "description": "Rename a symbol semantically across workspace files using an active language server (never degrades to plain text replacement). Defaults to read-only preview; set apply=true to commit edits via host workspace guard.",
+      "readOnly": false,
+      "kind": "edit",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "Target workspace source file path."
+          },
+          "symbol": {
+            "type": "string",
+            "description": "Symbol name to locate automatically when line is omitted."
+          },
+          "line": {
+            "type": "integer",
+            "description": "1-based line number (optional)."
+          },
+          "character": {
+            "type": "integer",
+            "description": "1-based column number (optional)."
+          },
+          "new_name": {
+            "type": "string",
+            "description": "New symbol name (alias: newName)."
+          },
+          "apply": {
+            "type": "boolean",
+            "description": "Apply workspace rename edits via host workspace commit (default false outputs preview only)."
+          }
+        },
+        "required": [
+          "path",
+          "new_name"
+        ]
+      }
+    }
+  ],
+  "uiSlots": [
+    {
+      "kind": "settings",
+      "id": "settings",
+      "presentation": "tsx",
+      "entry": "ui/SymbolIndexSettings.tsx",
+      "title": "索引库",
+      "description": "管理工作区 20 语言纯磁盘符号索引与 5 大语言本地 LSP 服务器，支持快速试搜跳转与一键复制安装指引。",
+      "icon": "code",
+      "settingsNavGroup": "agent",
+      "order": 55,
+      "locales": {
+        "en": {
+          "title": "Code index",
+          "description": "Manage the 20-language disk-backed symbol index and local LSP servers for 5 major languages with live search and install guides."
+        }
+      }
+    },
+    {
+      "kind": "tool_line",
+      "id": "symbol-tool-line",
+      "title": "Find symbols",
+      "tools": [
+        "symbol"
+      ],
+      "toolLine": {
+        "tool": "symbol",
+        "verb": "Find symbols",
+        "verbByLang": {
+          "zh": "查找符号"
+        },
+        "targetExpr": "args.query"
+      }
+    },
+    {
+      "kind": "tool_line",
+      "id": "lsp-tool-line",
+      "title": "LSP query",
+      "tools": [
+        "lsp"
+      ],
+      "toolLine": {
+        "tool": "lsp",
+        "verb": "LSP query",
+        "verbByLang": {
+          "zh": "查询语言服务"
+        },
+        "targetExpr": "args.symbol || args.query || args.path"
+      }
+    },
+    {
+      "kind": "tool_line",
+      "id": "lsp-rename-tool-line",
+      "title": "Rename symbol",
+      "tools": [
+        "lsp_rename"
+      ],
+      "toolLine": {
+        "tool": "lsp_rename",
+        "verb": "Rename symbol",
+        "verbByLang": {
+          "zh": "重命名符号"
+        },
+        "targetExpr": "args.symbol || args.new_name || args.path"
+      }
+    }
+  ],
+  "uiAssets": [
+    {
+      "path": "ui/SymbolIndexSettings.tsx",
+      "sha256": "5c952c5dbad79f572281fa14b278d5024b5f5d6f6e9de7e42850225b1accae4a",
+      "size": 42526
+    },
+    {
+      "path": "ui/i18n.ts",
+      "sha256": "ab1d9d360fc0b8eef4d18882efb43aadb2216e92ca42d87a3f3d3d03d67e0bea",
+      "size": 8059
+    },
+    {
+      "path": "ui/theme.ts",
+      "sha256": "a219cb3ff428e37dc63e384687153afc2a30045a38b25d1b8ca944d7836272d2",
+      "size": 4736
+    }
+  ]
+}

@@ -12,8 +12,11 @@ import {
 } from "mygo/go"
 import {
   copyForLocale,
+  lspMetaFor,
   type BootstrapResult,
   type IndexStats,
+  type LSPProbeResponse,
+  type LSPProbeStatus,
   type ProjectChoice,
   type SearchHit,
   type SearchResponse,
@@ -24,13 +27,16 @@ import {
   langColor,
   langDisplayName,
   radiusBtn,
+  radiusSM,
+  radiusXS,
   withAlpha,
   type ThemeTokens,
 } from "./theme"
 
-const VIEW_CACHE_KEY = "symbol-index:settings"
+const VIEW_CACHE_KEY = "code-index:settings"
 const DEFAULT_SEARCH_LIMIT = 50
 const COLD_SEARCH_COALESCE_MS = 80
+const COPY_FEEDBACK_MS = 1600
 
 interface CachedViewState {
   projects: ProjectChoice[]
@@ -39,6 +45,8 @@ interface CachedViewState {
   selectedOverride: string
   stats: IndexStats | null
   maxSymbols: number
+  lspServers?: LSPProbeStatus[]
+  lspPlatform?: string
 }
 
 interface LangSegment {
@@ -95,9 +103,17 @@ export default function SymbolIndexSettings() {
   const [hits, setHits] = createSignal<SearchHit[]>([])
   const [totalMatches, setTotalMatches] = createSignal<number>(0)
 
+  const [lspServers, setLspServers] = createSignal<LSPProbeStatus[]>(cached?.lspServers || [])
+  const [lspPlatform, setLspPlatform] = createSignal<string>(cached?.lspPlatform || "darwin")
+  const [lspProbing, setLspProbing] = createSignal<boolean>(false)
+  const [lspExpanded, setLspExpanded] = createSignal<Record<string, boolean>>({})
+  const [copiedText, setCopiedText] = createSignal<string>("")
+
   let statsSeq = 0
   let searchSeq = 0
+  let lspSeq = 0
   let searchTimer: ReturnType<typeof setTimeout> | null = null
+  let copiedTimer: ReturnType<typeof setTimeout> | null = null
   let lastSyncedSessionId = ""
 
   const persistCache = () => {
@@ -108,6 +124,8 @@ export default function SymbolIndexSettings() {
       selectedOverride: selectedOverride(),
       stats: stats(),
       maxSymbols: maxSymbols(),
+      lspServers: lspServers(),
+      lspPlatform: lspPlatform(),
     }
     PlumeHost.saveViewCache(VIEW_CACHE_KEY, next)
   }
@@ -119,6 +137,13 @@ export default function SymbolIndexSettings() {
     }
   }
 
+  const clearCopiedTimer = () => {
+    if (copiedTimer !== null) {
+      clearTimeout(copiedTimer)
+      copiedTimer = null
+    }
+  }
+
   const clearSearchResults = () => {
     clearPendingSearch()
     searchSeq++
@@ -127,6 +152,30 @@ export default function SymbolIndexSettings() {
     setHasResult(false)
     setHits([])
     setTotalMatches(0)
+  }
+
+  const runLSPProbe = async (wsRoot: string) => {
+    const seq = ++lspSeq
+    setLspProbing(true)
+    try {
+      const res = (await PlumeHost.rpc("lsp.probe", {
+        workspaceRoot: wsRoot || "",
+      })) as LSPProbeResponse
+      if (seq !== lspSeq) return
+      if (Array.isArray(res?.servers)) {
+        setLspServers(res.servers)
+      }
+      if (res?.platform) {
+        setLspPlatform(res.platform)
+      }
+      persistCache()
+    } catch {
+      // 探测异常时不破坏既有符号索引状态，允许用户再次点击「重新探测」。
+    } finally {
+      if (seq === lspSeq) {
+        setLspProbing(false)
+      }
+    }
   }
 
   const runBootstrap = async (preferredRoot?: string) => {
@@ -149,10 +198,12 @@ export default function SymbolIndexSettings() {
         clearSearchResults()
       }
       persistCache()
+      void runLSPProbe(nextRoot)
     } catch (e: any) {
       if (seq !== statsSeq) return
       setBootstrapped(true)
       setStatsError(String(e?.message ?? e))
+      void runLSPProbe(workspaceRoot())
     }
   }
 
@@ -174,8 +225,10 @@ export default function SymbolIndexSettings() {
   onCleanup(() => {
     clearTimeout(bootTimer)
     clearPendingSearch()
+    clearCopiedTimer()
     statsSeq++
     searchSeq++
+    lspSeq++
   })
 
   const handleSelectWorkspace = (nextRoot: string) => {
@@ -190,6 +243,7 @@ export default function SymbolIndexSettings() {
     setRebuilding(false)
     clearSearchResults()
     persistCache()
+    void runLSPProbe(trimmed)
 
     const seq = ++statsSeq
     void (async () => {
@@ -337,6 +391,33 @@ export default function SymbolIndexSettings() {
     }
   }
 
+  const handleCopyText = (text: string, toastMsg: string) => {
+    if (!text) return
+    void PlumeHost.copyText(text)
+      .then(() => {
+        setCopiedText(text)
+        clearCopiedTimer()
+        copiedTimer = setTimeout(() => {
+          copiedTimer = null
+          if (copiedText() === text) {
+            setCopiedText("")
+          }
+        }, COPY_FEEDBACK_MS)
+        if (toastMsg) {
+          PlumeHost.notify(toastMsg, "success")
+        }
+      })
+      .catch(() => {})
+  }
+
+  const toggleLSPExpanded = (lang: string) => {
+    const cur = lspExpanded()
+    setLspExpanded({
+      ...cur,
+      [lang]: !cur[lang],
+    })
+  }
+
   const projectOptionsJson = createMemo(() =>
     JSON.stringify(
       projects().map((p) => ({
@@ -369,6 +450,15 @@ export default function SymbolIndexSettings() {
     }
     return m
   })
+
+  const lspLangKeys = createMemo(() => lspServers().map((s) => s.language))
+  const lspByLang = createMemo(() => {
+    const m: Record<string, LSPProbeStatus> = {}
+    for (const s of lspServers()) m[s.language] = s
+    return m
+  })
+  const lspReadyCount = createMemo(() => lspServers().filter((s) => s.found).length)
+  const lspTotalCount = createMemo(() => (lspServers().length > 0 ? lspServers().length : 5))
 
   const cacheStatusText = createMemo(() => {
     const st = stats()
@@ -765,6 +855,329 @@ export default function SymbolIndexSettings() {
           </PlumeCard>
         </Column>
       </Show>
+
+      <Column style={{ width: "fill", gap: 8 }}>
+        <Row style={{ width: "fill", align: "center", gap: 8, padding: [0, 4, 0, 4] }}>
+          <Text
+            style={{
+              fontSize: 11.5,
+              fontWeight: "medium",
+              letterSpacing: 0.32,
+              color: () => th().inkMuted,
+              singleLine: true,
+            }}
+          >
+            {() => copy().lspSectionTitle}
+          </Text>
+          <PlumeBadge
+            text={() => copy().lspReadySummary(lspReadyCount(), lspTotalCount())}
+            tone="neutral"
+            dot={false}
+          />
+          <Spacer />
+          <PlumeButton
+            key="lsp-refresh-btn"
+            text={() => (lspProbing() ? copy().lspProbing : copy().lspRefresh)}
+            icon="refresh-cw"
+            tone="ghost"
+            size="sm"
+            disabled={() => lspProbing()}
+            onClick={() => {
+              void runLSPProbe(workspaceRoot())
+            }}
+          />
+        </Row>
+
+        <Show when={() => lspServers().length === 0 && lspProbing()}>
+          <Text style={{ fontSize: 12, color: () => th().inkFaint, padding: [4, 4, 4, 4] }}>
+            {() => copy().lspProbing}
+          </Text>
+        </Show>
+
+        <Show when={() => lspServers().length > 0}>
+          <PlumeCard key="lsp-status-card" variant="settings" flush style={{ width: "fill", padding: [4, 0, 4, 0], gap: 2 }}>
+            <For each={lspLangKeys()}>
+              {(langId: string) => {
+                const item = () => lspByLang()[langId]
+                const meta = () => lspMetaFor(langId, lspPlatform(), copy().isEn)
+                const isExpanded = () => Boolean(lspExpanded()[langId])
+                const cmdIndices = () => meta().commands.map((_, idx) => idx)
+
+                return (
+                  <Column key={`lsp-row-${langId}`} style={{ width: "fill" }}>
+                    <Row
+                      style={{
+                        width: "fill",
+                        wrap: true,
+                        padding: [10, 16, 10, 16],
+                        gapX: 12,
+                        gapY: 8,
+                        align: "center",
+                        background: "transparent",
+                        hover: () => ({
+                          background: withAlpha(th().cardHover, th().dark ? 0.48 : 0.6),
+                        }),
+                      }}
+                    >
+                      <Row style={{ grow: 1, basis: 180, minWidth: 0, align: "center", gap: 12 }}>
+                        <Box
+                          style={{
+                            width: 26,
+                            height: 26,
+                            align: "center",
+                            justify: "center",
+                            noShrink: true,
+                            radius: () => radiusSM(th()),
+                            background: () => withAlpha(langColor(langId, th()), th().dark ? 0.18 : 0.12),
+                          }}
+                        >
+                          <Text
+                            style={{
+                              font: "monospace",
+                              fontSize: 10.5,
+                              fontWeight: "semibold",
+                              color: () => langColor(langId, th()),
+                              singleLine: true,
+                            }}
+                          >
+                            {() => meta().abbr}
+                          </Text>
+                        </Box>
+
+                        <Column style={{ grow: 1, minWidth: 0, gap: 2 }}>
+                          <Row style={{ width: "fill", align: "center", gapX: 6, gapY: 2, wrap: true }}>
+                            <Text
+                              style={{
+                                fontSize: 13,
+                                fontWeight: "medium",
+                                color: () => th().ink,
+                                singleLine: true,
+                              }}
+                            >
+                              {() => item()?.displayName || langDisplayName(langId)}
+                            </Text>
+
+                            <Show when={() => Boolean(item()?.found && item()?.serverName)}>
+                              <Box
+                                style={{
+                                  padding: [1, 6, 1, 6],
+                                  noShrink: true,
+                                  radius: () => radiusXS(th()),
+                                  background: () => th().elevated,
+                                }}
+                              >
+                                <Text
+                                  style={{
+                                    font: "monospace",
+                                    fontSize: 10.5,
+                                    color: () => th().inkMuted,
+                                    singleLine: true,
+                                  }}
+                                >
+                                  {() => item()?.serverName || ""}
+                                </Text>
+                              </Box>
+                            </Show>
+
+                            <Show when={() => Boolean(item()?.found && (item()?.runningPid || 0) > 0)}>
+                              <Text
+                                style={{
+                                  font: "monospace",
+                                  fontSize: 10.5,
+                                  color: () => th().inkFaint,
+                                  singleLine: true,
+                                }}
+                              >
+                                {() => copy().lspRunningBadge(item()?.runningPid || 0)}
+                              </Text>
+                            </Show>
+                          </Row>
+
+                          <Show when={() => Boolean(item()?.found)}>
+                            <Text
+                              style={{
+                                font: "monospace",
+                                fontSize: 11.5,
+                                color: () => th().inkFaint,
+                                singleLine: true,
+                                ellipsis: "…",
+                              }}
+                            >
+                              {() => item()?.binaryPath || ""}
+                            </Text>
+                          </Show>
+
+                          <Show when={() => !item()?.found && meta().expected !== ""}>
+                            <Text
+                              style={{
+                                fontSize: 11.5,
+                                color: () => th().inkFaint,
+                                singleLine: true,
+                                ellipsis: "…",
+                              }}
+                            >
+                              {() => `${copy().lspNeedsPrefix}${meta().expected}`}
+                            </Text>
+                          </Show>
+                        </Column>
+                      </Row>
+
+                      <Row style={{ align: "center", gap: 10, noShrink: true }}>
+                        <Row style={{ align: "center", gap: 4, noShrink: true }}>
+                          <Box
+                            style={{
+                              width: 6,
+                              height: 6,
+                              radius: 3,
+                              noShrink: true,
+                              background: () => (item()?.found ? th().ok : th().warning),
+                            }}
+                          />
+                          <Text
+                            style={{
+                              fontSize: 12,
+                              color: () => (item()?.found ? th().ink : th().inkMuted),
+                              singleLine: true,
+                            }}
+                          >
+                            {() => (item()?.found ? copy().lspFoundBadge : copy().lspMissingBadge)}
+                          </Text>
+                        </Row>
+
+                        <Row style={{ minWidth: 84, justify: "end", align: "center", noShrink: true }}>
+                          <Show when={() => Boolean(item()?.found)}>
+                            <PlumeButton
+                              key={`lsp-copypath-${langId}`}
+                              text={() => {
+                                const p = item()?.binaryPath || ""
+                                return p !== "" && copiedText() === p ? copy().copiedStatus : copy().copyPath
+                              }}
+                              icon={() => {
+                                const p = item()?.binaryPath || ""
+                                return p !== "" && copiedText() === p ? "check" : "copy"
+                              }}
+                              tone="ghost"
+                              size="sm"
+                              disabled={() => !item()?.binaryPath}
+                              onClick={() => {
+                                const p = item()?.binaryPath || ""
+                                handleCopyText(p, copy().copyPathToast)
+                              }}
+                            />
+                          </Show>
+
+                          <Show when={() => !item()?.found}>
+                            <PlumeButton
+                              key={`lsp-toggle-${langId}`}
+                              text={() => (isExpanded() ? copy().lspCollapseGuide : copy().lspInstallGuide)}
+                              icon={() => (isExpanded() ? "chevron-up" : "chevron-down")}
+                              tone={() => (isExpanded() ? "secondary" : "outline")}
+                              size="sm"
+                              onClick={() => toggleLSPExpanded(langId)}
+                            />
+                          </Show>
+                        </Row>
+                      </Row>
+                    </Row>
+
+                    <Show when={() => !item()?.found && isExpanded()}>
+                      <Column
+                        key={`lsp-drawer-${langId}`}
+                        style={{
+                          width: "fill",
+                          padding: [10, 16, 12, 54],
+                          gap: 6,
+                          borderWidth: [1, 0, 0, 0],
+                          borderColor: () => th().lineSoft,
+                          background: () => withAlpha(th().elevated, th().dark ? 0.32 : 0.36),
+                        }}
+                      >
+                        <Text style={{ fontSize: 11.5, color: () => th().inkMuted }}>
+                          {() => copy().lspInstallGuideHint}
+                        </Text>
+
+                        <For each={cmdIndices()}>
+                          {(idx: number) => {
+                            const cmd = () => meta().commands[idx]
+                            return (
+                              <Row
+                                key={`lsp-cmd-${langId}-${idx}`}
+                                style={{
+                                  width: "fill",
+                                  padding: [6, 8, 6, 10],
+                                  gap: 8,
+                                  borderWidth: 1,
+                                  align: "center",
+                                  radius: () => radiusSM(th()),
+                                  background: () => th().shell,
+                                  borderColor: () => th().lineSoft,
+                                }}
+                              >
+                                <Show when={() => Boolean(cmd()?.tag)}>
+                                  <Box
+                                    style={{
+                                      padding: [1, 6, 1, 6],
+                                      noShrink: true,
+                                      radius: () => radiusXS(th()),
+                                      background: () => th().elevated,
+                                    }}
+                                  >
+                                    <Text
+                                      style={{
+                                        fontSize: 10.5,
+                                        color: () => th().inkFaint,
+                                        singleLine: true,
+                                      }}
+                                    >
+                                      {() => cmd()?.tag || ""}
+                                    </Text>
+                                  </Box>
+                                </Show>
+
+                                <Text
+                                  style={{
+                                    grow: 1,
+                                    minWidth: 0,
+                                    font: "monospace",
+                                    fontSize: 11.5,
+                                    color: () => th().ink,
+                                    singleLine: true,
+                                    ellipsis: "…",
+                                  }}
+                                >
+                                  {() => cmd()?.command || ""}
+                                </Text>
+
+                                <PlumeButton
+                                  key={`lsp-copy-${langId}-${idx}`}
+                                  text={() => {
+                                    const c = cmd()?.command || ""
+                                    return c !== "" && copiedText() === c ? copy().copiedStatus : copy().copyAction
+                                  }}
+                                  icon={() => {
+                                    const c = cmd()?.command || ""
+                                    return c !== "" && copiedText() === c ? "check" : "copy"
+                                  }}
+                                  tone="ghost"
+                                  size="xs"
+                                  onClick={() => {
+                                    const c = cmd()?.command || ""
+                                    handleCopyText(c, copy().copyCmdToast)
+                                  }}
+                                />
+                              </Row>
+                            )
+                          }}
+                        </For>
+                      </Column>
+                    </Show>
+                  </Column>
+                )
+              }}
+            </For>
+          </PlumeCard>
+        </Show>
+      </Column>
     </Column>
   )
 }

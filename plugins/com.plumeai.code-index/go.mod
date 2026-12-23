@@ -1,4 +1,4 @@
-module github.com/wJiaaa/plume-plugins/plugins/com.plumeai.symbol-index
+module github.com/wJiaaa/plume-plugins/plugins/com.plumeai.code-index
 
 go 1.22.0
 

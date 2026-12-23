@@ -1,4 +1,4 @@
-// server.go 装配 com.plumeai.symbol-index 的 pluginsdk.Server、只读 symbol 工具与同步 ui.rpc 处理器。
+// server.go 装配 com.plumeai.code-index 的 pluginsdk.Server、符号索引与 LSP 双能力工具及同步 ui.rpc 处理器。
 package symbols
 
 import (
@@ -8,7 +8,10 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+	"sync"
+	"time"
 
+	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.code-index/internal/lsp"
 	"github.com/wJiaaa/plume/pkg/pluginapi"
 	"github.com/wJiaaa/plume/pkg/pluginsdk"
 	"github.com/wJiaaa/plume/pkg/uischema"
@@ -22,20 +25,23 @@ const (
 	rpcMethodOpenFile  = "symbols.openFile"
 )
 
-// ServiceOptions 配置符号索引插件的身份标识、插件私有数据目录与索引器选项。
+// ServiceOptions 配置索引与语言服务插件的身份标识、数据目录、索引器与 LSP 进程池选项。
 type ServiceOptions struct {
 	Identity       pluginapi.Identity
 	DataDir        string
 	IndexerOptions IndexerOptions
+	LSPOptions     lsp.Options
 }
 
-// Service 承载工作区符号索引器与 pluginsdk.Server。
+// Service 承载工作区符号索引器、LSP 语言服务进程池与 pluginsdk.Server。
 type Service struct {
-	srv     *pluginsdk.Server
-	indexer *Indexer
+	srv      *pluginsdk.Server
+	indexer  *Indexer
+	lspMgr   *lsp.Manager
+	renameMu sync.Mutex
 }
 
-// NewService 构造并注册 com.plumeai.symbol-index 的全部工具与 UI RPC 处理器。
+// NewService 构造并注册 com.plumeai.code-index 的全部工具、拦截器、生命周期钩子与 UI RPC 处理器。
 func NewService(opts ServiceOptions) (*Service, error) {
 	id := opts.Identity
 	if strings.TrimSpace(id.ID) == "" {
@@ -60,8 +66,10 @@ func NewService(opts ServiceOptions) (*Service, error) {
 			API:     id.API,
 		}),
 		indexer: NewIndexer(ixOpts),
+		lspMgr:  lsp.NewManager(opts.LSPOptions),
 	}
 	if err := svc.registerHandlers(); err != nil {
+		svc.Close()
 		return nil, err
 	}
 	return svc, nil
@@ -73,11 +81,24 @@ func (s *Service) Server() *pluginsdk.Server { return s.srv }
 // Indexer 返回底层符号索引器实例，便于单测直接校验缓存状态。
 func (s *Service) Indexer() *Indexer { return s.indexer }
 
-// Close 预留优雅退出钩子（无常驻后台协程或文件监听）。
-func (s *Service) Close() {}
+// LSP 返回底层 LSP 进程池管理器，便于单测校验会话附着与进程回收。
+func (s *Service) LSP() *lsp.Manager { return s.lspMgr }
+
+// Close 在受控预算内优雅关闭全部 LSP 语言服务器子进程并释放后台巡检协程。
+func (s *Service) Close() {
+	if s == nil || s.lspMgr == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_ = s.lspMgr.CloseAll(ctx) // 进程退出清理阶段尽力回收全部语言服务器。
+}
 
 func (s *Service) registerHandlers() error {
 	if err := s.srv.Tool(ToolName, symbolInputSchema(), s.handleSymbolTool); err != nil {
+		return err
+	}
+	if err := s.registerLSPHandlers(); err != nil {
 		return err
 	}
 	if err := s.srv.OnUIMount(func(context.Context, pluginapi.UIMountRequest, *pluginsdk.Host) error {
@@ -205,6 +226,7 @@ func (s *Service) handleSymbolTool(ctx context.Context, run pluginsdk.ToolRun) (
 			IsError: true,
 		}, nil
 	}
+	hydrateHitSignatures(wsRoot, res.Hits)
 
 	details, _ := json.Marshal(map[string]any{
 		"query":        res.Query,
@@ -233,6 +255,8 @@ func (s *Service) handleUIRPC(ctx context.Context, req pluginapi.UIRPCRequest, h
 		return s.rpcSearch(ctx, req, host)
 	case rpcMethodOpenFile:
 		return s.rpcOpenFile(ctx, req, host)
+	case rpcMethodLSPProbe:
+		return s.rpcLSPProbe(req)
 	default:
 		return pluginapi.UIRPCResponse{}, pluginapi.NewError(pluginapi.CodeNotFound, fmt.Sprintf("unknown ui.rpc method %q", req.Method))
 	}
@@ -318,13 +342,12 @@ func (s *Service) rpcRebuild(ctx context.Context, req pluginapi.UIRPCRequest) (p
 	if wsRoot == "" {
 		return pluginapi.UIRPCResponse{}, pluginapi.NewError(pluginapi.CodeInvalidArgument, ErrWorkspaceRequired.Error())
 	}
-	idx, err := s.indexer.Rebuild(ctx, wsRoot)
+	st, err := s.indexer.RebuildStats(ctx, wsRoot)
 	if err != nil {
 		return pluginapi.UIRPCResponse{}, pluginapi.NewError(pluginapi.CodeHandlerError, err.Error())
 	}
-	st := idx.Stats.Clone()
 	return marshalRPCResponse(map[string]any{
-		"workspaceRoot": idx.Root,
+		"workspaceRoot": st.WorkspaceRoot,
 		"stats":         &st,
 	})
 }
@@ -430,6 +453,10 @@ func resolveSafeWorkspaceFile(workspaceRoot, relFile string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	return resolveSafeWorkspaceFileNormalized(root, relFile)
+}
+
+func resolveSafeWorkspaceFileNormalized(root, relFile string) (string, error) {
 	rel := strings.TrimSpace(relFile)
 	if rel == "" {
 		return "", errors.New("file path is required")
