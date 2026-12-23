@@ -105,6 +105,7 @@ export interface SSHStateSnapshot {
   settings: SSHSettings
   pinnedHostIds: string[]
   collapsedGroups: string[]
+  assistantOpen?: boolean
   assistantWidth?: number
   sftpHeight?: number
 }

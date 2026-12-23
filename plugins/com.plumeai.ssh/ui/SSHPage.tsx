@@ -70,6 +70,7 @@ export default function SSHPage() {
   const [themeSig] = useSignal<ThemeTokens>("theme")
   const [windowActive] = useSignal<boolean>("windowActive")
   const [windowHidden] = useSignal<boolean>("windowHidden")
+  const [surfaceVisible] = useSignal<boolean>("surfaceVisible")
   const [surfaceWidth] = useSignal<number>("surfaceWidth")
   const [surfaceHeight] = useSignal<number>("surfaceHeight")
   const th = () => themeSig() || defaultTheme
@@ -125,7 +126,12 @@ export default function SSHPage() {
       ? cachedSnap.sftpHeight
       : 0,
   )
-  const [chatOpen, setChatOpen] = createSignal(true)
+  const initAssistantOpen = Boolean(cachedSnap?.assistantOpen)
+  const [chatOpen, setChatOpen] = createSignal(initAssistantOpen)
+  let persistedAssistantOpen = initAssistantOpen
+  let assistantOpenEpoch = 0
+  let inFlightAssistantOpen = 0
+  let assistantTempOpened = false
   const [customAssistantWidth, setCustomAssistantWidth] = createSignal(
     typeof cachedSnap?.assistantWidth === "number" && cachedSnap.assistantWidth > 0
       ? cachedSnap.assistantWidth
@@ -181,7 +187,7 @@ export default function SSHPage() {
     return out
   }
 
-  const applySnapshot = (snap: SSHStateSnapshot) => {
+  const applySnapshot = (snap: SSHStateSnapshot, reqAssistantEpoch?: number) => {
     if (!snap) return
     const merged = mergeWithRetained(Array.isArray(snap.sessions) ? snap.sessions : [])
     setSessions(merged)
@@ -219,6 +225,15 @@ export default function SSHPage() {
     if (typeof snap.settings?.autoPauseMetricsOnBlur === "boolean") {
       setAutoPauseOnBlur(snap.settings.autoPauseMetricsOnBlur)
     }
+    if (
+      typeof snap.assistantOpen === "boolean" &&
+      (reqAssistantEpoch === undefined || reqAssistantEpoch === assistantOpenEpoch)
+    ) {
+      persistedAssistantOpen = snap.assistantOpen
+      if (!assistantTempOpened) {
+        setChatOpen(snap.assistantOpen)
+      }
+    }
     if (typeof snap.assistantWidth === "number" && snap.assistantWidth > 0) {
       setCustomAssistantWidth(snap.assistantWidth)
     }
@@ -233,13 +248,15 @@ export default function SSHPage() {
       sessions: merged,
       pendingConnections: nextPending,
       activeConnectionId: activeId(),
+      assistantOpen: persistedAssistantOpen,
     })
   }
 
   const loadState = async () => {
+    const reqAssistantEpoch = assistantOpenEpoch
     try {
       const snap = (await PlumeHost.rpc("ssh.state", { connectionId: activeId() })) as SSHStateSnapshot
-      applySnapshot(snap)
+      applySnapshot(snap, reqAssistantEpoch)
     } catch (e: any) {
       setConnectErr({ hostId: "", message: String(e?.message ?? e) })
     } finally {
@@ -247,10 +264,10 @@ export default function SSHPage() {
     }
   }
 
-  // 监听窗口隐藏/失焦与活跃连接变化，同步 5s 远端指标探针启停状态。
+  // 监听窗口/独立页可见性、失焦与活跃连接变化，同步 5s 远端指标探针启停状态（切离保活页时暂停轮询）。
   let lastVisKey = ""
   createEffect(() => {
-    const visible = !windowHidden()
+    const visible = !windowHidden() && surfaceVisible()
     const focused = visible && windowActive()
     const sess = activeSession()
     const cid = sess && sess.connected ? sess.connectionId : ""
@@ -371,6 +388,8 @@ export default function SSHPage() {
     const delta = Number(p?.delta || 0)
     setPendingApprovals(count)
     if (delta > 0 && !chatOpen()) {
+      // 新增待审批命令时临时拉起审批面板，不覆写用户持久化偏好。
+      assistantTempOpened = true
       setChatOpen(true)
     }
   })
@@ -384,6 +403,12 @@ export default function SSHPage() {
   })
 
   onEvent("ssh.ui_prefs_updated", (p: any) => {
+    if (typeof p?.assistantOpen === "boolean" && inFlightAssistantOpen === 0) {
+      assistantTempOpened = false
+      persistedAssistantOpen = p.assistantOpen
+      setChatOpen(p.assistantOpen)
+      patchSSHViewCache({ assistantOpen: p.assistantOpen })
+    }
     if (typeof p?.assistantWidth === "number" && p.assistantWidth > 0) {
       setCustomAssistantWidth(p.assistantWidth)
     }
@@ -417,6 +442,20 @@ export default function SSHPage() {
   setTimeout(() => {
     void loadState()
   }, 0)
+
+  const commitAssistantOpen = (open: boolean) => {
+    assistantOpenEpoch++
+    inFlightAssistantOpen++
+    assistantTempOpened = false
+    persistedAssistantOpen = open
+    setChatOpen(open)
+    patchSSHViewCache({ assistantOpen: open })
+    void PlumeHost.rpc("ssh.ui_prefs", { op: "set_assistant_open", assistantOpen: open })
+      .catch(() => {})
+      .finally(() => {
+        inFlightAssistantOpen = Math.max(0, inFlightAssistantOpen - 1)
+      })
+  }
 
   const commitAssistantWidth = (w: number) => {
     const rounded = Math.round(w)
@@ -515,15 +554,26 @@ export default function SSHPage() {
   const handleAskAI = async () => {
     const sess = activeSession()
     if (!sess) return
-    setChatOpen(true)
+    const wasClosed = !chatOpen()
+    commitAssistantOpen(true)
     try {
       const tail = PlumeHost.captureTerminalTail(sess.connectionId, 200)
       const prompt = `SSH ${sess.hostName} (${sess.user}@${sess.addr}, session_id=${sess.connectionId}):\n\n\`\`\`text\n${tail}\n\`\`\``
-      let sent = false
-      try {
-        sent = Boolean(PlumeHost.sendToChatPane("ssh-ops", prompt))
-      } catch {
-        sent = false
+      const trySend = () => {
+        try {
+          return Boolean(PlumeHost.sendToChatPane("ssh-ops", prompt))
+        } catch {
+          return false
+        }
+      }
+      // 助手收起态下 <PlumeChatPane> 尚未挂载，先让宿主完成视图挂载再投递，避免误回落剪贴板。
+      if (wasClosed) {
+        await new Promise((resolve) => setTimeout(resolve, 60))
+      }
+      let sent = trySend()
+      if (!sent && wasClosed) {
+        await new Promise((resolve) => setTimeout(resolve, 120))
+        sent = trySend()
       }
       if (!sent) {
         await PlumeHost.copyText(prompt)
@@ -649,7 +699,7 @@ export default function SSHPage() {
           onAskAI={() => {
             void handleAskAI()
           }}
-          onToggleChat={() => setChatOpen(!chatOpen())}
+          onToggleChat={() => commitAssistantOpen(!chatOpen())}
         />
 
         <ConnectErrorBanner
@@ -773,7 +823,7 @@ export default function SSHPage() {
         th={th}
         onWidthChange={setCustomAssistantWidth}
         onWidthCommit={commitAssistantWidth}
-        onClose={() => setChatOpen(false)}
+        onClose={() => commitAssistantOpen(false)}
       />
     </Row>
   )

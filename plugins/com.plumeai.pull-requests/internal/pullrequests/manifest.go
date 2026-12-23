@@ -10,7 +10,7 @@ import (
 
 const (
 	// PluginVersion 为外部市场插件发行版本号。
-	PluginVersion = "0.1.0"
+	PluginVersion = "0.1.1"
 
 	pageSlotOrder      = 30
 	settingsSlotOrder  = 30

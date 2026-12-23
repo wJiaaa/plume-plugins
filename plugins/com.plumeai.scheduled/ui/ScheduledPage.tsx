@@ -6,6 +6,7 @@ import {
   For,
   createSignal,
   createMemo,
+  createEffect,
 } from "mygo/ui"
 import {
   PlumeHost,
@@ -31,6 +32,7 @@ const emptySnapshot: ScheduledSnapshot = {
 // 定时任务原生 TSX 独立管理页：与旧版声明式页保持克制极简层级（顶栏标题+新建 → 错误横幅 → 空态或任务卡片列表 + 删除确认浮层）。
 export default function ScheduledPage() {
   const [hostLocale] = useSignal<string>("locale")
+  const [surfaceVisible] = useSignal<boolean>("surfaceVisible")
   const [snap, setSnap] = createSignal<ScheduledSnapshot>(emptySnapshot)
   const [taskIds, setTaskIds] = createSignal<string[]>([])
   const [loaded, setLoaded] = createSignal(false)
@@ -86,6 +88,17 @@ export default function ScheduledPage() {
   setTimeout(() => {
     void loadState()
   }, 0)
+
+  // 保活页从隐藏切回可见时触发一次对账并清除离页期间产生的未读完成红点与通知。
+  let prevVisible = surfaceVisible()
+  createEffect(() => {
+    const vis = surfaceVisible()
+    const was = prevVisible
+    prevVisible = vis
+    if (vis && !was) {
+      void loadState()
+    }
+  })
 
   const taskById = (id: string): ScheduledTaskView | undefined => {
     const list = snap().tasks || []

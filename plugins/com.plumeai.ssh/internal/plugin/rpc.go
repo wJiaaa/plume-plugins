@@ -137,6 +137,7 @@ func (s *Service) stateSnapshot(preferredConn, group, query string, host *plugin
 		"settings":           cfg,
 		"pinnedHostIds":      prefs.PinnedHostIDs,
 		"collapsedGroups":    prefs.CollapsedGroups,
+		"assistantOpen":      prefs.AssistantOpen,
 		"assistantWidth":     prefs.AssistantWidth,
 		"sftpHeight":         prefs.SFTPHeight,
 	}
@@ -412,6 +413,7 @@ func uiPrefsPayload(ver uint64, snap uiPrefs) map[string]any {
 		"version":         ver,
 		"pinnedHostIds":   snap.PinnedHostIDs,
 		"collapsedGroups": snap.CollapsedGroups,
+		"assistantOpen":   snap.AssistantOpen,
 		"assistantWidth":  snap.AssistantWidth,
 		"sftpHeight":      snap.SFTPHeight,
 	}
@@ -424,6 +426,7 @@ func (s *Service) rpcUIPrefs(ctx context.Context, raw json.RawMessage, host *plu
 		Pinned         *bool  `json:"pinned,omitempty"`
 		GroupKey       string `json:"groupKey,omitempty"`
 		Collapsed      *bool  `json:"collapsed,omitempty"`
+		AssistantOpen  *bool  `json:"assistantOpen,omitempty"`
 		AssistantWidth *int   `json:"assistantWidth,omitempty"`
 		SFTPHeight     *int   `json:"sftpHeight,omitempty"`
 	}
@@ -460,6 +463,18 @@ func (s *Service) rpcUIPrefs(ctx context.Context, raw json.RawMessage, host *plu
 		want := *in.Collapsed
 		snap, ver, changed, err = s.mutatePrefs(ctx, host, func(cur *uiPrefs) bool {
 			return setPrefKey(&cur.CollapsedGroups, gk, want)
+		})
+	case "set_assistant_open":
+		if in.AssistantOpen == nil {
+			return pluginapi.UIRPCResponse{}, pluginapi.NewError(pluginapi.CodeInvalidArgument, "assistantOpen is required")
+		}
+		want := *in.AssistantOpen
+		snap, ver, changed, err = s.mutatePrefs(ctx, host, func(cur *uiPrefs) bool {
+			if cur.AssistantOpen == want {
+				return false
+			}
+			cur.AssistantOpen = want
+			return true
 		})
 	case "set_assistant_width":
 		if in.AssistantWidth == nil {

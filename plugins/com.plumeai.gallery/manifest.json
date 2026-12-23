@@ -1,7 +1,7 @@
 {
   "manifestVersion": 2,
   "id": "com.plumeai.gallery",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "displayName": "画廊",
   "description": "浏览全站生成的图片、批注图与截屏，支持按日排版、多词搜索、衍生谱系树、全屏缩放灯箱与原地批注改图。",
   "category": "workspace",
@@ -102,8 +102,8 @@
     },
     {
       "path": "ui/GalleryPage.tsx",
-      "sha256": "e624f5f01a6769cc1207447f11b8d197b98045285ed9e40eea0f06990455eeed",
-      "size": 22603
+      "sha256": "966b3ccb8072114d24b60f98d8aa0c4c2dd224edd2612090c476b00ad9922250",
+      "size": 23027
     },
     {
       "path": "ui/i18n.ts",

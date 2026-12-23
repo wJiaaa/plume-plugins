@@ -17,7 +17,7 @@ const (
 	// PluginID 为官方市场 SSH 插件标识。
 	PluginID = "com.plumeai.ssh"
 	// PluginVersion 与 manifest.json 严格一致。
-	PluginVersion = "0.1.1"
+	PluginVersion = "0.1.2"
 	// RailPageID 为独立管理页槽位 ID。
 	RailPageID = "ssh"
 	// SidebarSlotID 为独立页侧栏槽位 ID。
@@ -110,6 +110,7 @@ const (
 type uiPrefs struct {
 	PinnedHostIDs   []string `json:"pinnedHostIds"`
 	CollapsedGroups []string `json:"collapsedGroups"`
+	AssistantOpen   bool     `json:"assistantOpen"`
 	AssistantWidth  int      `json:"assistantWidth,omitempty"`
 	SFTPHeight      int      `json:"sftpHeight,omitempty"`
 }
@@ -144,6 +145,7 @@ func cloneUIPrefs(in uiPrefs) uiPrefs {
 	return uiPrefs{
 		PinnedHostIDs:   slices.Clone(normalizePrefKeys(in.PinnedHostIDs, maxPinnedHosts)),
 		CollapsedGroups: slices.Clone(normalizePrefKeys(in.CollapsedGroups, maxCollapsedGroups)),
+		AssistantOpen:   in.AssistantOpen,
 		AssistantWidth:  normalizeAssistantWidth(in.AssistantWidth),
 		SFTPHeight:      normalizeSFTPHeight(in.SFTPHeight),
 	}

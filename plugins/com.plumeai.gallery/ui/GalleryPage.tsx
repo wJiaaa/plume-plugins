@@ -1,4 +1,4 @@
-import { Box, Show, createMemo, createSignal, onCleanup } from "mygo/ui"
+import { Box, Show, createEffect, createMemo, createSignal, onCleanup } from "mygo/ui"
 import { PlumeConfirmDialog, PlumeHost, PlumeImageFlight, PlumeLightbox, onEvent, useSignal } from "mygo/go"
 import { GalleryAlbum } from "./GalleryAlbum"
 import { GalleryDetail } from "./GalleryDetail"
@@ -54,6 +54,7 @@ export default function GalleryPage() {
   const [hostLocale] = useSignal<string>("locale")
   const [themeSig] = useSignal<ThemeTokens>("theme")
   const [reducedMotionSig] = useSignal<boolean>("reducedMotion")
+  const [surfaceVisible] = useSignal<boolean>("surfaceVisible")
   const [surfaceWidthSig] = useSignal<number>("surfaceWidth")
   const [surfaceHeightSig] = useSignal<number>("surfaceHeight")
 
@@ -304,6 +305,17 @@ export default function GalleryPage() {
     if (!disposed) void loadList(true)
   })
   onCleanup(() => unsubUpdated?.())
+
+  // 保活页从隐藏切回可见时静默增量刷新，及时同步离页期间主对话生图或截屏写入的新资产。
+  let prevVisible = surfaceVisible()
+  createEffect(() => {
+    const vis = surfaceVisible()
+    const was = prevVisible
+    prevVisible = vis
+    if (vis && !was && !disposed) {
+      void loadList(true)
+    }
+  })
 
   const surfaceOriginRect = (): RectBox => {
     const b: RectBox | null = albumEl?.bounds?.() || null

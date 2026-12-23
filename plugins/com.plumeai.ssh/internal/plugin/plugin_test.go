@@ -308,7 +308,24 @@ func TestPluginIsolationEditableApprovalAndTerminalStream(t *testing.T) {
 		t.Fatalf("unexpected approval meta/notifs: meta=%v notifs=%v", metaKind, notifActions)
 	}
 
-	// 3b. ssh.ui_prefs 支持保存与钳制助手宽度与 SFTP 抽屉高度并反映在 ssh.state 快照中。
+	// 3b. ssh.ui_prefs 默认运维助手关闭，支持持久化助手开关态、宽度与 SFTP 抽屉高度并反映在 ssh.state 快照中。
+	initStResp, err := h.CallUIRPC(pluginapi.UIRPCRequest{SurfaceID: "ssh", Method: "ssh.state", Args: json.RawMessage(`{}`)})
+	if err != nil || !strings.Contains(string(initStResp.Result), `"assistantOpen":false`) {
+		t.Fatalf("expected default ssh.state assistantOpen=false, got=%s err=%v", initStResp.Result, err)
+	}
+	if _, err := h.CallUIRPC(pluginapi.UIRPCRequest{
+		SurfaceID: "ssh", Method: "ssh.ui_prefs",
+		Args: json.RawMessage(`{"op":"set_assistant_open"}`),
+	}); err == nil {
+		t.Fatal("expected set_assistant_open without assistantOpen to fail")
+	}
+	openResp, err := h.CallUIRPC(pluginapi.UIRPCRequest{
+		SurfaceID: "ssh", Method: "ssh.ui_prefs",
+		Args: json.RawMessage(`{"op":"set_assistant_open","assistantOpen":true}`),
+	})
+	if err != nil || !strings.Contains(string(openResp.Result), `"assistantOpen":true`) {
+		t.Fatalf("unexpected set_assistant_open(true) result: %s err=%v", openResp.Result, err)
+	}
 	wResp, err := h.CallUIRPC(pluginapi.UIRPCRequest{
 		SurfaceID: "ssh", Method: "ssh.ui_prefs",
 		Args: json.RawMessage(`{"op":"set_assistant_width","assistantWidth":480}`),
@@ -330,8 +347,19 @@ func TestPluginIsolationEditableApprovalAndTerminalStream(t *testing.T) {
 		t.Fatalf("expected sftpHeight clamped to %d, got: %s", MaxSFTPHeight, hResp.Result)
 	}
 	stResp, err := h.CallUIRPC(pluginapi.UIRPCRequest{SurfaceID: "ssh", Method: "ssh.state", Args: json.RawMessage(`{}`)})
-	if err != nil || !strings.Contains(string(stResp.Result), `"assistantWidth":480`) {
-		t.Fatalf("expected ssh.state contains persisted assistantWidth=480, got=%s err=%v", stResp.Result, err)
+	if err != nil || !strings.Contains(string(stResp.Result), `"assistantWidth":480`) || !strings.Contains(string(stResp.Result), `"assistantOpen":true`) {
+		t.Fatalf("expected ssh.state contains persisted assistantWidth=480 and assistantOpen=true, got=%s err=%v", stResp.Result, err)
+	}
+	closeResp, err := h.CallUIRPC(pluginapi.UIRPCRequest{
+		SurfaceID: "ssh", Method: "ssh.ui_prefs",
+		Args: json.RawMessage(`{"op":"set_assistant_open","assistantOpen":false}`),
+	})
+	if err != nil || !strings.Contains(string(closeResp.Result), `"assistantOpen":false`) {
+		t.Fatalf("unexpected set_assistant_open(false) result: %s err=%v", closeResp.Result, err)
+	}
+	stClosedResp, err := h.CallUIRPC(pluginapi.UIRPCRequest{SurfaceID: "ssh", Method: "ssh.state", Args: json.RawMessage(`{}`)})
+	if err != nil || !strings.Contains(string(stClosedResp.Result), `"assistantOpen":false`) {
+		t.Fatalf("expected ssh.state contains persisted assistantOpen=false, got=%s err=%v", stClosedResp.Result, err)
 	}
 
 	// 4. 校验 manifest.json 中全部 uiAssets SHA-256 与磁盘一致。

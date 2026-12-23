@@ -78,6 +78,7 @@ export default function PRSidebar() {
   const [hostLocale] = useSignal<string>("locale")
   const [themeSig] = useSignal<ThemeTokens>("theme")
   const [windowActive] = useSignal<boolean>("windowActive")
+  const [surfaceVisible] = useSignal<boolean>("surfaceVisible")
   const th = () => themeSig() || defaultTheme
   const copy = createMemo(() => copyForLocale(hostLocale()))
 
@@ -289,7 +290,7 @@ export default function PRSidebar() {
   }, 0)
 
   const periodicTimer = setInterval(() => {
-    if (!disposed && windowActive() && hasAccounts() && !loading()) {
+    if (!disposed && windowActive() && surfaceVisible() && hasAccounts() && !loading()) {
       maybeStaleRefresh()
     }
   }, PERIODIC_REFRESH_MS)
@@ -324,11 +325,11 @@ export default function PRSidebar() {
     void fetchList(true)
   })
 
-  let prevWinActive = windowActive()
+  let prevActive = windowActive() && surfaceVisible()
   createEffect(() => {
-    const active = windowActive()
-    const was = prevWinActive
-    prevWinActive = active
+    const active = windowActive() && surfaceVisible()
+    const was = prevActive
+    prevActive = active
     if (active && !was) {
       maybeStaleRefresh()
     }
