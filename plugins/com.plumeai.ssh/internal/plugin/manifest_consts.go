@@ -47,12 +47,12 @@ const (
 	maxCollapsedGroups = 200
 )
 
-// PluginIdentity 返回编译期固化的插件身份（API 2.8）。
+// PluginIdentity 返回编译期固化的插件身份（API 2.11）。
 func PluginIdentity() pluginapi.Identity {
 	return pluginapi.Identity{
 		ID:      PluginID,
 		Version: PluginVersion,
-		API:     pluginapi.VersionRange{Major: 2, MinMinor: 8, MaxMinor: 8},
+		API:     pluginapi.VersionRange{Major: 2, MinMinor: 11, MaxMinor: 11},
 	}
 }
 

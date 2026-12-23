@@ -213,13 +213,12 @@ func parseSupportsImages(obj map[string]any) *bool {
 }
 
 // MergeDiscoveredModels 将官方发现的可见模型列表与本地配置合并，保留用户自定义能力参数并强制全 0 定价。
-// 上游未下发上下文窗口时留 0 交由宿主模型目录补齐，同时自动清理旧版插件误写入的硬编码 128k 兜底规格。
+// 上游未下发上下文窗口时留 0 交由宿主模型目录补齐。
 // 当 discovered 为非 nil 空切片时明确返回空目录，区分已确认空目录与未同步状态。
 func MergeDiscoveredModels(existing []ProviderModel, discovered []DiscoveredModel) []ProviderModel {
 	if discovered == nil {
 		out := make([]ProviderModel, len(existing))
 		for i, m := range existing {
-			m = clearLegacyFallbackTemplate(m)
 			m.Pricing = ZeroPricing()
 			out[i] = m
 		}
@@ -255,16 +254,9 @@ func mergeExistingWithDiscovered(prev ProviderModel, d DiscoveredModel) Provider
 	prev.ModelID = d.Slug
 	prev.Pricing = ZeroPricing()
 
-	// 尊重用户在设置页显式保存或手工修改过的自定义参数；仅对未自定义或命中旧版错误兜底的条目刷新上游/目录规格。
-	if !prev.CustomSpecs {
-		prev = clearLegacyFallbackTemplate(prev)
-		if prev.ContextWindow <= 0 {
-			if d.ContextWindow > 0 {
-				return discoveredToProviderModelWithName(d, prev.Name)
-			}
-			// 上游也未下发上下文窗口时保持 0，并应用上游明确给出的部分字段，剩余交由宿主目录补齐。
-			return discoveredToProviderModelWithName(d, prev.Name)
-		}
+	// 尊重用户在设置页显式保存或手工修改过的自定义参数；仅对未自定义且尚无上下文窗口的条目刷新上游/目录规格。
+	if !prev.CustomSpecs && prev.ContextWindow <= 0 {
+		return discoveredToProviderModelWithName(d, prev.Name)
 	}
 	return prev
 }
@@ -307,41 +299,5 @@ func discoveredToProviderModelWithName(d DiscoveredModel, name string) ProviderM
 	if d.SupportsImages != nil {
 		m.SupportsImages = *d.SupportsImages
 	}
-	return m
-}
-
-// isLegacyFallbackTemplate 识别旧版 defaultModelTemplate 误写的硬编码上限（例如 gpt-6* 128k/32k、gpt-4.1* 128k/16k、
-// gpt-5~5.3 272k/128k），用于无损清理存量自动同步条目而不影响用户显式保存的自定义配置。
-func isLegacyFallbackTemplate(m ProviderModel) bool {
-	if m.CustomSpecs {
-		return false
-	}
-	low := strings.ToLower(strings.TrimSpace(m.ModelID))
-	switch {
-	case m.ContextWindow == 128000 && m.MaxOutputTokens == 32768:
-		return true
-	case strings.HasPrefix(low, "gpt-4.1") && m.ContextWindow == 128000 && m.MaxOutputTokens == 16384:
-		return true
-	case strings.HasPrefix(low, "gpt-5") &&
-		!strings.HasPrefix(low, "gpt-5.4") &&
-		!strings.HasPrefix(low, "gpt-5.5") &&
-		!strings.HasPrefix(low, "gpt-5.6") &&
-		m.ContextWindow == 272000 && m.MaxOutputTokens == 128000:
-		return true
-	default:
-		return false
-	}
-}
-
-func clearLegacyFallbackTemplate(m ProviderModel) ProviderModel {
-	if !isLegacyFallbackTemplate(m) {
-		return m
-	}
-	m.ContextWindow = 0
-	m.MaxOutputTokens = 0
-	m.SupportsThinking = false
-	m.SupportsImages = false
-	m.SupportsTools = false
-	m.ThinkingOptions = nil
 	return m
 }

@@ -23,7 +23,7 @@ func TestManifestJSONMatchesCodeAndValidates(t *testing.T) {
 		t.Fatalf("ParseManifest(manifest.json) failed: %v", err)
 	}
 
-	_, codeM := NewServer(pluginapi.Identity{}, nil)
+	_, codeM := NewServer(pluginapi.Identity{})
 	if diskM.ID != codeM.ID || diskM.ID != PluginID {
 		t.Fatalf("manifest id mismatch: disk=%q code=%q const=%q", diskM.ID, codeM.ID, PluginID)
 	}
@@ -58,7 +58,7 @@ func TestManifestJSONMatchesCodeAndValidates(t *testing.T) {
 }
 
 func TestBriefStateRPCReturnsCachedDetails(t *testing.T) {
-	srv, _ := NewServer(pluginapi.Identity{ID: PluginID, Version: PluginVersion, API: PluginAPIRange}, nil)
+	srv, _ := NewServer(pluginapi.Identity{ID: PluginID, Version: PluginVersion, API: PluginAPIRange})
 	h := plugintest.New(t, srv,
 		plugintest.WithCapabilities(allReviewCaps...),
 		plugintest.WithSessions(pluginsdk.SessionSummary{ID: "s-rpc", IsTopLevel: true}),

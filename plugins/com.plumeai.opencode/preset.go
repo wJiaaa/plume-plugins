@@ -17,7 +17,7 @@ import (
 
 const (
 	PluginID       = "com.plumeai.opencode"
-	PluginVersion  = "0.1.2"
+	PluginVersion  = "0.1.3"
 	EngineID       = "opencode"
 	SettingsSlotID = "opencode-settings"
 )
@@ -249,7 +249,7 @@ func BuildConfig(opts acpruntime.Options) acpruntime.Config {
 		Identity: pluginapi.Identity{
 			ID:      PluginID,
 			Version: PluginVersion,
-			API:     acpruntime.APIVersionRange,
+			API:     pluginapi.VersionRange{Major: 2, MinMinor: 11, MaxMinor: 11},
 		},
 		ToolConcurrency:    acpruntime.DefaultToolConcurrency,
 		SettingsSlotID:     SettingsSlotID,

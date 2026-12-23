@@ -1,5 +1,5 @@
 // store.go 定义插件加密凭据存储抽象与基于 pluginsdk.Host（store.* + secrets.*）的默认实现，
-// 提供 OAuth 状态与加密刷新检查点的互斥加载、原子落盘、v1 兼容归一化与按世代隔离的元数据更新。
+// 提供 OAuth 状态与加密刷新检查点的互斥加载、原子落盘、状态归一化与按世代隔离的元数据更新。
 package chatgpt
 
 import (
@@ -243,22 +243,11 @@ func (m *OAuthManager) loadLocked(ctx context.Context) (AuthState, bool, error) 
 		st.PendingRefresh = pr
 	}
 
-	// 读取边界单次归一化 v1 旧盘面与缺失状态字段，确保内存态全程满足状态机约束。
-	if disk.Version <= 1 {
-		if st.HasValidClientID() && (st.AccessToken != "" || st.RefreshToken != "") {
-			st.Status = StatusConnected
-			if len(st.Scopes) == 0 {
-				st.Scopes = []string{chatGPTSharingScope}
-			}
-		} else {
-			st.Status = StatusDisconnected
-		}
-	} else {
-		switch st.Status {
-		case StatusConnected, StatusDisconnected, StatusReauthRequired:
-		default:
-			st.Status = StatusDisconnected
-		}
+	// 读取边界校验持久化状态字段，缺失或非法值统一回落为未连接态，确保内存态全程满足状态机约束。
+	switch st.Status {
+	case StatusConnected, StatusDisconnected, StatusReauthRequired:
+	default:
+		st.Status = StatusDisconnected
 	}
 	if !isValidIssuedClientID(st.PendingClientID) {
 		st.PendingClientID = ""

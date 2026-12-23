@@ -1,4 +1,4 @@
-// Package acpruntime 为 Plume v2.3 可信直跑 ACP 单引擎插件提供共享底层运行时：
+// Package acpruntime 为 Plume v2.11 可信直跑 ACP 单引擎插件提供共享底层运行时：
 // 进程池复用、会话建联与防回放污染、模型目录指纹缓存、流式工具与子代理事件桥接、
 // 原生单引擎设置页以及按引擎声明式扩展钩子（零具体 CLI 硬编码）。
 package acpruntime
@@ -21,8 +21,8 @@ import (
 	"github.com/wJiaaa/plume/pkg/pluginsdk"
 )
 
-// APIVersionRange 是所有 v2.3 可信直跑 ACP 插件统一的宿主协议版本范围。
-var APIVersionRange = pluginapi.VersionRange{Major: 2, MinMinor: 3, MaxMinor: 3}
+// APIVersionRange 是所有 v2.11 可信直跑 ACP 插件统一的宿主协议版本范围。
+var APIVersionRange = pluginapi.VersionRange{Major: 2, MinMinor: 11, MaxMinor: 11}
 
 const (
 	// DefaultToolConcurrency 是 ACP 单引擎插件默认允许的并发工具调用上限。

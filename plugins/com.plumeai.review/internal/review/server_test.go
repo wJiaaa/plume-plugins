@@ -1,6 +1,6 @@
 // server_test.go 通过 plugintest 真双工管道端到端验证 com.plumeai.review 纯契约插件的
 // 清单声明、review_brief 工具与顶层守卫、原话与已批准计划注入、BriefDetails 与 StartPaneItem 发布、
-// /review 命令与无 delegate 阻断、设置切换与旧偏好一次性迁移、文件预览 HostAction 以及会话删除/归档清理。
+// /review 命令与无 delegate 阻断、设置读写与切换、文件预览 HostAction 以及会话删除/归档清理。
 package review
 
 import (
@@ -73,7 +73,7 @@ func mustMarshalJSON(t *testing.T, v any) json.RawMessage {
 }
 
 func TestManifestDefaultsAndExternalPortabilityValidation(t *testing.T) {
-	srv, m := NewServer(pluginapi.Identity{}, nil)
+	srv, m := NewServer(pluginapi.Identity{})
 	if srv.Identity().ID != PluginID || srv.Identity().Version != PluginVersion {
 		t.Fatalf("unexpected default server identity: %+v", srv.Identity())
 	}
@@ -148,7 +148,7 @@ func TestManifestDefaultsAndExternalPortabilityValidation(t *testing.T) {
 	}
 
 	// 外部市场清单缺少对应 TSX uiAssets 时必须被 ParseManifest 拒绝，补齐后通过校验。
-	_, extM := NewServer(pluginapi.Identity{ID: "market.code-review", Version: "1.2.3"}, nil)
+	_, extM := NewServer(pluginapi.Identity{ID: "market.code-review", Version: "1.2.3"})
 	extM.Artifacts = map[string]pluginapi.Artifact{
 		"linux-amd64": {
 			Path:   "bin/linux-amd64/plugin",
@@ -185,7 +185,7 @@ func TestBriefToolWritesIntentSummaryCardStartPaneAndRejectsNonTopLevel(t *testi
 	)
 	const fakeWrittenPath = "scratch/s-top/review/intent.md"
 
-	srv, _ := NewServer(pluginapi.Identity{ID: PluginID, Version: PluginVersion}, nil)
+	srv, _ := NewServer(pluginapi.Identity{ID: PluginID, Version: PluginVersion})
 	h := plugintest.New(t, srv,
 		plugintest.WithCapabilities(allReviewCaps...),
 		plugintest.WithSessionID("s-top"),
@@ -332,7 +332,7 @@ func TestReviewCommandRolesDynamicDelegateAndBlocking(t *testing.T) {
 		}
 	)
 
-	srv, _ := NewServer(pluginapi.Identity{ID: PluginID, Version: PluginVersion}, nil)
+	srv, _ := NewServer(pluginapi.Identity{ID: PluginID, Version: PluginVersion})
 	h := plugintest.New(t, srv,
 		plugintest.WithCapabilities(allReviewCaps...),
 		plugintest.WithSessionID("s-main"),
@@ -470,14 +470,14 @@ func TestReviewCommandRolesDynamicDelegateAndBlocking(t *testing.T) {
 	}
 }
 
-func TestSettingsMigrationLocaleSwitchAndPreviewHostActions(t *testing.T) {
+func TestSettingsPersistenceLocaleSwitchAndPreviewHostActions(t *testing.T) {
 	var (
 		actionsMu sync.Mutex
 		actions   []uischema.HostAction
 	)
 
-	// 1. KV 为空且 legacySeed=high：一次性迁移写入 KV，并体现在 native_settings 与 /review 默认力度中。
-	srv1, _ := NewServer(pluginapi.Identity{ID: PluginID, Version: PluginVersion}, &Settings{DefaultEffort: EffortHigh})
+	// 1. KV 为空时默认回落为 DefaultEffort(medium)，并体现在 native_settings 与 /review 默认力度中。
+	srv1, _ := NewServer(pluginapi.Identity{ID: PluginID, Version: PluginVersion})
 	h1 := plugintest.New(t, srv1,
 		plugintest.WithCapabilities(allReviewCaps...),
 		plugintest.WithSessionID("s-cfg"),
@@ -495,25 +495,17 @@ func TestSettingsMigrationLocaleSwitchAndPreviewHostActions(t *testing.T) {
 		}),
 	)
 
-	_, setDoc1 := waitForPublishedUI(t, h1, "seeded high native_settings", func(_ pluginapi.UIPublishBody, doc uischema.Document) bool {
+	_, setDoc1 := waitForPublishedUI(t, h1, "default medium native_settings", func(_ pluginapi.UIPublishBody, doc uischema.Document) bool {
 		return doc.Slot == uischema.SlotNativeSettings && doc.ID == settingsDocID && len(doc.Nodes) == 3
 	})
-	if val, _ := setDoc1.Nodes[0].StringValue(); val != string(EffortHigh) {
-		t.Fatalf("expected seeded default_effort=high, got %q", val)
-	}
-	rawKV, ok := h1.StoreValue(settingsKVKey)
-	if !ok {
-		t.Fatal("expected legacySeed migrated into plugin KV")
-	}
-	var migrated Settings
-	if err := json.Unmarshal(rawKV, &migrated); err != nil || migrated.DefaultEffort != EffortHigh {
-		t.Fatalf("unexpected migrated KV settings: raw=%s err=%v", string(rawKV), err)
+	if val, _ := setDoc1.Nodes[0].StringValue(); val != string(DefaultEffort) {
+		t.Fatalf("expected default_effort=%q, got %q", DefaultEffort, val)
 	}
 
-	// /review 继承迁移后的 high 默认力度。
-	cmdHigh, err := h1.ExecCommand(pluginapi.CommandExecRequest{Command: "review", Prefix: "/", SessionID: "s-cfg"})
-	if err != nil || !strings.Contains(cmdHigh.Prompt, "Effort: `high`") {
-		t.Fatalf("expected /review to use migrated high effort, got resp=%+v err=%v", cmdHigh, err)
+	// /review 继承默认 medium 力度。
+	cmdDefault, err := h1.ExecCommand(pluginapi.CommandExecRequest{Command: "review", Prefix: "/", SessionID: "s-cfg"})
+	if err != nil || !strings.Contains(cmdDefault.Prompt, "Effort: `medium`") {
+		t.Fatalf("expected /review to use default medium effort, got resp=%+v err=%v", cmdDefault, err)
 	}
 
 	// 2. 通过 ui.action 切换默认力度为 low -> 持久化 KV 并立即刷新 native_settings。
@@ -646,19 +638,19 @@ func TestSettingsMigrationLocaleSwitchAndPreviewHostActions(t *testing.T) {
 		}
 	}
 
-	// 5. KV 已有记录时，legacySeed 绝不覆盖已有偏好，且 MountUI 重推设置文档。
-	srv2, _ := NewServer(pluginapi.Identity{ID: PluginID, Version: PluginVersion}, &Settings{DefaultEffort: EffortHigh})
+	// 5. KV 已有记录时直接从 KV 读取偏好，且 MountUI 重推设置文档。
+	srv2, _ := NewServer(pluginapi.Identity{ID: PluginID, Version: PluginVersion})
 	h2 := plugintest.New(t, srv2,
 		plugintest.WithCapabilities(pluginapi.CapStoreRead, pluginapi.CapStoreWrite, pluginapi.CapUIPublish),
 		plugintest.WithStore(map[string]any{
 			settingsKVKey: Settings{DefaultEffort: EffortLow},
 		}),
 	)
-	_, setDoc2 := waitForPublishedUI(t, h2, "existing KV wins over legacySeed", func(_ pluginapi.UIPublishBody, doc uischema.Document) bool {
+	_, setDoc2 := waitForPublishedUI(t, h2, "loaded existing KV settings", func(_ pluginapi.UIPublishBody, doc uischema.Document) bool {
 		return doc.Slot == uischema.SlotNativeSettings && doc.ID == settingsDocID
 	})
 	if v, _ := setDoc2.Nodes[0].StringValue(); v != string(EffortLow) {
-		t.Fatalf("expected existing KV default_effort=low to win over legacySeed=high, got %q", v)
+		t.Fatalf("expected existing KV default_effort=low, got %q", v)
 	}
 	beforeMount := len(h2.PublishedUIs())
 	if err := h2.MountUI(pluginapi.UIMountRequest{
@@ -674,7 +666,7 @@ func TestSettingsMigrationLocaleSwitchAndPreviewHostActions(t *testing.T) {
 }
 
 func TestSessionDeletedAndArchivedClearBriefCacheAndStartPaneItem(t *testing.T) {
-	srv, _ := NewServer(pluginapi.Identity{ID: PluginID, Version: PluginVersion}, nil)
+	srv, _ := NewServer(pluginapi.Identity{ID: PluginID, Version: PluginVersion})
 	h := plugintest.New(t, srv,
 		plugintest.WithCapabilities(allReviewCaps...),
 		plugintest.WithSessions(
@@ -766,7 +758,7 @@ func TestSessionDeletedAndArchivedClearBriefCacheAndStartPaneItem(t *testing.T) 
 }
 
 func TestServerConcurrentCallsAndLifecycleRace(t *testing.T) {
-	srv, _ := NewServer(pluginapi.Identity{ID: PluginID, Version: PluginVersion}, nil)
+	srv, _ := NewServer(pluginapi.Identity{ID: PluginID, Version: PluginVersion})
 	h := plugintest.New(t, srv,
 		plugintest.WithCapabilities(allReviewCaps...),
 		plugintest.WithSessions(
@@ -838,7 +830,7 @@ func TestServerConcurrentCallsAndLifecycleRace(t *testing.T) {
 }
 
 func TestBriefToolPublishesCardUpdatedWithMountSeq(t *testing.T) {
-	srv, _ := NewServer(pluginapi.Identity{ID: PluginID, Version: PluginVersion}, nil)
+	srv, _ := NewServer(pluginapi.Identity{ID: PluginID, Version: PluginVersion})
 	h := plugintest.New(t, srv,
 		plugintest.WithCapabilities(allReviewCaps...),
 		plugintest.WithSessions(
@@ -916,7 +908,7 @@ func TestBriefToolPublishesCardUpdatedWithMountSeq(t *testing.T) {
 
 func TestReviewPlanBodyAutoSubmitPreviewSIDAndCallIsolation(t *testing.T) {
 	var writtenMarkdown string
-	srv, manifest := NewServer(pluginapi.Identity{ID: PluginID, Version: PluginVersion}, &Settings{DefaultEffort: EffortHigh})
+	srv, manifest := NewServer(pluginapi.Identity{ID: PluginID, Version: PluginVersion})
 	for _, slot := range manifest.UISlots {
 		if slot.Icon != "file-search" {
 			t.Fatalf("expected file-search icon on slot %s, got %q", slot.ID, slot.Icon)
@@ -926,6 +918,9 @@ func TestReviewPlanBodyAutoSubmitPreviewSIDAndCallIsolation(t *testing.T) {
 	h := plugintest.New(t, srv,
 		plugintest.WithCapabilities(allReviewCaps...),
 		plugintest.WithSessionID("s-fix"),
+		plugintest.WithStore(map[string]any{
+			settingsKVKey: Settings{DefaultEffort: EffortHigh},
+		}),
 		plugintest.WithCapabilityHandler(pluginapi.CapSessionsRead, func(_ context.Context, req pluginapi.CapabilityRequest) (pluginapi.CapabilityResult, error) {
 			if strings.EqualFold(req.Action, "scratchDir") {
 				return pluginapi.CapabilityResult{Data: mustMarshalJSON(t, map[string]any{"scratchDir": "scratch/s-fix"})}, nil

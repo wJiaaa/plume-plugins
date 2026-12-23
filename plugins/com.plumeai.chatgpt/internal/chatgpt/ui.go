@@ -410,7 +410,6 @@ func effectiveModels(st AuthState) []ProviderModel {
 	if len(st.Models) > 0 {
 		out := make([]ProviderModel, len(st.Models))
 		for i, m := range st.Models {
-			m = clearLegacyFallbackTemplate(m)
 			m.Pricing = ZeroPricing()
 			out[i] = m
 		}

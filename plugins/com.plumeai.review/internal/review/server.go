@@ -23,8 +23,7 @@ const (
 )
 
 type reviewService struct {
-	pluginID   string
-	legacySeed *Settings
+	pluginID string
 
 	readyOnce sync.Once
 	readyCh   chan struct{}
@@ -47,20 +46,18 @@ type reviewService struct {
 }
 
 // NewServer 构造发行身份参数化的代码审阅纯契约插件服务端与对应 v2 清单。
-// 首次激活时若插件 KV 无历史记录且 legacySeed 非空，将一次性写入 KV 并生效。
-func NewServer(id pluginapi.Identity, legacySeed *Settings) (*pluginsdk.Server, pluginapi.Manifest) {
-	srv, manifest, _ := newServerWithService(id, legacySeed)
+func NewServer(id pluginapi.Identity) (*pluginsdk.Server, pluginapi.Manifest) {
+	srv, manifest, _ := newServerWithService(id)
 	return srv, manifest
 }
 
-func newServerWithService(id pluginapi.Identity, legacySeed *Settings) (*pluginsdk.Server, pluginapi.Manifest, *reviewService) {
+func newServerWithService(id pluginapi.Identity) (*pluginsdk.Server, pluginapi.Manifest, *reviewService) {
 	normID := normalizeIdentity(id)
 	manifest := buildManifest(normID)
 	srv := pluginsdk.New(normID)
 
 	svc := &reviewService{
 		pluginID:        normID.ID,
-		legacySeed:      cloneSettingsPtr(legacySeed),
 		readyCh:         make(chan struct{}),
 		locale:          srv.Locale(),
 		settings:        Settings{DefaultEffort: DefaultEffort},
@@ -94,7 +91,7 @@ func (s *reviewService) handleStarted(ctx context.Context, host *pluginsdk.Host)
 	s.readyOnce.Do(func() {
 		defer close(s.readyCh)
 
-		loaded := s.loadOrMigrateSettings(ctx, host)
+		loaded := s.loadSettings(ctx, host)
 		s.opMu.Lock()
 		s.host = host
 		if host != nil {
@@ -107,11 +104,8 @@ func (s *reviewService) handleStarted(ctx context.Context, host *pluginsdk.Host)
 	})
 }
 
-func (s *reviewService) loadOrMigrateSettings(ctx context.Context, host *pluginsdk.Host) Settings {
+func (s *reviewService) loadSettings(ctx context.Context, host *pluginsdk.Host) Settings {
 	if host == nil {
-		if s.legacySeed != nil {
-			return Settings{DefaultEffort: s.legacySeed.EffectiveDefaultEffort()}
-		}
 		return Settings{DefaultEffort: DefaultEffort}
 	}
 	raw, found, err := host.Store().Get(ctx, settingsKVKey)
@@ -121,14 +115,6 @@ func (s *reviewService) loadOrMigrateSettings(ctx context.Context, host *plugins
 			loaded.DefaultEffort = loaded.EffectiveDefaultEffort()
 			return loaded
 		}
-	}
-	if s.legacySeed != nil {
-		seeded := Settings{DefaultEffort: s.legacySeed.EffectiveDefaultEffort()}
-		if err == nil && !found {
-			// 仅当 KV 尚无持久化记录时执行一次性旧偏好迁移，避免覆盖用户已在新 KV 中修改的配置。
-			_ = host.Store().Set(ctx, settingsKVKey, seeded)
-		}
-		return seeded
 	}
 	return Settings{DefaultEffort: DefaultEffort}
 }

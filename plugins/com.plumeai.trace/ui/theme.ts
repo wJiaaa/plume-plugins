@@ -18,7 +18,7 @@ export interface ThemeTokens {
   danger: string
   warning: string
   ok: string
-  codeBg?: string
+  codeBg: string
   codeFg?: string
   radiusCard: number
   radiusBtn: number
@@ -90,19 +90,6 @@ export function withAlpha(color: string, alpha: number): string {
   return (color || "").trim() || "transparent"
 }
 
-function toHex2(n: number): string {
-  const v = Math.max(0, Math.min(255, Math.round(n)))
-  return v < 16 ? `0${v.toString(16)}` : v.toString(16)
-}
-
-// mixWithBlack 将色值按比例向纯黑混色，用于旧版宿主未提供 codeBg 令牌时还原原生 p.Bg.Mix(black, ratio)。
-function mixWithBlack(color: string, ratio: number): string {
-  const rgba = parseRGBA(color)
-  if (!rgba) return color
-  const keep = 1 - Math.max(0, Math.min(1, ratio))
-  return `#${toHex2(rgba[0] * keep)}${toHex2(rgba[1] * keep)}${toHex2(rgba[2] * keep)}`
-}
-
 export function statusColor(th: ThemeTokens, status?: string): string {
   switch (status) {
     case "running":
@@ -120,8 +107,7 @@ export function statusColor(th: ThemeTokens, status?: string): string {
 }
 
 export function codeSurfaceBg(th: ThemeTokens): string {
-  if (th.codeBg && th.codeBg.trim() !== "") return th.codeBg
-  return mixWithBlack(th.bg || th.shell, th.dark ? 0.18 : 0.04)
+  return th.codeBg
 }
 
 export function codeSurfaceFg(th: ThemeTokens): string {

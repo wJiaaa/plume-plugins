@@ -8,8 +8,8 @@
   "icon": "server",
   "api": {
     "major": 2,
-    "minMinor": 8,
-    "maxMinor": 8
+    "minMinor": 11,
+    "maxMinor": 11
   },
   "runtime": "native-bin",
   "artifacts": {

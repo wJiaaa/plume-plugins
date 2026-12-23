@@ -28,8 +28,8 @@ const (
 	defaultHostRequestTimeout = 30 * time.Second
 )
 
-// PluginAPIRange 是本插件声明的 Plume v2.3 协议版本范围（与 manifest.json 保持一致）。
-var PluginAPIRange = pluginapi.VersionRange{Major: 2, MinMinor: 3, MaxMinor: 3}
+// PluginAPIRange 是本插件声明的 Plume v2.11 协议版本范围（与 manifest.json 保持一致）。
+var PluginAPIRange = pluginapi.VersionRange{Major: 2, MinMinor: 11, MaxMinor: 11}
 
 // Options 配置 Plugin 实例（测试可注入自定义二进制解析器、进程启动器或空闲超时）。
 type Options struct {

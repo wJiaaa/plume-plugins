@@ -8,8 +8,8 @@
   "icon": "webhook",
   "api": {
     "major": 2,
-    "minMinor": 10,
-    "maxMinor": 10
+    "minMinor": 11,
+    "maxMinor": 11
   },
   "runtime": "native-bin",
   "artifacts": {

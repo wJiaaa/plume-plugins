@@ -49,7 +49,7 @@ func TestV22ManifestContractAndIdentityParity(t *testing.T) {
 	}
 	defer p.Shutdown("test_done")
 	h := plugintest.New(t, p.Server(), plugintest.WithAllCapabilities())
-	if hello := h.Hello(); hello.PluginID != m.ID || hello.PluginVersion != m.Version || hello.Selected != (pluginapi.Version{Major: 2, Minor: 3}) {
+	if hello := h.Hello(); hello.PluginID != m.ID || hello.PluginVersion != m.Version || hello.Selected != (pluginapi.Version{Major: 2, Minor: 11}) {
 		t.Fatalf("Hello identity mismatch manifest: hello=%+v manifest=(%s,%s,%+v)", hello, m.ID, m.Version, m.API)
 	}
 
@@ -227,12 +227,12 @@ func TestV22WireEngineModelsForceBypassAndErrorBubbling(t *testing.T) {
 		}
 	}
 
-	// 1. Hello 握手（验证 v2.3 协商与版本对齐）。
+	// 1. Hello 握手（验证 v2.11 协商与版本对齐）。
 	helloEnv := callPlugin("h:1", pluginapi.OpHello, pluginapi.HelloRequest{
 		PluginID:       PluginID,
 		PluginVersion:  PluginVersion,
 		ManifestSHA256: strings.Repeat("a", 64),
-		API:            pluginapi.V2_3Range,
+		API:            PluginAPIRange,
 		Nonce:          "0123456789abcdef0123456789abcdef",
 	})
 	if helloEnv.Error != nil {

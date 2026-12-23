@@ -6,8 +6,8 @@
   "description": "将 Magpie 的模型网关、默认模型、全局指令、技能与 MCP 服务同步到 Plume（连接与密钥由 Magpie 统一管理）。",
   "api": {
     "major": 2,
-    "minMinor": 7,
-    "maxMinor": 7
+    "minMinor": 11,
+    "maxMinor": 11
   },
   "runtime": "native-bin",
   "providers": true,

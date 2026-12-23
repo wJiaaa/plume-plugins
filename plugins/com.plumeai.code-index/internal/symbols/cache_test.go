@@ -161,12 +161,6 @@ func TestIndexerDiskBackedZeroResidentAndSelfHealsMissingIdx(t *testing.T) {
 	ws := seedSampleWorkspace(t)
 	cacheDir := t.TempDir()
 
-	// Seed a legacy v1 JSON snapshot that should be pruned once v2 writes.
-	legacyFile := filepath.Join(cacheDir, "deadbeef0123456789abcdef.json")
-	if err := os.WriteFile(legacyFile, []byte(`{"version":1}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
 	var scans atomic.Int32
 	ix := NewIndexer(IndexerOptions{CacheDir: cacheDir})
 	ix.scanHook = func(context.Context, string) { scans.Add(1) }
@@ -180,9 +174,6 @@ func TestIndexerDiskBackedZeroResidentAndSelfHealsMissingIdx(t *testing.T) {
 	}
 	if len(ix.mem) != 0 {
 		t.Fatalf("disk-backed indexer must not retain symbols in memory map, got %d entries", len(ix.mem))
-	}
-	if _, err := os.Stat(legacyFile); !os.IsNotExist(err) {
-		t.Fatalf("expected legacy v1 snapshot pruned, stat err=%v", err)
 	}
 
 	// Streaming search hits disk directly with zero rescan.

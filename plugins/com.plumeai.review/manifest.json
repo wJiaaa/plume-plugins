@@ -8,8 +8,8 @@
   "icon": "file-search",
   "api": {
     "major": 2,
-    "minMinor": 8,
-    "maxMinor": 10
+    "minMinor": 11,
+    "maxMinor": 11
   },
   "runtime": "native-bin",
   "artifacts": {

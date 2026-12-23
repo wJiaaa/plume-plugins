@@ -56,7 +56,7 @@ func New(opts Options) (*Plugin, error) {
 	srv := pluginsdk.New(pluginapi.Identity{
 		ID:      PluginID,
 		Version: PluginVersion,
-		API:     pluginapi.VersionRange{Major: 2, MinMinor: 8, MaxMinor: 10},
+		API:     pluginapi.VersionRange{Major: 2, MinMinor: 11, MaxMinor: 11},
 	})
 	if err := srv.OnUIMount(p.handleUIMount); err != nil {
 		return nil, err

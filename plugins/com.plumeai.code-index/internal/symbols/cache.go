@@ -539,9 +539,6 @@ func (ix *Indexer) pruneDiskCache(keepPrefix string) {
 			pairs = append(pairs, pairMeta{prefix: pref, modTime: info.ModTime()})
 		case strings.HasSuffix(name, ".idx"):
 			idxFiles = append(idxFiles, name)
-		case strings.HasSuffix(name, ".json"):
-			// 清理旧 v1 整块 JSON 快照，释放历史残留磁盘空间。
-			_ = os.Remove(filepath.Join(ix.cacheDir, name)) // 清理历史旧格式缓存失败不影响本次写入。
 		}
 	}
 

@@ -21,7 +21,7 @@ func main() {
 		ID:      review.PluginID,
 		Version: review.PluginVersion,
 		API:     review.PluginAPIRange,
-	}, nil)
+	})
 
 	if err := srv.Run(ctx); err != nil && ctx.Err() == nil {
 		fmt.Fprintf(os.Stderr, "[%s] server exited with error: %v\n", review.PluginID, err)

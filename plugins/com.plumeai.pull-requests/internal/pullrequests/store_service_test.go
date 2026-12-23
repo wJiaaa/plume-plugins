@@ -21,13 +21,6 @@ import (
 
 const testCustomSealPrefix = "mock-kms-v1:"
 
-func init() {
-	// 主仓 v2.11 pkg 尚未推送远端前，让内存假宿主按 v2.11 区间与纯 2.11 插件完成握手。
-	if pluginapi.HostAPIRange.Major == 2 && pluginapi.HostAPIRange.MaxMinor < 11 {
-		pluginapi.HostAPIRange.MaxMinor = 11
-	}
-}
-
 func newTrackedSecretHandlers(sealCalls, unsealCalls *atomic.Int32) []plugintest.Option {
 	return []plugintest.Option{
 		plugintest.WithCapabilityHandler(pluginapi.CapSecretsSeal, func(_ context.Context, req pluginapi.CapabilityRequest) (pluginapi.CapabilityResult, error) {

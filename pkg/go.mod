@@ -2,4 +2,4 @@ module github.com/wJiaaa/plume-plugins/pkg
 
 go 1.22.0
 
-require github.com/wJiaaa/plume/pkg v0.0.0-20261215165009-1ac5133cc803
+require github.com/wJiaaa/plume/pkg v0.0.0-20261223090719-85bd0495981a

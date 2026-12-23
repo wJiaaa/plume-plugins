@@ -314,6 +314,7 @@ func TestWriteBuildMetaUsesPerManifestAPIVersion(t *testing.T) {
 		{name: "v2.1", api: pluginapi.VersionRange{Major: 2, MinMinor: 1, MaxMinor: 1}, want: "2.1.0"},
 		{name: "v2.2", api: pluginapi.VersionRange{Major: 2, MinMinor: 0, MaxMinor: 2}, want: "2.2.0"},
 		{name: "v2.3", api: pluginapi.VersionRange{Major: 2, MinMinor: 3, MaxMinor: 3}, want: "2.3.0"},
+		{name: "v2.11", api: pluginapi.VersionRange{Major: 2, MinMinor: 11, MaxMinor: 11}, want: "2.11.0"},
 		{name: "fallback", api: pluginapi.VersionRange{}, want: defaultSDKVersion},
 	}
 	for _, tc := range cases {

@@ -102,14 +102,6 @@ func normalizeIdentity(id pluginapi.Identity) pluginapi.Identity {
 	return id
 }
 
-func cloneSettingsPtr(src *Settings) *Settings {
-	if src == nil {
-		return nil
-	}
-	cp := Settings{DefaultEffort: src.DefaultEffort}
-	return &cp
-}
-
 func buildManifest(id pluginapi.Identity) pluginapi.Manifest {
 	return pluginapi.Manifest{
 		ManifestVersion: pluginapi.ManifestVersion,

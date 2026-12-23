@@ -24,8 +24,8 @@ const (
 	DelegateToolKind = "delegate"
 )
 
-// PluginAPIRange 声明插件兼容的 Plume 插件契约版本区间（v2.8–v2.10，覆盖 TSX 卡片槽位）。
-var PluginAPIRange = pluginapi.VersionRange{Major: 2, MinMinor: 8, MaxMinor: 10}
+// PluginAPIRange 声明插件要求的 Plume 插件契约版本区间（v2.11）。
+var PluginAPIRange = pluginapi.VersionRange{Major: 2, MinMinor: 11, MaxMinor: 11}
 
 // Effort 表示代码审阅的投入力度档位。
 type Effort string

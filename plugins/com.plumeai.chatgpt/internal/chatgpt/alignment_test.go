@@ -401,7 +401,7 @@ func TestPR_A1SharingDeclinedHidesProviderAndBlocksToken(t *testing.T) {
 	}
 }
 
-func TestPR_A1DiscoverySameOriginAndLegacyV1Normalization(t *testing.T) {
+func TestPR_A1DiscoverySameOriginAndClientIDGuard(t *testing.T) {
 	// 1. 跨源 HTTPS 端点必须被 validateOIDCEndpoint 拒绝。
 	if err := validateOIDCEndpoint("https://evil.openai.com/oauth/token", defaultChatGPTIssuer); err == nil {
 		t.Fatal("expected cross-origin https endpoint rejected")
@@ -413,38 +413,22 @@ func TestPR_A1DiscoverySameOriginAndLegacyV1Normalization(t *testing.T) {
 		t.Fatal("dynamic_agent_client must never be treated as valid issued client_id")
 	}
 
-	// 2. 旧版 v1 存盘在加载边界自动归一化为 StatusConnected + 共享 scope；但 dynamic_agent_client 视为无效。
+	// 2. dynamic_agent_client 作为持久化 clientId 绝不得判为已连接。
 	store := newMemSecretStore()
 	mgr := NewOAuthManager(OAuthConfig{Store: store})
-	sealedAT, _ := store.Seal(context.Background(), "v1-at")
-	sealedRT, _ := store.Seal(context.Background(), "v1-rt")
+	sealedAT, _ := store.Seal(context.Background(), "at-dyn")
 	if err := store.Set(context.Background(), authStoreKey, map[string]any{
-		"version":            1,
-		"agentHostId":        "urn:uuid:11111111-2222-4333-8444-555555555555",
-		"clientId":           "oaiapp_legacy_1",
-		"sealedAccessToken":  sealedAT,
-		"sealedRefreshToken": sealedRT,
-		"expiresAt":          time.Now().Add(time.Hour).Unix(),
-		"enabled":            true,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	st, connected, err := mgr.Load(context.Background())
-	if err != nil || !connected || !st.IsUsable() || st.Status != StatusConnected {
-		t.Fatalf("v1 record normalization failed: %+v conn=%v err=%v", st, connected, err)
-	}
-
-	// dynamic_agent_client 作为旧 clientId 绝不得判为已连接。
-	if err := store.Set(context.Background(), authStoreKey, map[string]any{
-		"version":           1,
+		"version":           authDiskVersion,
+		"status":            StatusConnected,
 		"agentHostId":       "urn:uuid:11111111-2222-4333-8444-555555555555",
 		"clientId":          chatGPTDynamicClientID,
 		"sealedAccessToken": sealedAT,
+		"scopes":            []string{chatGPTSharingScope},
 		"enabled":           true,
 	}); err != nil {
 		t.Fatal(err)
 	}
-	_, connected, err = mgr.Load(context.Background())
+	_, connected, err := mgr.Load(context.Background())
 	if err != nil || connected {
 		t.Fatalf("dynamic_agent_client record must not be connected: conn=%v err=%v", connected, err)
 	}
@@ -857,13 +841,6 @@ func TestPR_A3ModelDiscoveryMergeCancelAuthAndAllUIStates(t *testing.T) {
 			MaxOutputTokens: 64000,
 			Pricing:         &ModelPricing{Input: 10, Output: 20},
 		},
-		{
-			// 模拟旧版插件硬编码 128k/32k 存量兜底：同步时必须清零，交给上游值或宿主模型目录补齐。
-			ModelID:         "o4-mini",
-			Name:            "o4-mini",
-			ContextWindow:   128000,
-			MaxOutputTokens: 32768,
-		},
 	}, discovered)
 	if len(merged) != 3 {
 		t.Fatalf("expected 3 merged models, got %d", len(merged))
@@ -872,12 +849,12 @@ func TestPR_A3ModelDiscoveryMergeCancelAuthAndAllUIStates(t *testing.T) {
 		t.Fatalf("existing model customizations lost or non-zero pricing: %+v", merged[0])
 	}
 	if merged[1].ModelID != "o4-mini" || merged[1].ContextWindow != 0 || merged[1].MaxOutputTokens != 0 || merged[1].Pricing.Input != 0 {
-		t.Fatalf("o4-mini without upstream context_window must clear legacy 128k fallback for host catalog enrichment: %+v", merged[1])
+		t.Fatalf("o4-mini without upstream context_window must leave context zero for host catalog enrichment: %+v", merged[1])
 	}
 	if merged[2].ModelID != "gpt-6.1-sol" || merged[2].ContextWindow != 500000 || !merged[2].SupportsThinking || !merged[2].SupportsImages || merged[2].Pricing.Input != 0 {
 		t.Fatalf("gpt-6.1-sol should preserve upstream 500k context and capabilities: %+v", merged[2])
 	}
-	// 用户经设置页显式保存的 128k/32k（CustomSpecs=true）绝不能被当成旧兜底清零。
+	// 用户经设置页显式保存的自定义上下文与输出上限（CustomSpecs=true）不得在同步时被覆盖。
 	custom128k := MergeDiscoveredModels([]ProviderModel{{
 		ModelID:         "o4-mini",
 		Name:            "o4-mini",

@@ -6,8 +6,8 @@
   "description": "Plume 原生换肤与背景工坊：内置 12 套精选配色预设、GPU 实时窗口预览卡片、即时搜索与连续壁纸浓度滑杆、CSS/OKLCH 导入与 AI 协同设计，以及侧栏 120ms 双色快捷浮层。",
   "api": {
     "major": 2,
-    "minMinor": 8,
-    "maxMinor": 10
+    "minMinor": 11,
+    "maxMinor": 11
   },
   "runtime": "native-bin",
   "artifacts": {

@@ -8,8 +8,8 @@
   "icon": "history",
   "api": {
     "major": 2,
-    "minMinor": 9,
-    "maxMinor": 9
+    "minMinor": 11,
+    "maxMinor": 11
   },
   "runtime": "native-bin",
   "artifacts": {
@@ -96,8 +96,8 @@
     },
     {
       "path": "ui/theme.ts",
-      "sha256": "ae49efc09ad8e6d6e62d8c1ecce4720c655530db116f63c837da87026d062473",
-      "size": 3896
+      "sha256": "f08312e22109972dda3cc1f959c8af21c8c9f2dfdc33205497348f88bf133898",
+      "size": 3242
     }
   ]
 }

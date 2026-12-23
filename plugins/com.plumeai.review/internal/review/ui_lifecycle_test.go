@@ -12,7 +12,7 @@ import (
 )
 
 func TestReviewUIMountUnmountTrackingSeqGuardAndUnknownSlot(t *testing.T) {
-	srv, _, svc := newServerWithService(pluginapi.Identity{ID: PluginID, Version: PluginVersion, API: PluginAPIRange}, nil)
+	srv, _, svc := newServerWithService(pluginapi.Identity{ID: PluginID, Version: PluginVersion, API: PluginAPIRange})
 	h := plugintest.New(t, srv,
 		plugintest.WithCapabilities(allReviewCaps...),
 		plugintest.WithSessionID("s-life"),
