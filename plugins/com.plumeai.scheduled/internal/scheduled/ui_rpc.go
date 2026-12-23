@@ -51,57 +51,6 @@ type ScheduledTaskView struct {
 	UnseenFailure   bool   `json:"unseenFailure,omitempty"`
 }
 
-type pageTexts struct {
-	newTaskName         string
-	samplePrompt        string
-	paused              string
-	never               string
-	errNameRequired     string
-	errPromptRequired   string
-	errDailyTime        string
-	errInterval         string
-	errSessionMissing   string
-	toastAlreadyRunning string
-	toastRunFailed      string
-	notifyFailedStatus  string
-	english             bool
-}
-
-func pageTextsForLocale(locale string) pageTexts {
-	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(locale)), "en") {
-		return pageTexts{
-			newTaskName:         "New task",
-			samplePrompt:        "Look over the uncommitted changes and tell me what is wrong with them.",
-			paused:              "Paused",
-			never:               "Never",
-			errNameRequired:     "Task name is required.",
-			errPromptRequired:   "Task prompt is required.",
-			errDailyTime:        "Time of day must be 24-hour HH:MM (00:00–23:59).",
-			errInterval:         "Interval minutes must be an integer between 1 and 1440.",
-			errSessionMissing:   "The run session no longer exists and cannot be opened.",
-			toastAlreadyRunning: "Previous run is still active; overlapping execution skipped.",
-			toastRunFailed:      "Failed to start scheduled task: ",
-			notifyFailedStatus:  "Failed",
-			english:             true,
-		}
-	}
-	return pageTexts{
-		newTaskName:         "新任务",
-		samplePrompt:        "检查一下未提交的改动，指出其中的问题。",
-		paused:              "已停用",
-		never:               "从未",
-		errNameRequired:     "请填写任务名称。",
-		errPromptRequired:   "请填写任务提示词。",
-		errDailyTime:        "每日运行时间必须为 24 小时制 HH:MM（00:00–23:59）。",
-		errInterval:         "间隔分钟数必须为 1 至 1440 的整数。",
-		errSessionMissing:   "该执行会话已不存在或已被删除，无法跳转。",
-		toastAlreadyRunning: "上次触发的会话仍在运行，已跳过重叠执行。",
-		toastRunFailed:      "定时任务启动失败：",
-		notifyFailedStatus:  "失败",
-		english:             false,
-	}
-}
-
 func parseMountShown(raw json.RawMessage) bool {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {

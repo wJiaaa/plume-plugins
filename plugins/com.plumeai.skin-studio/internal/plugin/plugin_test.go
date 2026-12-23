@@ -257,11 +257,11 @@ func TestManifestStructureAndUIAssetsIntegrity(t *testing.T) {
 	if m.ManifestVersion != 2 || m.ID != PluginID || m.Version != PluginVersion {
 		t.Fatalf("manifest identity mismatch: got v%d %s@%s, want v2 %s@%s", m.ManifestVersion, m.ID, m.Version, PluginID, PluginVersion)
 	}
-	if m.API.Major != 2 || m.API.MinMinor != 5 || m.API.MaxMinor != 5 {
-		t.Fatalf("expected api 2.5..2.5, got %+v", m.API)
+	if m.API.Major != 2 || m.API.MinMinor != 8 || m.API.MaxMinor != 10 {
+		t.Fatalf("expected api 2.8..2.10, got %+v", m.API)
 	}
 
-	var foundFooter, foundTSXModal bool
+	var foundFooter, foundTSXModal, foundToolLine bool
 	for _, slot := range m.UISlots {
 		switch slot.ID {
 		case FooterSlotID:
@@ -274,10 +274,15 @@ func TestManifestStructureAndUIAssetsIntegrity(t *testing.T) {
 				t.Fatalf("modal slot must declare presentation=tsx entry=ui/StudioModal.tsx, got %+v", slot)
 			}
 			foundTSXModal = true
+		case "skin-studio-theme-tool-line":
+			if slot.Kind != "tool_line" {
+				t.Fatalf("tool line slot must declare kind=tool_line, got %+v", slot)
+			}
+			foundToolLine = true
 		}
 	}
-	if !foundFooter || !foundTSXModal {
-		t.Fatalf("missing expected slots: footer=%v modal=%v", foundFooter, foundTSXModal)
+	if !foundFooter || !foundTSXModal || !foundToolLine {
+		t.Fatalf("missing expected slots: footer=%v modal=%v toolLine=%v", foundFooter, foundTSXModal, foundToolLine)
 	}
 
 	if len(m.UIAssets) == 0 {

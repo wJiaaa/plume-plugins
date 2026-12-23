@@ -537,6 +537,11 @@ const enCopy: SSHCopy = {
   settingsSaved: "Settings saved",
 }
 
+export const TERMINAL_THEME_LABELS_ZH: Record<string, string> = {
+  termius: "Termius 深绿",
+  auto: "跟随 Plume",
+}
+
 export function copyForLocale(locale: string): SSHCopy {
   return (locale || "").trim().toLowerCase().startsWith("en") ? enCopy : zhCopy
 }

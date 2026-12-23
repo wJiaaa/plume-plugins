@@ -123,11 +123,7 @@ func ExportTemplate(targetPath string) error {
 
 // BuildTemplateXLSX 生成标准 OOXML .xlsx 模板字节流（表头 + 示例行）。
 func BuildTemplateXLSX() ([]byte, error) {
-	rows := [][]string{
-		{"名称", "主机地址", "端口", "用户名", "密码", "分组", "标签", "备注"},
-		{"prod-web-01", "198.51.100.10", "22", "root", "replace-me", "生产环境", "web,nginx", "示例行，导入前请替换为真实信息"},
-	}
-	return BuildXLSXBytes(rows)
+	return BuildXLSXBytes(templateXLSXRows())
 }
 
 // BuildXLSXBytes 将二维字符串表格编码为标准 .xlsx 字节流（供模板导出与单元测试共用）。
@@ -382,22 +378,22 @@ func validateImportRow(rowNum int, cells []string, formula importRowFormulaFlags
 	var reasons []string
 	if formula.hasFormula {
 		if formula.pwdFormulaRisk {
-			reasons = append(reasons, "含公式或密码列风险前缀，已禁用勾选")
+			reasons = append(reasons, xlsxReasonFormulaOrPwdRisk)
 		} else {
-			reasons = append(reasons, "含公式单元格，已禁用勾选")
+			reasons = append(reasons, xlsxReasonFormulaCell)
 		}
 	}
 	if row.Name == "" || row.Address == "" || row.User == "" || strings.TrimSpace(row.Password) == "" {
-		reasons = append(reasons, "缺少必填字段（名称/主机地址/用户名/密码）")
+		reasons = append(reasons, xlsxReasonMissingRequired)
 	}
 	if !portValid {
-		reasons = append(reasons, "端口非法（须为 1-65535）")
+		reasons = append(reasons, xlsxReasonInvalidPort)
 	}
 	if row.Address != "" && row.User != "" && portValid {
 		epKey := duplicateKey(row.User, row.Address, row.Port)
 		if seen[epKey] || (store != nil && store.HasDuplicateEndpoint(row.User, row.Address, row.Port)) {
 			row.Duplicate = true
-			reasons = append(reasons, "重复主机（已存在相同 用户名@地址:端口）")
+			reasons = append(reasons, xlsxReasonDuplicateHost)
 		} else if !formula.hasFormula && len(reasons) == 0 {
 			seen[epKey] = true
 		}
@@ -409,16 +405,9 @@ func validateImportRow(rowNum int, cells []string, formula importRowFormulaFlags
 	} else {
 		row.Selectable = false
 		row.Selected = false
-		row.Reason = strings.Join(reasons, "；")
+		row.Reason = strings.Join(reasons, xlsxReasonSeparator)
 	}
 	return row
-}
-
-func looksLikeHeaderRow(cells []string) bool {
-	c0 := strings.ToLower(strings.TrimSpace(cells[0]))
-	c1 := strings.ToLower(strings.TrimSpace(cells[1]))
-	return (c0 == "名称" || c0 == "name" || c0 == "主机名") &&
-		(c1 == "主机地址" || c1 == "host" || c1 == "address" || c1 == "ip")
 }
 
 func decodeXLSXCell(c xlsxCell, sst []string) (string, bool) {

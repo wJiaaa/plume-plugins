@@ -24,120 +24,6 @@ const (
 	maxAlertSummaryRunes = 240
 )
 
-type scheduledTexts struct {
-	pluginName         string
-	alertTitle         string
-	cmdOpenTitle       string
-	cmdOpenDescEmpty   string
-	cmdCheckTitle      string
-	cmdCheckDesc       string
-	settingsTotal      string
-	settingsEnabled    string
-	settingsUnseen     string
-	policyTitle        string
-	policyDesc         string
-	openPageBtn        string
-	checkNowBtn        string
-	lookBtn            string
-	dismissBtn         string
-	notifyFailedTitle  string
-	notifyChecked      string
-	notifyOpenPageHint string
-	unknownError       string
-	english            bool
-}
-
-func textsForLocale(locale string) scheduledTexts {
-	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(locale)), "en") {
-		return scheduledTexts{
-			pluginName:         "Scheduled Tasks",
-			alertTitle:         "Scheduled Status",
-			cmdOpenTitle:       "Scheduled Tasks",
-			cmdOpenDescEmpty:   "Open the scheduled tasks management page",
-			cmdCheckTitle:      "Check Scheduled Tasks Now",
-			cmdCheckDesc:       "Reconcile scheduled task states and alarms",
-			settingsTotal:      "Total tasks",
-			settingsEnabled:    "Enabled",
-			settingsUnseen:     "Unseen failures",
-			policyTitle:        "Scheduling & Catch-up Policy",
-			policyDesc:         "Driven by host alarms (onDemand, zero idle process). Catches up missed enabled tasks once after launch, skips overlapping runs while the previous session is active.",
-			openPageBtn:        "Open Scheduled Tasks",
-			checkNowBtn:        "Sync Status Now",
-			lookBtn:            "View",
-			dismissBtn:         "Got it",
-			notifyFailedTitle:  "Scheduled task failed",
-			notifyChecked:      "Scheduled tasks synced.",
-			notifyOpenPageHint: "Opened Scheduled Tasks page.",
-			unknownError:       "unknown error",
-			english:            true,
-		}
-	}
-	return scheduledTexts{
-		pluginName:         "定时任务",
-		alertTitle:         "定时任务状态",
-		cmdOpenTitle:       "定时任务",
-		cmdOpenDescEmpty:   "打开定时任务独立管理页",
-		cmdCheckTitle:      "立即同步定时任务",
-		cmdCheckDesc:       "对账并刷新全部定时任务状态与闹钟",
-		settingsTotal:      "任务总数",
-		settingsEnabled:    "已启用",
-		settingsUnseen:     "未看失败",
-		policyTitle:        "调度与补跑策略",
-		policyDesc:         "基于宿主通用闹钟按需唤醒（平时零常驻进程）；关闭期间错过周期的启用任务启动后仅补跑一次，上次会话仍在执行时自动跳过不叠跑。",
-		openPageBtn:        "打开定时任务",
-		checkNowBtn:        "立即同步状态",
-		lookBtn:            "查看",
-		dismissBtn:         "知道了",
-		notifyFailedTitle:  "定时任务失败",
-		notifyChecked:      "已完成定时任务状态对账。",
-		notifyOpenPageHint: "已打开定时任务页面。",
-		unknownError:       "未知错误",
-		english:            false,
-	}
-}
-
-func (t scheduledTexts) formatFailureLine(task Task) string {
-	name := sanitizeSingleLine(task.Name, 64)
-	if name == "" {
-		name = sanitizeSingleLine(task.ID, 64)
-	}
-	reason := sanitizeSingleLine(task.LastError, 160)
-	if reason == "" {
-		reason = t.unknownError
-	}
-	var line string
-	if strings.TrimSpace(task.LastSessionID) == "" {
-		if t.english {
-			line = fmt.Sprintf("Scheduled task %q could not start: %s", name, reason)
-		} else {
-			line = fmt.Sprintf("定时任务「%s」无法启动：%s", name, reason)
-		}
-	} else {
-		if t.english {
-			line = fmt.Sprintf("Scheduled task %q failed: %s", name, reason)
-		} else {
-			line = fmt.Sprintf("定时任务「%s」失败：%s", name, reason)
-		}
-	}
-	return truncateRunes(line, maxAlertSummaryRunes)
-}
-
-func (t scheduledTexts) cmdOpenDesc(total, enabled, unseen int) string {
-	if total == 0 {
-		return t.cmdOpenDescEmpty
-	}
-	if t.english {
-		if unseen > 0 {
-			return fmt.Sprintf("%d tasks (%d enabled, %d failed)", total, enabled, unseen)
-		}
-		return fmt.Sprintf("%d tasks (%d enabled)", total, enabled)
-	}
-	if unseen > 0 {
-		return fmt.Sprintf("共 %d 条（%d 启用，%d 未看失败）", total, enabled, unseen)
-	}
-	return fmt.Sprintf("共 %d 条（%d 启用）", total, enabled)
-}
-
 func buildCommandDecls(locale string, tasks []Task) []pluginapi.CommandDecl {
 	t := textsForLocale(locale)
 	enabled, unseen := 0, 0
@@ -184,11 +70,7 @@ func buildAlertDocument(locale string, tasks []Task) uischema.Document {
 	first := unseen[0]
 	summary := t.formatFailureLine(first)
 	if extra := len(unseen) - 1; extra > 0 {
-		if t.english {
-			summary = truncateRunes(fmt.Sprintf("%s (+%d more)", summary, extra), maxAlertSummaryRunes)
-		} else {
-			summary = truncateRunes(fmt.Sprintf("%s（另有 %d 条失败）", summary, extra), maxAlertSummaryRunes)
-		}
+		summary = t.formatExtraFailures(summary, extra)
 	}
 	return uischema.Document{
 		SchemaVersion: uischema.SchemaVersion,

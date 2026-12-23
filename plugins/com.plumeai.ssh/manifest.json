@@ -1,7 +1,7 @@
 {
   "manifestVersion": 2,
   "id": "com.plumeai.ssh",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "displayName": "SSH 运维台",
   "description": "加密 SSH 主机库、原生流式终端、SFTP 文件传输、资源监控与强制人工审批运维助手。",
   "category": "workspace",
@@ -197,6 +197,11 @@
       "presentation": "tsx",
       "entry": "ui/ApprovalCard.tsx",
       "title": "SSH 命令审批",
+      "locales": {
+        "en": {
+          "title": "SSH Command Approval"
+        }
+      },
       "tools": [
         "ssh_run"
       ]
@@ -279,13 +284,13 @@
     },
     {
       "path": "ui/i18n.ts",
-      "sha256": "5b21dbaf0b83b311ca89dd7037e918ec0e89591b81372736e3eb1e72180c8a76",
-      "size": 16790
+      "sha256": "8aa58813609cc34104bafb86639a5129a988d0c22749f4700a005e1b7fb2549b",
+      "size": 16912
     },
     {
       "path": "ui/theme.ts",
-      "sha256": "fcc121be64c5d4f6d7866f1ca9e8853d6169ee64621e461befb674508a6e9fa4",
-      "size": 6840
+      "sha256": "0f0b73935eca02059ed82a2677d848eb9c241e5efbeaec2216bde1cdf1a65b08",
+      "size": 6922
     }
   ]
 }

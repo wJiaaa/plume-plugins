@@ -1,37 +1,44 @@
 {
   "manifestVersion": 2,
   "id": "com.plumeai.daily-quote",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "displayName": "每日一句",
   "description": "在新对话欢迎页、右侧灵感面板与设置页展示原生每日语录（mygo-tsx 试点），支持键盘切句、收藏夹与自定义语录。",
+  "category": "appearance",
+  "icon": "sparkles",
   "api": {
     "major": 2,
-    "minMinor": 1,
-    "maxMinor": 1
+    "minMinor": 8,
+    "maxMinor": 10
   },
   "runtime": "native-bin",
   "artifacts": {
     "darwin-arm64": {
       "path": "bin/darwin-arm64/plugin",
-      "sha256": "6bd2051f6476184e405708aeff0021e7bd777444de13178444cf722fc2deb975",
-      "size": 3330962
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "size": 1
     }
   },
   "uiAssets": [
     {
       "path": "ui/QuoteCard.tsx",
-      "sha256": "31e65d0ca2304843294df53c7e06bd02ceec946d283f676af6007f89fbcf1f9b",
-      "size": 5181
+      "sha256": "6183b63324a74538b3a4ed2ece2613c4d1edd084e162d613b324c41527599458",
+      "size": 5488
     },
     {
       "path": "ui/QuotePanel.tsx",
-      "sha256": "af6ff024b6449995d5dd02c5d9e8e008fc7ea15204d8aede1c17c75e6569a83e",
-      "size": 7206
+      "sha256": "8f23f067f844cabba4b1b370bbc2ab8b2ac96d8ec7f31198300c6237afb1a86b",
+      "size": 7975
     },
     {
       "path": "ui/Settings.tsx",
-      "sha256": "2a06bd532d4f4256c721681421aa1be14981780fd968bff35428f982dc8ab400",
-      "size": 7065
+      "sha256": "c513855817444bf66b01fbccc2a38dea19177dcee84ed66022d9b65dfcf191a8",
+      "size": 7168
+    },
+    {
+      "path": "ui/i18n.ts",
+      "sha256": "886b0f5e67b9ba51b6c7af1608fd40639142810e77eab4c53c355a8d9ab98b33",
+      "size": 6457
     }
   ],
   "capabilities": [
@@ -42,6 +49,10 @@
     {
       "name": "settings.write",
       "reason": "保存每日一句偏好设置与收藏夹"
+    },
+    {
+      "name": "clipboard.write",
+      "reason": "一键复制当前语录或收藏语录到系统剪贴板"
     },
     {
       "name": "ui.publish",
@@ -58,7 +69,12 @@
       "id": "daily-quote",
       "title": "每日一句",
       "icon": "sparkles",
-      "order": 60
+      "order": 60,
+      "locales": {
+        "en": {
+          "title": "Daily Quote"
+        }
+      }
     },
     {
       "kind": "panel",
@@ -67,7 +83,12 @@
       "icon": "sparkles",
       "presentation": "tsx",
       "entry": "ui/QuotePanel.tsx",
-      "order": 60
+      "order": 60,
+      "locales": {
+        "en": {
+          "title": "Daily Quote"
+        }
+      }
     },
     {
       "kind": "settings",
@@ -75,7 +96,12 @@
       "title": "每日一句",
       "icon": "sparkles",
       "presentation": "tsx",
-      "entry": "ui/Settings.tsx"
+      "entry": "ui/Settings.tsx",
+      "locales": {
+        "en": {
+          "title": "Daily Quote"
+        }
+      }
     }
   ],
   "activation": {

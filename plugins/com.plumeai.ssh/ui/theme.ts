@@ -1,3 +1,5 @@
+import { TERMINAL_THEME_LABELS_ZH } from "./i18n"
+
 export interface ThemeTokens {
   dark: boolean
   bg: string
@@ -108,7 +110,7 @@ export const DEFAULT_TERMINAL_THEME_ID = "termius"
 export const TERMINAL_THEME_PRESETS: TerminalColorScheme[] = [
   {
     id: "termius",
-    labelZh: "Termius 深绿",
+    labelZh: TERMINAL_THEME_LABELS_ZH.termius,
     labelEn: "Termius Green",
     theme: {
       background: "#141729",
@@ -124,7 +126,7 @@ export const TERMINAL_THEME_PRESETS: TerminalColorScheme[] = [
   },
   {
     id: "auto",
-    labelZh: "跟随 Plume",
+    labelZh: TERMINAL_THEME_LABELS_ZH.auto,
     labelEn: "Follow Plume",
     theme: null,
   },

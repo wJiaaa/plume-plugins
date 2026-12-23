@@ -6,7 +6,8 @@ import {
   PlumeCard, PlumeBadge, PlumeButton, PlumeSegmented, PlumeSegmentedBar,
   PlumeHost, useSignal,
 } from "mygo/go"
-import { QuoteCard, type QuoteState } from "./QuoteCard"
+import { QuoteCard } from "./QuoteCard"
+import { copyForLocale, type QuoteState } from "./i18n"
 
 const emptyState: QuoteState = {
   enabled: true,
@@ -14,7 +15,7 @@ const emptyState: QuoteState = {
   customQuotes: [],
   customQuotesText: "",
   favorites: [],
-  text: "正在加载今日语录...",
+  text: "",
   dayKey: "",
   index: 0,
   total: 0,
@@ -29,7 +30,9 @@ const sourceByIdx = ["builtin", "custom", "mixed"] as const
 // 每日一句原生 TSX 设置页（presentation: "tsx"，直接嵌入 Plume「设置 › 扩展」）。
 export default function Settings() {
   const [isDark] = useSignal<boolean>("darkMode")
+  const [locale] = useSignal<string>("locale")
   const [state, setState] = createSignal<QuoteState>(emptyState)
+  const [loaded, setLoaded] = createSignal(false)
   const [busy, setBusy] = createSignal(false)
   const [enabledDraft, setEnabledDraft] = createSignal(true)
   const [sourceDraft, setSourceDraft] = createSignal("builtin")
@@ -37,6 +40,8 @@ export default function Settings() {
   const [customDraft, setCustomDraft] = createSignal("")
   const [errMsg, setErrMsg] = createSignal("")
   const [savedTip, setSavedTip] = createSignal("")
+
+  const copy = createMemo(() => copyForLocale(locale() || state().locale))
 
   const syncDraft = (next: QuoteState) => {
     const src = next.source || "builtin"
@@ -56,6 +61,7 @@ export default function Settings() {
       const next = (await PlumeHost.rpc(method, args)) as QuoteState
       if (next && typeof next.text === "string") {
         setState(next)
+        setLoaded(true)
         if (updateDraft) {
           syncDraft(next)
         }
@@ -86,9 +92,18 @@ export default function Settings() {
 
   const sourceDesc = () => {
     const s = sourceDraft()
-    if (s === "custom") return "优先展示下方自定义语录（为空时自动回退内置）"
-    if (s === "mixed") return "合并自定义语录与内置精选语录共同轮换"
-    return "仅展示插件内置双语精选语录"
+    const c = copy()
+    if (s === "custom") return c.sourceDescCustom
+    if (s === "mixed") return c.sourceDescMixed
+    return c.sourceDescBuiltin
+  }
+
+  const sourceBadge = () => {
+    const s = sourceDraft()
+    const c = copy()
+    if (s === "custom") return c.sourceCustom
+    if (s === "mixed") return c.sourceMixed
+    return c.sourceBuiltin
   }
 
   const saveSettings = () => {
@@ -100,7 +115,7 @@ export default function Settings() {
         customQuotesText: customDraft(),
       },
       true,
-      "每日一句设置已保存",
+      copy().noticeSaved,
     )
   }
 
@@ -111,12 +126,18 @@ export default function Settings() {
         state={state}
         isDark={isDark}
         busy={busy}
+        loaded={loaded}
         compact
         onNext={() => { void runRPC("quote.next") }}
-        onReset={() => { void runRPC("quote.reset", {}, false, "已恢复今日语录") }}
+        onReset={() => { void runRPC("quote.reset", {}, false, copy().noticeReset) }}
         onToggleFav={() => {
           const wasFav = state().isFavorite
-          void runRPC("quote.toggleFavorite", { text: state().text }, false, wasFav ? "已移出收藏夹" : "已加入收藏夹")
+          void runRPC(
+            "quote.toggleFavorite",
+            { text: state().text },
+            false,
+            wasFav ? copy().noticeFavRemoved : copy().noticeFavAdded,
+          )
         }}
       />
 
@@ -124,9 +145,9 @@ export default function Settings() {
       <PlumeCard variant="elevated" padX={16} padY={16} gap={14} style={{ width: "fill" }}>
         <Row style={{ width: "fill", align: "center", gap: 10 }}>
           <Column style={{ grow: 1, gap: 2 }}>
-            <Text style={{ fontSize: 13.5, fontWeight: "semibold" }}>在新对话欢迎页展示每日一句</Text>
+            <Text style={{ fontSize: 13.5, fontWeight: "semibold" }}>{() => copy().welcomeToggleTitle}</Text>
             <Text style={{ fontSize: 11.5, color: "textMuted" }}>
-              关闭后欢迎页问候下方保持空白，右侧面板仍可随时打开查看
+              {() => copy().welcomeToggleDesc}
             </Text>
           </Column>
           <Switch checked={enabledDraft} onChange={(v) => setEnabledDraft(v)} />
@@ -134,16 +155,16 @@ export default function Settings() {
 
         <Column style={{ width: "fill", gap: 8 }}>
           <Row style={{ width: "fill", align: "center", gap: 8 }}>
-            <Text style={{ fontSize: 13.5, fontWeight: "semibold" }}>语录来源</Text>
+            <Text style={{ fontSize: 13.5, fontWeight: "semibold" }}>{() => copy().sourceTitle}</Text>
             <Spacer />
             <PlumeBadge
-              text={() => (sourceDraft() === "custom" ? "仅自定义" : sourceDraft() === "mixed" ? "混合轮换" : "内置精选")}
+              text={sourceBadge}
               tone="info"
               dot
             />
           </Row>
           <PlumeSegmented
-            labels="内置精选,仅自定义,混合轮换"
+            labels={() => copy().sourceLabels}
             selected={sourceIdx}
             fillWidth
             onChange={(idx: number) => {
@@ -151,15 +172,15 @@ export default function Settings() {
               setSourceDraft(chosen)
             }}
           />
-          <Text style={{ fontSize: 11.5, color: "textMuted" }}>{sourceDesc()}</Text>
+          <Text style={{ fontSize: 11.5, color: "textMuted" }}>{() => sourceDesc()}</Text>
         </Column>
 
         <Column style={{ width: "fill", gap: 8 }}>
           <Row style={{ width: "fill", align: "center", gap: 8 }}>
-            <Text style={{ fontSize: 13.5, fontWeight: "semibold" }}>自定义语录（每行一条）</Text>
+            <Text style={{ fontSize: 13.5, fontWeight: "semibold" }}>{() => copy().customTitle}</Text>
             <Spacer />
             <Text style={{ fontSize: 11, color: "textMuted" }}>
-              {lineCount()} / 100 条 · {charCount()} / 2048 字
+              {() => copy().customStats(lineCount(), charCount())}
             </Text>
           </Row>
 
@@ -173,7 +194,7 @@ export default function Settings() {
           <TextInput
             value={customDraft}
             multiline
-            placeholder="每行输入一条你喜欢的句子，例如：&#10;写好每一行克制而清晰的代码。&#10;慢慢来，反而比较快。"
+            placeholder={copy().customPlaceholder}
             label="Custom quotes editor"
             style={{ width: "fill", height: 112 }}
           />
@@ -189,11 +210,11 @@ export default function Settings() {
 
         <Row style={{ width: "fill", align: "center", gap: 8 }}>
           <Text style={{ fontSize: 11, color: "textMuted" }}>
-            原生 TSX 渲染（presentation: tsx · 零 WebView）
+            {() => copy().nativeHint}
           </Text>
           <Spacer />
           <PlumeButton
-            text={() => (busy() ? "保存中..." : "保存设置")}
+            text={() => (busy() ? copy().savingBtn : copy().saveBtn)}
             tone="primary"
             size="md"
             pill

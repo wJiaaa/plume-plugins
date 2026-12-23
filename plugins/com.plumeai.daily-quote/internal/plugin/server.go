@@ -21,7 +21,7 @@ const (
 	// PluginID 是每日一句外部插件的反向域名唯一标识。
 	PluginID = "com.plumeai.daily-quote"
 	// PluginVersion 是本次 mygo-tsx 试点版的语义版本。
-	PluginVersion = "0.2.0"
+	PluginVersion = "0.2.1"
 
 	// WelcomeLineID 是 manifest.json 中声明的 welcome_line 槽位 ID。
 	WelcomeLineID = "daily-quote"
@@ -75,7 +75,7 @@ func New(opts Options) (*Plugin, error) {
 	srv := pluginsdk.New(pluginapi.Identity{
 		ID:      PluginID,
 		Version: PluginVersion,
-		API:     pluginapi.VersionRange{Major: 2, MinMinor: 1, MaxMinor: 1},
+		API:     pluginapi.VersionRange{Major: 2, MinMinor: 8, MaxMinor: 10},
 	})
 	if err := srv.OnUIMount(p.handleUIMount); err != nil {
 		return nil, err

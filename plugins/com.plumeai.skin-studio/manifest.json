@@ -1,13 +1,13 @@
 {
   "manifestVersion": 2,
   "id": "com.plumeai.skin-studio",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "displayName": "换肤工坊",
   "description": "Plume 原生换肤与背景工坊：内置 12 套精选配色预设、GPU 实时窗口预览卡片、即时搜索与连续壁纸浓度滑杆、CSS/OKLCH 导入与 AI 协同设计，以及侧栏 120ms 双色快捷浮层。",
   "api": {
     "major": 2,
-    "minMinor": 5,
-    "maxMinor": 5
+    "minMinor": 8,
+    "maxMinor": 10
   },
   "runtime": "native-bin",
   "artifacts": {
@@ -81,7 +81,12 @@
       "title": "换肤工坊",
       "icon": "palette",
       "modalSlotId": "studio",
-      "order": 10
+      "order": 10,
+      "locales": {
+        "en": {
+          "title": "Skin Studio"
+        }
+      }
     },
     {
       "kind": "modal",
@@ -90,7 +95,33 @@
       "icon": "palette",
       "presentation": "tsx",
       "entry": "ui/StudioModal.tsx",
-      "order": 10
+      "order": 10,
+      "locales": {
+        "en": {
+          "title": "Skin Studio"
+        }
+      }
+    },
+    {
+      "kind": "tool_line",
+      "id": "skin-studio-theme-tool-line",
+      "title": "主题皮肤",
+      "tools": [
+        "skin_studio_theme"
+      ],
+      "toolLine": {
+        "tool": "skin_studio_theme",
+        "verb": "Update skin",
+        "verbByLang": {
+          "zh": "更新配色皮肤"
+        },
+        "targetExpr": "args.name || args.id || args.action"
+      },
+      "locales": {
+        "en": {
+          "title": "Skin Theme"
+        }
+      }
     }
   ],
   "tools": [
