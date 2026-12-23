@@ -20,8 +20,8 @@
   "uiAssets": [
     {
       "path": "ui/BackdropSection.tsx",
-      "sha256": "fa879ed6692374e6aa31880e8a96a2824b9df5f0a575edc2beddd87e03303deb",
-      "size": 6952
+      "sha256": "dac2fb68fce6d717fe355ab390cb3a8fdd0fa39d4f9f08d19ee9cc05362ac63c",
+      "size": 8691
     },
     {
       "path": "ui/SkinCard.tsx",
@@ -40,8 +40,8 @@
     },
     {
       "path": "ui/i18n.ts",
-      "sha256": "852de2ce1d602b033212bf69c46907afca31f2f52b61c8edee1bc490dc5066cd",
-      "size": 6420
+      "sha256": "cb7db72a53334b4904905cbf5a75677c4d34594d5ced46e364b42d69af2f795e",
+      "size": 6532
     }
   ],
   "capabilities": [

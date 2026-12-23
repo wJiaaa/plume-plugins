@@ -81,6 +81,7 @@ export interface StudioCopy {
   backdropSection: string
   backdropUpload: string
   backdropDropHint: string
+  backdropPreview: string
   backdropClear: string
   backdropFit: string
   backdropFitLabels: string
@@ -124,6 +125,7 @@ const zhCopy: StudioCopy = {
   backdropSection: "首页背景与质感",
   backdropUpload: "选择背景图",
   backdropDropHint: "拖放 PNG / JPG / WebP 图片到此处设置全局背景",
+  backdropPreview: "预览背景原图",
   backdropClear: "清除背景",
   backdropFit: "铺放方式",
   backdropFitLabels: "铺满,平铺",
@@ -175,6 +177,7 @@ const enCopy: StudioCopy = {
   backdropSection: "Backdrop & Texture",
   backdropUpload: "Choose image",
   backdropDropHint: "Drop a PNG / JPG / WebP image here to set the global backdrop",
+  backdropPreview: "Preview backdrop image",
   backdropClear: "Clear",
   backdropFit: "Fit",
   backdropFitLabels: "Cover,Tile",

@@ -77,8 +77,8 @@
   "uiAssets": [
     {
       "path": "ui/GalleryAlbum.tsx",
-      "sha256": "83e390ef5565b56642f4d2e58c1cf6ec7697055daad5c97c4d91485cc3ee8042",
-      "size": 20236
+      "sha256": "c57c28980d9c108f8c4790f9311bcf311b07f8638eb7cb8c4de1b0459c390102",
+      "size": 19356
     },
     {
       "path": "ui/GalleryDetail.tsx",
@@ -87,18 +87,13 @@
     },
     {
       "path": "ui/GalleryEditBar.tsx",
-      "sha256": "200acf043f045bdd844b17e72d722f76d6a59023fdd8f4a49e3675e9236f3f15",
-      "size": 5519
+      "sha256": "290f12e922a6fb8b7773442232a8d63362a6085ea4f738c92d5aaa6b07212889",
+      "size": 4896
     },
     {
       "path": "ui/GalleryFactsSection.tsx",
       "sha256": "6d28de80ee6c9812334c9d7aa51625d531c40a19503280bdc90443befcda8f6e",
       "size": 11235
-    },
-    {
-      "path": "ui/GalleryLightbox.tsx",
-      "sha256": "0ae26776ec2266671561ec2093ea0ad9d5c3708e83904282476f9629838ea17d",
-      "size": 18448
     },
     {
       "path": "ui/GalleryLineage.tsx",
@@ -107,33 +102,28 @@
     },
     {
       "path": "ui/GalleryPage.tsx",
-      "sha256": "4c7f05a195daded52f005f6db46ba09285a39d6c4dcc25a20b1a433dc03cb164",
-      "size": 20598
-    },
-    {
-      "path": "ui/LightboxGlassButton.tsx",
-      "sha256": "29e7cdd558ab220037be051e20f51774b2dd90ad9581f6169b7d1db382727f6d",
-      "size": 4447
+      "sha256": "e624f5f01a6769cc1207447f11b8d197b98045285ed9e40eea0f06990455eeed",
+      "size": 22603
     },
     {
       "path": "ui/i18n.ts",
-      "sha256": "9f79bc388309110911781f0ca0b7f56a5465f82406e29809295175b1e7a3d564",
-      "size": 10662
+      "sha256": "e40409579627d2daca42e2ef97caa66f9f2ce01bfe29f0a8e19e95d721e9cf10",
+      "size": 9914
     },
     {
       "path": "ui/layout.ts",
-      "sha256": "8b0286612ece0de07f64d71877460c219930c3729314687d133cb74c67cd69e3",
-      "size": 11754
+      "sha256": "d5e57028fb36b920e292fed8c36bb4d50945080ae712af0f771f3583033edccb",
+      "size": 11254
     },
     {
       "path": "ui/rpc.ts",
-      "sha256": "d52be50ae470f6f94ebf7a399fad5a5acc29541bf85da7652d1ac66bf9df4e55",
-      "size": 9982
+      "sha256": "d089edc3b5facd48335e136cf94ad59a1cca6cecae8166a9c0117f613b4bbe99",
+      "size": 8871
     },
     {
       "path": "ui/theme.ts",
-      "sha256": "8f2c4421cf0c9de1f37d7b8fc5465596dec205a292c5daf2419b6f776e704946",
-      "size": 2682
+      "sha256": "d870c89e2899e7ad762d321401dc31c4bb08bd652eae8e7cd4366353b56d5be8",
+      "size": 2438
     },
     {
       "path": "ui/types.ts",

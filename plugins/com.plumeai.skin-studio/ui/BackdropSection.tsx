@@ -1,4 +1,4 @@
-import { Column, Row, Text, Spacer, Show, createSignal } from "mygo/ui"
+import { Box, Column, Row, Text, Spacer, Show, createSignal } from "mygo/ui"
 import {
   PlumeCard,
   PlumeButton,
@@ -8,6 +8,7 @@ import {
   PlumeSlider,
   PlumeImageRef,
   PlumeFileDrop,
+  PlumeLightbox,
 } from "mygo/go"
 import type { StudioBackdropState, StudioCopy } from "./i18n"
 
@@ -26,6 +27,34 @@ export function BackdropSection(props: {
   onToggleGrain: (enabled: boolean) => void
 }) {
   const [sliderDraft, setSliderDraft] = createSignal<number | null>(null)
+  const [previewOpen, setPreviewOpen] = createSignal(false)
+  const [previewOwning, setPreviewOwning] = createSignal(false)
+  const [previewOrigin, setPreviewOrigin] = createSignal("")
+  let thumbEl: any = null
+
+  const readThumbOrigin = () => {
+    const b = thumbEl?.bounds?.()
+    return b && b.width > 0 && b.height > 0 ? JSON.stringify(b) : ""
+  }
+
+  const previewItemsJSON = () => {
+    const ref = (props.backdrop()?.imageRef || "").trim()
+    if (!ref) return "[]"
+    return JSON.stringify([{ imageRef: ref, title: props.copy().backdropSection }])
+  }
+
+  const openPreview = () => {
+    const ref = (props.backdrop()?.imageRef || "").trim()
+    if (!ref) return
+    setPreviewOrigin(readThumbOrigin())
+    setPreviewOwning(true)
+    setPreviewOpen(true)
+  }
+
+  const closePreview = () => {
+    setPreviewOrigin(readThumbOrigin())
+    setPreviewOpen(false)
+  }
 
   const effectiveOpacityPct = () => {
     const draft = sliderDraft()
@@ -54,14 +83,30 @@ export function BackdropSection(props: {
         </Text>
 
         <Show when={Boolean(props.backdrop()?.imageRef)}>
-          <PlumeImageRef
-            key="studio-bg-thumb"
-            imageRef={() => props.backdrop()?.imageRef || ""}
-            width={40}
-            height={26}
-            fit="cover"
-            fallbackIcon="file-image"
-          />
+          <Box
+            key="studio-bg-thumb-wrap"
+            ref={(el: any) => {
+              thumbEl = el
+            }}
+            label={() => props.copy().backdropPreview}
+            tooltip={() => props.copy().backdropPreview}
+            onClick={openPreview}
+            style={{
+              cursor: () => props.cursor(),
+              radius: 6,
+              overflow: "clip",
+              opacity: () => (previewOwning() ? 0 : 1),
+            }}
+          >
+            <PlumeImageRef
+              key="studio-bg-thumb"
+              imageRef={() => props.backdrop()?.imageRef || ""}
+              width={40}
+              height={26}
+              fit="cover"
+              fallbackIcon="file-image"
+            />
+          </Box>
         </Show>
 
         <PlumeFileDrop
@@ -189,6 +234,17 @@ export function BackdropSection(props: {
           </Row>
         </Column>
       </Show>
+
+      <PlumeLightbox
+        key="studio-bg-lightbox"
+        open={() => previewOpen() && Boolean(props.backdrop()?.imageRef)}
+        index={0}
+        items={previewItemsJSON}
+        originRect={previewOrigin}
+        originRadius={6}
+        onClose={closePreview}
+        onCloseComplete={() => setPreviewOwning(false)}
+      />
     </PlumeCard>
   )
 }

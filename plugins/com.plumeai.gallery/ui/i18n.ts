@@ -74,14 +74,6 @@ export interface GalleryCopy {
   statusAttached: string
   statusSaved: string
   statusDeleted: string
-  lightboxClose: string
-  lightboxZoomOut: string
-  lightboxZoomIn: string
-  lightboxZoomReset: string
-  lightboxZoomFit: string
-  lightboxCopy: string
-  lightboxSaveAs: string
-  lightboxAnnotate: string
   loading: string
   formatDayHeading: (day: Date, now: Date) => string
   formatWhen: (unixSec: number) => string
@@ -203,14 +195,6 @@ const zhCopy: GalleryCopy = {
   statusAttached: "已附加到对话输入框",
   statusSaved: "已保存图片",
   statusDeleted: "已从画廊移除",
-  lightboxClose: "关闭预览",
-  lightboxZoomOut: "缩小",
-  lightboxZoomIn: "放大",
-  lightboxZoomReset: "恢复适应窗口",
-  lightboxZoomFit: "适应窗口",
-  lightboxCopy: "复制图片",
-  lightboxSaveAs: "另存为…",
-  lightboxAnnotate: "在图上标注",
   loading: "正在加载…",
   formatDayHeading: makeDayHeadingFormatter(true, "今天", "昨天"),
   formatWhen: (unixSec) => {
@@ -297,14 +281,6 @@ const enCopy: GalleryCopy = {
   statusAttached: "Attached to conversation draft",
   statusSaved: "Image saved",
   statusDeleted: "Removed from gallery",
-  lightboxClose: "Close preview",
-  lightboxZoomOut: "Zoom out",
-  lightboxZoomIn: "Zoom in",
-  lightboxZoomReset: "Reset zoom",
-  lightboxZoomFit: "Fit to window",
-  lightboxCopy: "Copy image",
-  lightboxSaveAs: "Save as…",
-  lightboxAnnotate: "Annotate the picture",
   loading: "Loading…",
   formatDayHeading: makeDayHeadingFormatter(false, "Today", "Yesterday"),
   formatWhen: (unixSec) => {

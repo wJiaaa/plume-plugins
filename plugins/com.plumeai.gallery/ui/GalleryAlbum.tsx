@@ -1,12 +1,10 @@
 import {
   Box,
-  Canvas,
   Column,
   For,
   Row,
   Show,
   Text,
-  createPath,
   createSignal,
 } from "mygo/ui"
 import {
@@ -32,25 +30,6 @@ import {
 } from "./layout"
 import { inkTint, withAlpha, type ThemeTokens } from "./theme"
 import type { GalleryCategory, GalleryItem, SessionOption } from "./types"
-
-function drawLayersWhiteIcon(p: any, r: { x: number; y: number; width: number; height: number }) {
-  const cx = r.x + r.width / 2
-  const w = r.width
-  const h = r.height
-  const col = "rgba(255,255,255,0.96)"
-
-  const top = createPath().cap("round").join("round")
-  top.moveTo(cx, r.y + 1).lineTo(r.x + w - 1, r.y + 3.8).lineTo(cx, r.y + 6.6).lineTo(r.x + 1, r.y + 3.8).close()
-  p.strokePath(top, 1.15, col)
-
-  const mid = createPath().cap("round").join("round")
-  mid.moveTo(r.x + 1.2, r.y + 6.2).lineTo(cx, r.y + 8.8).lineTo(r.x + w - 1.2, r.y + 6.2)
-  p.strokePath(mid, 1.15, col)
-
-  const bot = createPath().cap("round").join("round")
-  bot.moveTo(r.x + 1.2, r.y + 8.5).lineTo(cx, r.y + h - 0.8).lineTo(r.x + w - 1.2, r.y + 8.5)
-  p.strokePath(bot, 1.15, col)
-}
 
 function GalleryTile(props: {
   item: GalleryItem
@@ -143,11 +122,7 @@ function GalleryTile(props: {
               radius: () => props.theme().radiusCard,
             }}
           >
-            <Canvas
-              passThrough
-              style={{ width: 11, height: 11, noShrink: true }}
-              onDraw={drawLayersWhiteIcon}
-            />
+            <PlumeIcon name="layers" size={11} color="rgba(255,255,255,0.96)" />
             <Text
               style={{
                 fontSize: 11.5,

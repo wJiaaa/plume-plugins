@@ -1,8 +1,7 @@
 import { Box, Show, createMemo, createSignal, onCleanup } from "mygo/ui"
-import { PlumeConfirmDialog, PlumeHost, PlumeImageFlight, onEvent, useSignal } from "mygo/go"
+import { PlumeConfirmDialog, PlumeHost, PlumeImageFlight, PlumeLightbox, onEvent, useSignal } from "mygo/go"
 import { GalleryAlbum } from "./GalleryAlbum"
 import { GalleryDetail } from "./GalleryDetail"
-import { GalleryLightbox } from "./GalleryLightbox"
 import { copyForLocale } from "./i18n"
 import {
   GALLERY_GRID_GAP,
@@ -23,13 +22,13 @@ import {
   justifyRows,
   lookupGalleryItem,
   matchesGalleryFilter,
+  rectToJSON,
   type DaySection,
   type FlightState,
 } from "./layout"
 import {
   computeDetailCloseFlight,
   computeDetailOpenFlight,
-  computeLightboxFlight,
   createGalleryMediaActions,
   fetchGalleryDetail,
   fetchGalleryList,
@@ -100,6 +99,10 @@ export default function GalleryPage() {
   const [detailVisitSeq, setDetailVisitSeq] = createSignal<number>(0)
   const [detailData, setDetailData] = createSignal<GalleryDetailResponse | null>(null)
   const [lightboxOpen, setLightboxOpen] = createSignal<boolean>(false)
+  const [lightboxOwningStage, setLightboxOwningStage] = createSignal<boolean>(false)
+  const [lightboxOriginRect, setLightboxOriginRect] = createSignal<string>("")
+  const [lightboxImmediateClose, setLightboxImmediateClose] = createSignal<boolean>(false)
+  const [lightboxCopiedItemId, setLightboxCopiedItemId] = createSignal<string>("")
   const [editDraft, setEditDraft] = createSignal<string>("")
   const [markedMediaRef, setMarkedMediaRef] = createSignal<string>("")
   const [editSubmitting, setEditSubmitting] = createSignal<boolean>(false)
@@ -112,12 +115,14 @@ export default function GalleryPage() {
   let filterGen = 0
   let detailGen = 0
   let flightSeq = 0
+  let lbCopyTimer: any = null
   let albumEl: any = null
   let detailStageEl: any = null
   const tileEls = new Map<string, any>()
 
   onCleanup(() => {
     disposed = true
+    if (lbCopyTimer) clearTimeout(lbCopyTimer)
     tileEls.clear()
   })
 
@@ -125,6 +130,13 @@ export default function GalleryPage() {
     const clean = (msg || "").trim()
     if (!clean) return
     ;(PlumeHost as any).notify?.(clean, tone)
+  }
+
+  const closeLightboxImmediate = () => {
+    setLightboxImmediateClose(true)
+    setLightboxOpen(false)
+    setLightboxOwningStage(false)
+    setLightboxCopiedItemId("")
   }
 
   const persistCache = (patch?: Partial<GalleryViewCache>) => {
@@ -268,7 +280,7 @@ export default function GalleryPage() {
       if (curOpen) {
         const refreshed = items.find((it) => it.id === curOpen) || findItemById(curOpen)
         if (!refreshed) {
-          setLightboxOpen(false)
+          closeLightboxImmediate()
           setOpenItemId("")
           setDetailData(null)
         } else {
@@ -334,7 +346,7 @@ export default function GalleryPage() {
 
   const closeDetailAnimated = () => {
     const cur = openItem()
-    setLightboxOpen(false)
+    closeLightboxImmediate()
     const fromRect = cur ? readDetailStageRect(cur) : { x: 0, y: 0, width: 0, height: 0 }
     setOpenItemId("")
     setDetailData(null)
@@ -355,42 +367,80 @@ export default function GalleryPage() {
     )
   }
 
+  const lightboxItems = createMemo<GalleryItem[]>(() => {
+    const cur = openItem()
+    if (!cur) return []
+    const list = visibleItems()
+    if (list.some((it) => it.id === cur.id)) return list
+    return [cur]
+  })
+
+  const lightboxIndex = createMemo(() => {
+    const cur = openItem()
+    if (!cur) return 0
+    const idx = lightboxItems().findIndex((it) => it.id === cur.id)
+    return idx >= 0 ? idx : 0
+  })
+
+  const lightboxItemsJSON = createMemo(() => {
+    const list = lightboxItems()
+    if (list.length === 0) return "[]"
+    return JSON.stringify(
+      list.map((it) => ({
+        mediaRef: it.mediaRef,
+        fallbackRef: it.thumbRef || it.mediaRef,
+        title: (it.userPrompt || it.prompt || it.id || "").trim(),
+      })),
+    )
+  })
+
   const openLightboxFromStage = () => {
     const cur = openItem()
     if (!cur) return
+    setLightboxOriginRect(rectToJSON(readDetailStageRect(cur)))
+    setLightboxImmediateClose(false)
+    setLightboxOwningStage(true)
     setLightboxOpen(true)
-    setFlight(
-      computeLightboxFlight({
-        mode: "open",
-        item: cur,
-        fromRect: readDetailStageRect(cur),
-        origin: surfaceOriginRect(),
-        albumEl,
-        theme: th(),
-        reducedMotion: reducedMotion(),
-        seq: ++flightSeq,
-      }),
-    )
   }
 
-  const closeLightboxAnimated = (fromRect: RectBox) => {
+  const closeLightboxAnimated = () => {
     const cur = openItem()
+    if (cur) setLightboxOriginRect(rectToJSON(readDetailStageRect(cur)))
+    setLightboxImmediateClose(false)
     setLightboxOpen(false)
-    setFlight(
-      cur
-        ? computeLightboxFlight({
-            mode: "close",
-            item: cur,
-            fromRect,
-            toRect: readDetailStageRect(cur),
-            origin: surfaceOriginRect(),
-            albumEl,
-            theme: th(),
-            reducedMotion: reducedMotion(),
-            seq: ++flightSeq,
-          })
-        : IDLE_FLIGHT,
-    )
+  }
+
+  const handleLightboxIndexChange = (nextIdx: number) => {
+    const list = lightboxItems()
+    if (nextIdx < 0 || nextIdx >= list.length) return
+    const next = list[nextIdx]
+    if (!next || next.id === openItemId()) return
+    setLightboxCopiedItemId("")
+    openDetailSettled(next)
+  }
+
+  const handleLightboxCopy = async (idx: number) => {
+    const target = lightboxItems()[idx] || openItem()
+    if (!target) return
+    const ok = await mediaActions.copyImage(target)
+    if (!disposed && ok) {
+      setLightboxCopiedItemId(target.id)
+      if (lbCopyTimer) clearTimeout(lbCopyTimer)
+      lbCopyTimer = setTimeout(() => {
+        if (lightboxCopiedItemId() === target.id) setLightboxCopiedItemId("")
+      }, 1500)
+    }
+  }
+
+  const handleLightboxSaveAs = (idx: number) => {
+    const target = lightboxItems()[idx] || openItem()
+    if (target) void mediaActions.saveAs(target)
+  }
+
+  const handleLightboxAnnotate = (idx: number) => {
+    const target = lightboxItems()[idx] || openItem()
+    closeLightboxImmediate()
+    if (target) void runAnnotate(target)
   }
 
   const stepItem = (delta: number) => {
@@ -457,7 +507,7 @@ export default function GalleryPage() {
       setPendingDelete(null)
       if (res?.ok) {
         if (openItemId() === target.id) {
-          setLightboxOpen(false)
+          closeLightboxImmediate()
           setOpenItemId("")
           setDetailData(null)
           setEditDraft("")
@@ -548,7 +598,7 @@ export default function GalleryPage() {
           availWidth={availWidth}
           availHeight={availHeight}
           panelWidth={() => clampPanelWidth(panelWidth(), availWidth())}
-          hideStage={() => flight().hideDetailStage || lightboxOpen()}
+          hideStage={() => flight().hideDetailStage || lightboxOwningStage()}
           lightboxOpen={lightboxOpen}
           confirmDeleteOpen={() => Boolean(pendingDelete())}
           editDraft={editDraft}
@@ -578,27 +628,23 @@ export default function GalleryPage() {
         />
       </Show>
 
-      <Show when={() => lightboxOpen() && Boolean(openItem())}>
-        <GalleryLightbox
-          item={() => openItem()!}
-          shownList={visibleItems}
-          availWidth={availWidth}
-          availHeight={availHeight}
-          surfaceOrigin={surfaceOriginRect}
-          hideImage={() => flight().hideLightboxImg}
-          copy={copy}
-          theme={th}
-          onClose={closeLightboxAnimated}
-          onStep={stepItem}
-          onAnnotate={(it) => {
-            setLightboxOpen(false)
-            setFlight(IDLE_FLIGHT)
-            void runAnnotate(it)
-          }}
-          onCopy={mediaActions.copyImage}
-          onSaveAs={(it) => void mediaActions.saveAs(it)}
-        />
-      </Show>
+      <PlumeLightbox
+        key="gallery-lightbox"
+        open={() => lightboxOpen() && Boolean(openItem())}
+        index={lightboxIndex}
+        items={lightboxItemsJSON}
+        originRect={lightboxOriginRect}
+        originRadius={() => th().radiusCard}
+        fallbackMaxSide={GALLERY_TILE_THUMB}
+        immediateClose={lightboxImmediateClose}
+        copied={() => lightboxCopiedItemId() !== "" && lightboxCopiedItemId() === (openItem()?.id || "")}
+        onClose={closeLightboxAnimated}
+        onCloseComplete={() => setLightboxOwningStage(false)}
+        onIndexChange={handleLightboxIndexChange}
+        onAnnotate={handleLightboxAnnotate}
+        onCopy={(idx: number) => void handleLightboxCopy(idx)}
+        onSaveAs={handleLightboxSaveAs}
+      />
 
       <PlumeImageFlight
         key="gallery-shared-flight"

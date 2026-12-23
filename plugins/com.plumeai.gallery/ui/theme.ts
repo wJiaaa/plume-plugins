@@ -62,12 +62,6 @@ export const defaultTheme: ThemeTokens = {
   radiusXS: 4,
 }
 
-export const LB_BACKDROP = "rgba(12,12,14,0.92)"
-export const LB_GLASS_BG = "rgba(20,20,22,0.72)"
-export const LB_GLASS_BORDER = "rgba(255,255,255,0.14)"
-export const LB_GLASS_HOVER = "rgba(255,255,255,0.16)"
-export const LB_WHITE = "#ffffff"
-
 export function darkMixOf(th: ThemeTokens): number {
   if (typeof th.darkMix === "number" && Number.isFinite(th.darkMix)) {
     return Math.max(0, Math.min(1, th.darkMix))

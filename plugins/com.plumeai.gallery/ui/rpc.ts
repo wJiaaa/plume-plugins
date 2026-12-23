@@ -1,7 +1,6 @@
 import { PlumeHost } from "mygo/go"
 import {
   IDLE_FLIGHT,
-  estimateLightboxRectFor,
   estimateStageRectFor,
   fallbackFilename,
   isRectVisibleInViewport,
@@ -167,8 +166,7 @@ export function buildFlightState(opts: {
   zIndex: number
   hiddenTileId: string
   hideDetailStage: boolean
-  hideLightboxImg: boolean
-  closeMode: "" | "detail" | "lightbox"
+  closeMode: "" | "detail"
 }): FlightState {
   return {
     phase: opts.phase,
@@ -183,7 +181,6 @@ export function buildFlightState(opts: {
     zIndex: opts.zIndex,
     hiddenTileId: opts.hiddenTileId,
     hideDetailStage: opts.hideDetailStage,
-    hideLightboxImg: opts.hideLightboxImg,
     closeMode: opts.closeMode,
   }
 }
@@ -214,7 +211,6 @@ export function computeDetailOpenFlight(opts: {
     zIndex: 55,
     hiddenTileId: opts.item.id,
     hideDetailStage: true,
-    hideLightboxImg: false,
     closeMode: "",
   })
 }
@@ -246,40 +242,7 @@ export function computeDetailCloseFlight(opts: {
     zIndex: 55,
     hiddenTileId: opts.item.id,
     hideDetailStage: false,
-    hideLightboxImg: false,
     closeMode: "detail",
-  })
-}
-
-export function computeLightboxFlight(opts: {
-  mode: "open" | "close"
-  item: GalleryItem
-  fromRect: RectBox
-  toRect?: RectBox
-  origin: RectBox
-  albumEl: any
-  theme: ThemeTokens
-  reducedMotion: boolean
-  seq: number
-}): FlightState {
-  if (opts.reducedMotion) return IDLE_FLIGHT
-  const toRect = opts.toRect || estimateLightboxRectFor(opts.item, opts.origin)
-  if (!isValidRect(opts.fromRect) || !isValidRect(toRect)) return IDLE_FLIGHT
-  const isOpen = opts.mode === "open"
-  return buildFlightState({
-    phase: opts.mode,
-    flightKey: `lb-${opts.mode}-${opts.item.id}-${opts.seq}`,
-    item: opts.item,
-    from: opts.fromRect,
-    to: toRect,
-    clip: opts.albumEl?.bounds?.() || null,
-    fromRadius: isOpen ? opts.theme.radiusCard : 0,
-    toRadius: isOpen ? 0 : opts.theme.radiusCard,
-    zIndex: 75,
-    hiddenTileId: "",
-    hideDetailStage: true,
-    hideLightboxImg: isOpen,
-    closeMode: isOpen ? "" : "lightbox",
   })
 }
 

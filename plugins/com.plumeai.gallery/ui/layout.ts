@@ -297,8 +297,7 @@ export interface FlightState {
   zIndex: number
   hiddenTileId: string
   hideDetailStage: boolean
-  hideLightboxImg: boolean
-  closeMode: "" | "detail" | "lightbox"
+  closeMode: "" | "detail"
 }
 
 export const IDLE_FLIGHT: FlightState = {
@@ -314,7 +313,6 @@ export const IDLE_FLIGHT: FlightState = {
   zIndex: 50,
   hiddenTileId: "",
   hideDetailStage: false,
-  hideLightboxImg: false,
   closeMode: "",
 }
 
@@ -341,23 +339,6 @@ export function estimateStageRectFor(
   return {
     x: origin.x + (mainW - bw) / 2,
     y: origin.y + 44 + (stageH - bh) / 2,
-    width: bw,
-    height: bh,
-  }
-}
-
-export function estimateLightboxRectFor(item: GalleryItem, origin: RectBox): RectBox {
-  const avW = origin.width
-  const avH = origin.height
-  const [bw, bh] = containStageBox(
-    Math.max(120, avW - 48),
-    Math.max(120, avH - 48),
-    aspectOfItem(item.width, item.height, item.aspectRatio),
-    item.width,
-  )
-  return {
-    x: origin.x + (avW - bw) / 2,
-    y: origin.y + (avH - bh) / 2,
     width: bw,
     height: bh,
   }

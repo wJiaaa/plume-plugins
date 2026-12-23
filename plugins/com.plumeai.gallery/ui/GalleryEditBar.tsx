@@ -1,5 +1,5 @@
-import { Box, Canvas, Row, Show, createEffect } from "mygo/ui"
-import { PlumeIconButton, PlumeImageRef, PlumeTextField } from "mygo/go"
+import { Box, Row, Show } from "mygo/ui"
+import { PlumeIcon, PlumeIconButton, PlumeImageRef, PlumeTextField } from "mygo/go"
 import type { GalleryCopy } from "./i18n"
 import { LINEAGE_THUMB_PX } from "./layout"
 import type { ThemeTokens } from "./theme"
@@ -20,13 +20,6 @@ export function GalleryEditBar(props: {
   // Align with #19: allow empty text submission when an annotated markedMediaRef is attached.
   const canSend = () =>
     !props.submitting() && (props.draft().trim().length > 0 || props.markedMediaRef().trim().length > 0)
-
-  let unmarkCanvasEl: any = null
-  createEffect(() => {
-    props.theme()
-    props.markedMediaRef()
-    unmarkCanvasEl?.repaint?.()
-  })
 
   return (
     <Row
@@ -116,18 +109,7 @@ export function GalleryEditBar(props: {
               background: () => props.theme().ink,
             }}
           >
-            <Canvas
-              ref={(el: any) => {
-                unmarkCanvasEl = el
-              }}
-              passThrough
-              style={{ width: 10, height: 10 }}
-              onDraw={(p: any, r: { x: number; y: number; width: number; height: number }) => {
-                const col = props.theme().shell
-                p.line(r.x + 2, r.y + 2, r.x + r.width - 2, r.y + r.height - 2, 1.5, col)
-                p.line(r.x + r.width - 2, r.y + 2, r.x + 2, r.y + r.height - 2, 1.5, col)
-              }}
-            />
+            <PlumeIcon name="close" size={10} tone="inverse" />
           </Box>
         </Box>
       </Show>
