@@ -362,6 +362,30 @@
       "license": "MIT"
     },
     {
+      "id": "com.plumeai.gallery",
+      "kind": "plugin",
+      "source": "./plugins/com.plumeai.gallery",
+      "author": "Plume",
+      "category": "工具",
+      "keywords": [
+        "gallery",
+        "images",
+        "media",
+        "lineage",
+        "annotate",
+        "lightbox",
+        "screenshot",
+        "画廊",
+        "相册",
+        "图库",
+        "谱系",
+        "生图",
+        "批注"
+      ],
+      "homepage": "https://github.com/wJiaaa/plume-plugins/tree/main/plugins/com.plumeai.gallery",
+      "license": "MIT"
+    },
+    {
       "id": "arxiv",
       "kind": "connector",
       "source": "./connectors/arxiv"

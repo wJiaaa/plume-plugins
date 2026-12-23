@@ -1,0 +1,144 @@
+{
+  "manifestVersion": 2,
+  "id": "com.plumeai.gallery",
+  "version": "0.1.0",
+  "displayName": "画廊",
+  "description": "浏览全站生成的图片、批注图与截屏，支持按日排版、多词搜索、衍生谱系树、全屏缩放灯箱与原地批注改图。",
+  "category": "workspace",
+  "icon": "images",
+  "api": {
+    "major": 2,
+    "minMinor": 11,
+    "maxMinor": 11
+  },
+  "runtime": "native-bin",
+  "artifacts": {
+    "darwin-arm64": {
+      "path": "bin/darwin-arm64/plugin",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "size": 1
+    }
+  },
+  "activation": {
+    "mode": "onDemand"
+  },
+  "capabilities": [
+    {
+      "name": "media.rw",
+      "reason": "查询与管理受控共享作用域内的图片资产元数据与衍生血缘谱系"
+    },
+    {
+      "name": "sessions.read",
+      "reason": "补全图片来源会话标题与所属项目名称，并支持按来源会话筛选"
+    },
+    {
+      "name": "clipboard.write",
+      "reason": "将选中的图片复制到系统剪贴板"
+    },
+    {
+      "name": "files.export",
+      "reason": "经用户手势确认后将图片另存为或在系统文件管理器中定位"
+    },
+    {
+      "name": "store.read",
+      "reason": "读取持久化的画廊右侧详情栏宽度偏好"
+    },
+    {
+      "name": "store.write",
+      "reason": "持久化保存画廊右侧详情栏宽度偏好"
+    },
+    {
+      "name": "ui.publish",
+      "reason": "在删除资产或状态更新后向已挂载的画廊原生界面推送刷新事件"
+    },
+    {
+      "name": "ui.host_action",
+      "reason": "跳转到图片来源会话、将图片附加到输入框或基于当前图片发起改图"
+    }
+  ],
+  "uiSlots": [
+    {
+      "kind": "page",
+      "id": "gallery",
+      "presentation": "tsx",
+      "entry": "ui/GalleryPage.tsx",
+      "title": "画廊",
+      "description": "浏览全站图片、衍生谱系与二次编辑",
+      "icon": "images",
+      "locales": {
+        "en": {
+          "title": "Gallery",
+          "description": "Browse images, lineage trees, and quick edits"
+        }
+      },
+      "order": 25
+    }
+  ],
+  "uiAssets": [
+    {
+      "path": "ui/GalleryAlbum.tsx",
+      "sha256": "07a41728870637b781685d18d7bd7f6bfcd33310494ae64d6d4716042c72900e",
+      "size": 20037
+    },
+    {
+      "path": "ui/GalleryDetail.tsx",
+      "sha256": "c4b0090d1fdacd0cdf904672951f14a92f3c7d318184aa0814ef58eff816d6b1",
+      "size": 17568
+    },
+    {
+      "path": "ui/GalleryEditBar.tsx",
+      "sha256": "200acf043f045bdd844b17e72d722f76d6a59023fdd8f4a49e3675e9236f3f15",
+      "size": 5519
+    },
+    {
+      "path": "ui/GalleryFactsSection.tsx",
+      "sha256": "869ba183d7494e7fca1ea5245764e10ac87a0770358e68e5fc883a3134021823",
+      "size": 11173
+    },
+    {
+      "path": "ui/GalleryLightbox.tsx",
+      "sha256": "0ae26776ec2266671561ec2093ea0ad9d5c3708e83904282476f9629838ea17d",
+      "size": 18448
+    },
+    {
+      "path": "ui/GalleryLineage.tsx",
+      "sha256": "5143563873823ea2aaf52ab78c88f09c6e812d2124aa82804adf0079d9b91ee4",
+      "size": 11154
+    },
+    {
+      "path": "ui/GalleryPage.tsx",
+      "sha256": "336a0df78fd97f48240768e7d03e63f166baad54151e0faea9cac33e3b1fd41f",
+      "size": 20861
+    },
+    {
+      "path": "ui/LightboxGlassButton.tsx",
+      "sha256": "29e7cdd558ab220037be051e20f51774b2dd90ad9581f6169b7d1db382727f6d",
+      "size": 4447
+    },
+    {
+      "path": "ui/i18n.ts",
+      "sha256": "6212f1a06388e9221ea1420de7897ce32e772a5a8aa99ada7fdd829b9535f5a9",
+      "size": 10866
+    },
+    {
+      "path": "ui/layout.ts",
+      "sha256": "8b0286612ece0de07f64d71877460c219930c3729314687d133cb74c67cd69e3",
+      "size": 11754
+    },
+    {
+      "path": "ui/rpc.ts",
+      "sha256": "14ab101f7b9a50c6b0cd8f4cbc698f9cddde5f02208e9272d998c5964c25a6db",
+      "size": 10260
+    },
+    {
+      "path": "ui/theme.ts",
+      "sha256": "8f2c4421cf0c9de1f37d7b8fc5465596dec205a292c5daf2419b6f776e704946",
+      "size": 2682
+    },
+    {
+      "path": "ui/types.ts",
+      "sha256": "bbe38c570c253ac5e1cb6a576f8d2aaae9a271acc51508093d88874d6a0f82cd",
+      "size": 2341
+    }
+  ]
+}
