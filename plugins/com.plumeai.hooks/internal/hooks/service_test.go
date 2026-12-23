@@ -537,3 +537,86 @@ func TestServiceUIActionsRPCSessionDefenseConcurrentFingerprintAndShutdown(t *te
 		t.Fatalf("OnShutdown must emit ZERO outbound host RPCs, got %d", got)
 	}
 }
+
+func TestClearBannerAndReplyActionDocumentsPassUISchemaValidation(t *testing.T) {
+	dataDir := t.TempDir()
+	ws := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(ws, ".plume"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, ".plume", "config.json"), []byte(`{
+  "hooks": {
+    "SessionStart": [{ "hooks": [{ "type": "command", "command": "echo hi" }] }]
+  }
+}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	svc, err := NewService(ServiceOptions{DataDir: dataDir, Executor: &fakeExecutor{}})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	h := plugintest.New(t, svc.Server(),
+		plugintest.WithCapabilities(pluginapi.CapSessionsRead, pluginapi.CapUIPublish, pluginapi.CapUIHostAction),
+		plugintest.WithSessions(pluginsdk.SessionSummary{ID: "s-clear", Title: "Clear", CWD: ws}),
+	)
+
+	// 触发待审横幅发布 -> 批准后应发布合法且 Disabled=true 的隐藏文档。
+	if err := h.EmitHook(pluginapi.HookEvent{
+		Name:      pluginapi.EventSessionOpened,
+		EventID:   "ev-open-clear",
+		SessionID: "s-clear",
+		Payload:   mustRawJSON(t, map[string]any{"cwd": ws}),
+	}); err != nil {
+		t.Fatalf("EmitHook session.opened: %v", err)
+	}
+	insp, _ := svc.store.InspectWorkspace(ws)
+	if len(insp.Pending) != 1 {
+		t.Fatalf("expected 1 pending hook, got %d", len(insp.Pending))
+	}
+	if _, err := h.CallUIRPC(pluginapi.UIRPCRequest{
+		SurfaceID: "surf-settings",
+		Method:    rpcHooksTrust,
+		Args: mustRawJSON(t, map[string]any{
+			"workspaceDir": ws,
+			"fingerprint":  insp.Pending[0].Fingerprint,
+			"action":       "approve",
+		}),
+	}); err != nil {
+		t.Fatalf("hooks.trust approve: %v", err)
+	}
+
+	// 记录一条运行记录后截断清空 -> 应发布合法且 Disabled=true 的 reply_action 隐藏文档。
+	svc.engine.Records().Append(RunRecord{
+		ID: "r-clear", Event: EventPreToolUse, SessionID: "s-clear", Timestamp: 1000, Status: RunStatusOK,
+	})
+	svc.publishReplyAction(context.Background(), svc.currentHost(), "s-clear")
+	if err := h.EmitHook(pluginapi.HookEvent{
+		Name:      pluginapi.EventSessionTruncated,
+		EventID:   "ev-trunc-clear",
+		SessionID: "s-clear",
+		Payload:   mustRawJSON(t, pluginapi.SessionTruncatedPayload{CutoffMs: 0}),
+	}); err != nil {
+		t.Fatalf("EmitHook session.truncated: %v", err)
+	}
+
+	var sawBannerDisabled, sawReplyDisabled bool
+	for _, pub := range h.PublishedUIs() {
+		doc, err := uischema.DecodeDocument(pub.Document)
+		if err != nil {
+			t.Fatalf("published UI doc for %s invalid: %v", pub.SurfaceID, err)
+		}
+		if pub.SurfaceID == "session:s-clear:"+slotIDPendingBanner && doc.Disabled && len(doc.Nodes) == 0 {
+			sawBannerDisabled = true
+		}
+		if pub.SurfaceID == "session:s-clear:"+slotIDReplyAction && doc.Disabled && len(doc.Nodes) == 0 {
+			sawReplyDisabled = true
+		}
+	}
+	if !sawBannerDisabled {
+		t.Fatalf("expected valid Disabled=true publish for pending banner after approve; pubs=%d", len(h.PublishedUIs()))
+	}
+	if !sawReplyDisabled {
+		t.Fatalf("expected valid Disabled=true publish for reply_action after truncate; pubs=%d", len(h.PublishedUIs()))
+	}
+}

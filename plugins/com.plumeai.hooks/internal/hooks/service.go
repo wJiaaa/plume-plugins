@@ -882,6 +882,7 @@ func (s *Service) publishPendingBanner(ctx context.Context, host *pluginsdk.Host
 			SchemaVersion: uischema.SchemaVersion,
 			Slot:          uischema.SlotComposerAbove,
 			ID:            slotIDPendingBanner,
+			Icon:          "shield-alert",
 			Disabled:      true,
 		})
 		return
@@ -901,6 +902,7 @@ func (s *Service) publishPendingBanner(ctx context.Context, host *pluginsdk.Host
 			SchemaVersion: uischema.SchemaVersion,
 			Slot:          uischema.SlotComposerAbove,
 			ID:            slotIDPendingBanner,
+			Icon:          "shield-alert",
 			Disabled:      true,
 		})
 		return
@@ -938,6 +940,7 @@ func (s *Service) publishReplyAction(ctx context.Context, host *pluginsdk.Host, 
 			SchemaVersion: uischema.SchemaVersion,
 			Slot:          uischema.SlotReplyAction,
 			ID:            slotIDReplyAction,
+			Icon:          "webhook",
 			Disabled:      true,
 		})
 		return
