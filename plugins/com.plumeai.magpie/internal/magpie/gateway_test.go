@@ -271,3 +271,123 @@ func TestSyncDefaultModelTakeoverRestoreAndUserOverride(t *testing.T) {
 		t.Fatalf("current after retry = %q, want magpie/not-ready", host.current)
 	}
 }
+
+func TestMergeProviderSaveRoundTripsFastModeAndUnknownHostFields(t *testing.T) {
+	doc := map[string]any{
+		"magpie": map[string]any{
+			"baseUrl": "http://127.0.0.1:3425",
+			"apiKey":  "magpie-key",
+			"models": []any{
+				map[string]any{
+					"id":         "gpt-5.4",
+					"name":       "GPT-5.4",
+					"context":    float64(400_000),
+					"customMeta": "keep-plugin-private-field",
+				},
+			},
+		},
+	}
+
+	// 1. 宿主发来 supportsFastMode=true 与一个未来新增的未知宿主键。
+	saveCfgRaw := json.RawMessage(`{
+		"api": "openai-responses",
+		"enabled": true,
+		"models": [{
+			"modelId": "gpt-5.4",
+			"name": "GPT-5.4",
+			"contextWindow": 400000,
+			"maxOutputTokens": 64000,
+			"supportsThinking": true,
+			"supportsImages": true,
+			"supportsTools": true,
+			"supportsFastMode": true,
+			"supportsFutureFlag": "beta"
+		}]
+	}`)
+	nextDoc, err := MergeProviderSave(doc, pluginapi.ProviderSaveRequest{
+		Provider: pluginapi.ProviderInfo{
+			ID:     ProviderID,
+			Name:   "Magpie",
+			Kind:   "openai-responses",
+			Config: saveCfgRaw,
+		},
+	})
+	if err != nil {
+		t.Fatalf("MergeProviderSave enable fast failed: %v", err)
+	}
+
+	snap := ParseGateway(nextDoc)
+	if !snap.Connected || snap.Provider == nil {
+		t.Fatalf("ParseGateway after save failed: %+v", snap)
+	}
+	var decoded struct {
+		Models []map[string]any `json:"models"`
+	}
+	if err := json.Unmarshal(snap.Provider.Config, &decoded); err != nil {
+		t.Fatalf("unmarshal provider config: %v", err)
+	}
+	if len(decoded.Models) != 1 {
+		t.Fatalf("models len = %d, want 1", len(decoded.Models))
+	}
+	if got, ok := decoded.Models[0]["supportsFastMode"].(bool); !ok || !got {
+		t.Fatalf("supportsFastMode not round-tripped: %+v", decoded.Models[0])
+	}
+	if got := decoded.Models[0]["supportsFutureFlag"]; got != "beta" {
+		t.Fatalf("unknown host field not round-tripped: %+v", decoded.Models[0])
+	}
+	diskModel := nextDoc[ProviderID].(map[string]any)["models"].([]any)[0].(map[string]any)
+	if diskModel["customMeta"] != "keep-plugin-private-field" {
+		t.Fatalf("plugin private disk field was lost: %+v", diskModel)
+	}
+
+	// 2. 用户把快速模式和未来字段切回默认（宿主省略这两个键），插件应干净清除且仍保留私有键。
+	clearCfgRaw := json.RawMessage(`{
+		"api": "openai-responses",
+		"enabled": true,
+		"models": [{
+			"modelId": "gpt-5.4",
+			"name": "GPT-5.4",
+			"contextWindow": 400000,
+			"maxOutputTokens": 64000,
+			"supportsThinking": true,
+			"supportsImages": true,
+			"supportsTools": true
+		}]
+	}`)
+	clearedDoc, err := MergeProviderSave(nextDoc, pluginapi.ProviderSaveRequest{
+		Provider: pluginapi.ProviderInfo{
+			ID:     ProviderID,
+			Name:   "Magpie",
+			Kind:   "openai-responses",
+			Config: clearCfgRaw,
+		},
+	})
+	if err != nil {
+		t.Fatalf("MergeProviderSave clear fast failed: %v", err)
+	}
+
+	clearedDisk := clearedDoc[ProviderID].(map[string]any)["models"].([]any)[0].(map[string]any)
+	if _, exists := clearedDisk["supportsFastMode"]; exists {
+		t.Fatalf("supportsFastMode should be deleted when omitted: %+v", clearedDisk)
+	}
+	if _, exists := clearedDisk["plumeExtra"]; exists {
+		t.Fatalf("plumeExtra should be deleted when no unknown fields remain: %+v", clearedDisk)
+	}
+	if clearedDisk["customMeta"] != "keep-plugin-private-field" {
+		t.Fatalf("plugin private disk field lost after clear: %+v", clearedDisk)
+	}
+
+	snapCleared := ParseGateway(clearedDoc)
+	var decodedCleared struct {
+		Models []map[string]any `json:"models"`
+	}
+	if err := json.Unmarshal(snapCleared.Provider.Config, &decodedCleared); err != nil {
+		t.Fatalf("unmarshal cleared config: %v", err)
+	}
+	if _, exists := decodedCleared.Models[0]["supportsFastMode"]; exists {
+		t.Fatalf("cleared supportsFastMode leaked back: %+v", decodedCleared.Models[0])
+	}
+	if _, exists := decodedCleared.Models[0]["supportsFutureFlag"]; exists {
+		t.Fatalf("cleared unknown field leaked back: %+v", decodedCleared.Models[0])
+	}
+}

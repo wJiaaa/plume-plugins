@@ -54,17 +54,89 @@ type ThinkingOption struct {
 }
 
 // ProviderModel 描述经 ProviderInfo.Config 暴露给宿主的模型条目（字段与主仓 llm.ProviderModel 严格对齐）。
+// Extra 无损承接未来宿主新增的未知模型能力字段，避免跨仓库升级前被封闭结构体静默丢弃。
 type ProviderModel struct {
-	ModelID          string          `json:"modelId"`
-	Name             string          `json:"name,omitempty"`
-	ContextWindow    int             `json:"contextWindow"`
-	MaxOutputTokens  int             `json:"maxOutputTokens"`
-	SupportsThinking bool            `json:"supportsThinking"`
-	SupportsImages   bool            `json:"supportsImages"`
-	SupportsTools    bool            `json:"supportsTools"`
-	Pricing          *ModelPricing   `json:"pricing,omitempty"`
-	ThinkingOptions  json.RawMessage `json:"thinkingOptions,omitempty"`
-	ImageOutput      *bool           `json:"imageOutput,omitempty"`
+	ModelID          string                     `json:"modelId"`
+	Name             string                     `json:"name,omitempty"`
+	ContextWindow    int                        `json:"contextWindow"`
+	MaxOutputTokens  int                        `json:"maxOutputTokens"`
+	SupportsThinking bool                       `json:"supportsThinking"`
+	SupportsImages   bool                       `json:"supportsImages"`
+	SupportsTools    bool                       `json:"supportsTools"`
+	Pricing          *ModelPricing              `json:"pricing,omitempty"`
+	ThinkingOptions  json.RawMessage            `json:"thinkingOptions,omitempty"`
+	ImageOutput      *bool                      `json:"imageOutput,omitempty"`
+	SupportsFastMode *bool                      `json:"supportsFastMode,omitempty"`
+	Extra            map[string]json.RawMessage `json:"-"`
+}
+
+var knownProviderModelJSONKeys = map[string]struct{}{
+	"modelId":          {},
+	"name":             {},
+	"contextWindow":    {},
+	"maxOutputTokens":  {},
+	"supportsThinking": {},
+	"supportsImages":   {},
+	"supportsTools":    {},
+	"pricing":          {},
+	"thinkingOptions":  {},
+	"imageOutput":      {},
+	"supportsFastMode": {},
+}
+
+// UnmarshalJSON 在解码已知模型字段的同时保留宿主新增的未知 JSON 键。
+func (m *ProviderModel) UnmarshalJSON(data []byte) error {
+	type alias ProviderModel
+	var decoded alias
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	var extra map[string]json.RawMessage
+	for k, v := range raw {
+		if _, known := knownProviderModelJSONKeys[k]; known {
+			continue
+		}
+		if len(bytes.TrimSpace(v)) == 0 {
+			continue
+		}
+		if extra == nil {
+			extra = make(map[string]json.RawMessage)
+		}
+		extra[k] = append(json.RawMessage(nil), v...)
+	}
+	decoded.Extra = extra
+	*m = ProviderModel(decoded)
+	return nil
+}
+
+// MarshalJSON 将已知字段与 Extra 中保留的未知宿主键平铺回同一层 JSON 对象。
+func (m ProviderModel) MarshalJSON() ([]byte, error) {
+	type alias ProviderModel
+	base, err := json.Marshal(alias(m))
+	if err != nil {
+		return nil, err
+	}
+	if len(m.Extra) == 0 {
+		return base, nil
+	}
+	var out map[string]json.RawMessage
+	if err := json.Unmarshal(base, &out); err != nil {
+		return nil, err
+	}
+	for k, v := range m.Extra {
+		if _, known := knownProviderModelJSONKeys[k]; known {
+			continue
+		}
+		if len(bytes.TrimSpace(v)) == 0 {
+			continue
+		}
+		out[k] = v
+	}
+	return json.Marshal(out)
 }
 
 // ProviderConfigMeta 对应宿主 extproviders/providers.go 解包的非敏感配置载荷。
@@ -273,6 +345,27 @@ func MergeProviderSave(doc map[string]any, req pluginapi.ProviderSaveRequest) (m
 		} else {
 			delete(entry, "imageOutput")
 		}
+		if m.SupportsFastMode != nil {
+			entry["supportsFastMode"] = *m.SupportsFastMode
+		} else {
+			delete(entry, "supportsFastMode")
+		}
+		if len(m.Extra) > 0 {
+			extraObj := make(map[string]any, len(m.Extra))
+			for k, rawVal := range m.Extra {
+				var decoded any
+				if err := json.Unmarshal(rawVal, &decoded); err == nil {
+					extraObj[k] = decoded
+				}
+			}
+			if len(extraObj) > 0 {
+				entry["plumeExtra"] = extraObj
+			} else {
+				delete(entry, "plumeExtra")
+			}
+		} else {
+			delete(entry, "plumeExtra")
+		}
 		encodedModels = append(encodedModels, entry)
 	}
 	nextBlock["models"] = encodedModels
@@ -376,6 +469,12 @@ func parseMagpieModels(raw any) ([]ProviderModel, []string) {
 			cp := v
 			imageOutput = &cp
 		}
+		var supportsFastMode *bool
+		if v, ok := boolField(m, "supportsFastMode"); ok {
+			cp := v
+			supportsFastMode = &cp
+		}
+		extra := extractPlumeExtra(m["plumeExtra"])
 
 		thinkingRaw := extractThinkingOptions(m)
 		pricing := extractPricing(m["pricing"])
@@ -391,10 +490,34 @@ func parseMagpieModels(raw any) ([]ProviderModel, []string) {
 			Pricing:          pricing,
 			ThinkingOptions:  thinkingRaw,
 			ImageOutput:      imageOutput,
+			SupportsFastMode: supportsFastMode,
+			Extra:            extra,
 		})
 		ids = append(ids, id)
 	}
 	return models, ids
+}
+
+func extractPlumeExtra(raw any) map[string]json.RawMessage {
+	obj, ok := raw.(map[string]any)
+	if !ok || len(obj) == 0 {
+		return nil
+	}
+	out := make(map[string]json.RawMessage, len(obj))
+	for k, v := range obj {
+		if _, known := knownProviderModelJSONKeys[k]; known {
+			continue
+		}
+		b, err := json.Marshal(v)
+		if err != nil || len(bytes.TrimSpace(b)) == 0 {
+			continue
+		}
+		out[k] = b
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 func extractThinkingOptions(m map[string]any) json.RawMessage {

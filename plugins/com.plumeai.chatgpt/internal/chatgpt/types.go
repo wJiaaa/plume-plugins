@@ -14,7 +14,7 @@ const (
 	// PluginID 是本插件在 Plume 插件市场中的唯一标识。
 	PluginID = "com.plumeai.chatgpt"
 	// PluginVersion 必须与 manifest.json 中的 version 保持一致。
-	PluginVersion = "0.1.2"
+	PluginVersion = "0.1.3"
 	// NativeSettingsSlotID 是 manifest.json 声明的原生设置槽位 ID。
 	NativeSettingsSlotID = "chatgpt-settings"
 
@@ -105,6 +105,7 @@ type ModelPricing struct {
 }
 
 // ProviderModel 与宿主 llm.ProviderModel JSON 布局逐字段对齐。
+// Extra 无损保留宿主未来新增的未知模型字段，避免插件结构体滞后导致用户设置丢失。
 type ProviderModel struct {
 	ModelID          string          `json:"modelId"`
 	Name             string          `json:"name,omitempty"`
@@ -116,8 +117,80 @@ type ProviderModel struct {
 	Pricing          *ModelPricing   `json:"pricing,omitempty"`
 	ThinkingOptions  json.RawMessage `json:"thinkingOptions,omitempty"`
 	ImageOutput      *bool           `json:"imageOutput,omitempty"`
+	SupportsFastMode *bool           `json:"supportsFastMode,omitempty"`
 	// CustomSpecs 标记该条模型规格是否由用户经设置页显式保存，避免同步或升级迁移覆盖手工自定义值。
-	CustomSpecs bool `json:"customSpecs,omitempty"`
+	CustomSpecs bool                       `json:"customSpecs,omitempty"`
+	Extra       map[string]json.RawMessage `json:"-"`
+}
+
+var knownProviderModelJSONKeys = map[string]struct{}{
+	"modelId":          {},
+	"name":             {},
+	"contextWindow":    {},
+	"maxOutputTokens":  {},
+	"supportsThinking": {},
+	"supportsImages":   {},
+	"supportsTools":    {},
+	"pricing":          {},
+	"thinkingOptions":  {},
+	"imageOutput":      {},
+	"supportsFastMode": {},
+	"customSpecs":      {},
+}
+
+// UnmarshalJSON 在解码已知模型字段的同时保留宿主新增的未知 JSON 键。
+func (m *ProviderModel) UnmarshalJSON(data []byte) error {
+	type alias ProviderModel
+	var decoded alias
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	var extra map[string]json.RawMessage
+	for k, v := range raw {
+		if _, known := knownProviderModelJSONKeys[k]; known {
+			continue
+		}
+		if len(strings.TrimSpace(string(v))) == 0 {
+			continue
+		}
+		if extra == nil {
+			extra = make(map[string]json.RawMessage)
+		}
+		extra[k] = append(json.RawMessage(nil), v...)
+	}
+	decoded.Extra = extra
+	*m = ProviderModel(decoded)
+	return nil
+}
+
+// MarshalJSON 将已知字段与 Extra 中保留的未知宿主键平铺回同一层 JSON 对象。
+func (m ProviderModel) MarshalJSON() ([]byte, error) {
+	type alias ProviderModel
+	base, err := json.Marshal(alias(m))
+	if err != nil {
+		return nil, err
+	}
+	if len(m.Extra) == 0 {
+		return base, nil
+	}
+	var out map[string]json.RawMessage
+	if err := json.Unmarshal(base, &out); err != nil {
+		return nil, err
+	}
+	for k, v := range m.Extra {
+		if _, known := knownProviderModelJSONKeys[k]; known {
+			continue
+		}
+		if len(strings.TrimSpace(string(v))) == 0 {
+			continue
+		}
+		out[k] = v
+	}
+	return json.Marshal(out)
 }
 
 // ZeroPricing 返回订阅套餐专用的全 0 人工确认定价。
