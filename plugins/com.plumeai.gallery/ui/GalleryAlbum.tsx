@@ -11,6 +11,7 @@ import {
 } from "mygo/ui"
 import {
   PlumeButton,
+  PlumeGradient,
   PlumeIcon,
   PlumeIconButton,
   PlumeImageRef,
@@ -29,7 +30,7 @@ import {
   type PlacedRow,
   type PlacedTile,
 } from "./layout"
-import { withAlpha, type ThemeTokens } from "./theme"
+import { inkTint, withAlpha, type ThemeTokens } from "./theme"
 import type { GalleryCategory, GalleryItem, SessionOption } from "./types"
 
 function drawLayersWhiteIcon(p: any, r: { x: number; y: number; width: number; height: number }) {
@@ -51,17 +52,6 @@ function drawLayersWhiteIcon(p: any, r: { x: number; y: number; width: number; h
   p.strokePath(bot, 1.15, col)
 }
 
-function drawDarkBottomGradient(p: any, r: { x: number; y: number; width: number; height: number }) {
-  if (r.width <= 0 || r.height <= 0) return
-  const bands = 12
-  const step = r.height / bands
-  for (let i = 0; i < bands; i++) {
-    const t = (i + 0.5) / bands
-    const alpha = 0.62 * t * t
-    p.fill(r.x, r.y + i * step, r.width, step + 1, `rgba(0,0,0,${alpha.toFixed(3)})`, 0)
-  }
-}
-
 function GalleryTile(props: {
   item: GalleryItem
   width: number
@@ -79,6 +69,7 @@ function GalleryTile(props: {
   const active = () => !props.hideForFlight() && (hovered() || focused())
   const words = itemDisplayWords(props.item)
   const sessTitle = (props.item.sessionTitle || "").trim()
+  const hasCaption = words.length > 0 || sessTitle.length > 0
   const thumbRef = props.item.thumbRef || props.item.mediaRef
 
   return (
@@ -170,7 +161,7 @@ function GalleryTile(props: {
           </Row>
         </Show>
 
-        <Show when={active}>
+        <Show when={() => hasCaption && active()}>
           <Box
             key={`gtile-cap-${props.item.id}`}
             passThrough
@@ -181,8 +172,10 @@ function GalleryTile(props: {
               bottom: 0,
             }}
           >
-            <Canvas
-              passThrough
+            <PlumeGradient
+              from="rgba(0,0,0,0)"
+              to="rgba(0,0,0,0.62)"
+              angle={180}
               style={{
                 position: "absolute",
                 top: 0,
@@ -190,7 +183,6 @@ function GalleryTile(props: {
                 right: 0,
                 bottom: 0,
               }}
-              onDraw={drawDarkBottomGradient}
             />
             <Column
               passThrough
@@ -228,6 +220,21 @@ function GalleryTile(props: {
             </Column>
           </Box>
         </Show>
+
+        <Box
+          key={`gtile-border-${props.item.id}`}
+          passThrough
+          style={{
+            position: "absolute",
+            top: 0,
+            left: 0,
+            right: 0,
+            bottom: 0,
+            radius: () => props.theme().radiusBtn,
+            borderWidth: 1,
+            borderColor: () => inkTint(props.theme(), 0.08, 0.12),
+          }}
+        />
       </Show>
     </Box>
   )

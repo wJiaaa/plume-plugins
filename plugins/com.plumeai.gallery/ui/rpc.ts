@@ -285,59 +285,48 @@ export function computeLightboxFlight(opts: {
 
 export function createGalleryMediaActions(deps: {
   copy: () => GalleryCopy
-  showNotice: (msg: string) => void
-  setErrorText: (msg: string) => void
+  notifyHost: (msg: string, tone?: "info" | "success" | "warning" | "error") => void
 }) {
   return {
     copyImage: async (item: GalleryItem): Promise<boolean> => {
-      deps.setErrorText("")
       try {
         const res = await invokeGalleryCopy(item)
-        if (res?.ok) {
-          deps.showNotice(res.message || deps.copy().statusCopied)
-          return true
-        }
-        return false
+        return Boolean(res?.ok)
       } catch (err: any) {
-        deps.setErrorText(String(err?.message || err || "Copy failed"))
+        deps.notifyHost(String(err?.message || err || "Copy failed"), "error")
         return false
       }
     },
     saveAs: async (item: GalleryItem): Promise<void> => {
-      deps.setErrorText("")
       try {
         const res = await invokeGallerySaveAs(item)
         if (res?.ok && res.status === "saved") {
-          deps.showNotice(res.message || deps.copy().statusSaved)
+          deps.notifyHost(res.message || deps.copy().statusSaved, "success")
         }
       } catch (err: any) {
-        deps.setErrorText(String(err?.message || err || "Save failed"))
+        deps.notifyHost(String(err?.message || err || "Save failed"), "error")
       }
     },
     reveal: async (item: GalleryItem): Promise<void> => {
-      deps.setErrorText("")
       try {
-        const res = await invokeGalleryReveal(item)
-        if (res?.ok) deps.showNotice(res.message || deps.copy().statusRevealed)
+        await invokeGalleryReveal(item)
       } catch (err: any) {
-        deps.setErrorText(String(err?.message || err || "Reveal failed"))
+        deps.notifyHost(String(err?.message || err || "Reveal failed"), "error")
       }
     },
     attach: async (item: GalleryItem): Promise<void> => {
-      deps.setErrorText("")
       try {
         const res = await invokeGalleryAttach(item)
-        if (res?.ok) deps.showNotice(res.message || deps.copy().statusAttached)
+        if (res?.ok) deps.notifyHost(res.message || deps.copy().statusAttached, "info")
       } catch (err: any) {
-        deps.setErrorText(String(err?.message || err || "Attach failed"))
+        deps.notifyHost(String(err?.message || err || "Attach failed"), "error")
       }
     },
     openSession: async (sessionId: string, item: GalleryItem): Promise<void> => {
-      deps.setErrorText("")
       try {
         await invokeGalleryOpenSession(sessionId, item)
       } catch (err: any) {
-        deps.setErrorText(String(err?.message || err || "Failed to open conversation"))
+        deps.notifyHost(String(err?.message || err || "Failed to open conversation"), "error")
       }
     },
   }

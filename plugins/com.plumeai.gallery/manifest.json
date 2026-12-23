@@ -77,13 +77,13 @@
   "uiAssets": [
     {
       "path": "ui/GalleryAlbum.tsx",
-      "sha256": "b615a6061bdfcc4b96eb06e1df5d7a5367fd5dfb526519695101b7b9ed13fffa",
-      "size": 20093
+      "sha256": "83e390ef5565b56642f4d2e58c1cf6ec7697055daad5c97c4d91485cc3ee8042",
+      "size": 20236
     },
     {
       "path": "ui/GalleryDetail.tsx",
-      "sha256": "c4b0090d1fdacd0cdf904672951f14a92f3c7d318184aa0814ef58eff816d6b1",
-      "size": 17568
+      "sha256": "0ec98238c96e3774fcf6364c4bca068f64c38cc9c042a5a5133ea03f6b6cfe86",
+      "size": 17699
     },
     {
       "path": "ui/GalleryEditBar.tsx",
@@ -92,8 +92,8 @@
     },
     {
       "path": "ui/GalleryFactsSection.tsx",
-      "sha256": "58575c1bda67f19709e60ee044111f4efa2ca979a0cff451df1b6c7c2652acfa",
-      "size": 11197
+      "sha256": "6d28de80ee6c9812334c9d7aa51625d531c40a19503280bdc90443befcda8f6e",
+      "size": 11235
     },
     {
       "path": "ui/GalleryLightbox.tsx",
@@ -107,8 +107,8 @@
     },
     {
       "path": "ui/GalleryPage.tsx",
-      "sha256": "336a0df78fd97f48240768e7d03e63f166baad54151e0faea9cac33e3b1fd41f",
-      "size": 20861
+      "sha256": "4c7f05a195daded52f005f6db46ba09285a39d6c4dcc25a20b1a433dc03cb164",
+      "size": 20598
     },
     {
       "path": "ui/LightboxGlassButton.tsx",
@@ -117,8 +117,8 @@
     },
     {
       "path": "ui/i18n.ts",
-      "sha256": "6212f1a06388e9221ea1420de7897ce32e772a5a8aa99ada7fdd829b9535f5a9",
-      "size": 10866
+      "sha256": "9f79bc388309110911781f0ca0b7f56a5465f82406e29809295175b1e7a3d564",
+      "size": 10662
     },
     {
       "path": "ui/layout.ts",
@@ -127,8 +127,8 @@
     },
     {
       "path": "ui/rpc.ts",
-      "sha256": "14ab101f7b9a50c6b0cd8f4cbc698f9cddde5f02208e9272d998c5964c25a6db",
-      "size": 10260
+      "sha256": "d52be50ae470f6f94ebf7a399fad5a5acc29541bf85da7652d1ac66bf9df4e55",
+      "size": 9982
     },
     {
       "path": "ui/theme.ts",

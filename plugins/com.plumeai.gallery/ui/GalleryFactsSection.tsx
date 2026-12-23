@@ -83,18 +83,19 @@ export function GalleryDetailSessionHeader(props: {
           wrap: true,
         }}
       >
-        <PlumeButton
-          key="gallery-detail-locate"
-          text={() => props.copy().locateChat}
-          icon="arrow-up-right"
-          iconSize={14}
-          size="md"
-          tone="soft"
-          disabled={() => !props.hasSession()}
-          onClick={() => {
-            if (props.hasSession()) props.onOpenSession()
-          }}
-        />
+        <Show when={() => props.hasSession()}>
+          <PlumeButton
+            key="gallery-detail-locate"
+            text={() => props.copy().locateChat}
+            icon="arrow-up-right"
+            iconSize={14}
+            size="md"
+            tone="soft"
+            onClick={() => {
+              if (props.hasSession()) props.onOpenSession()
+            }}
+          />
+        </Show>
         <PlumeIconButton
           key="gallery-detail-copy"
           icon={() => (props.copiedImage() ? "check" : "copy")}

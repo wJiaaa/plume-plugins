@@ -72,9 +72,7 @@ export interface GalleryCopy {
   statusSent: string
   statusDrafted: string
   statusAttached: string
-  statusCopied: string
   statusSaved: string
-  statusRevealed: string
   statusDeleted: string
   lightboxClose: string
   lightboxZoomOut: string
@@ -203,9 +201,7 @@ const zhCopy: GalleryCopy = {
   statusSent: "已发送到对话",
   statusDrafted: "已载入对话草稿框",
   statusAttached: "已附加到对话输入框",
-  statusCopied: "已复制图片",
   statusSaved: "已保存图片",
-  statusRevealed: "已在访达中定位",
   statusDeleted: "已从画廊移除",
   lightboxClose: "关闭预览",
   lightboxZoomOut: "缩小",
@@ -299,9 +295,7 @@ const enCopy: GalleryCopy = {
   statusSent: "Sent to conversation",
   statusDrafted: "Loaded into conversation draft",
   statusAttached: "Attached to conversation draft",
-  statusCopied: "Image copied",
   statusSaved: "Image saved",
-  statusRevealed: "Revealed in file manager",
   statusDeleted: "Removed from gallery",
   lightboxClose: "Close preview",
   lightboxZoomOut: "Zoom out",

@@ -1,5 +1,5 @@
 import { Box, Show, createMemo, createSignal, onCleanup } from "mygo/ui"
-import { PlumeConfirmDialog, PlumeImageFlight, onEvent, useSignal } from "mygo/go"
+import { PlumeConfirmDialog, PlumeHost, PlumeImageFlight, onEvent, useSignal } from "mygo/go"
 import { GalleryAlbum } from "./GalleryAlbum"
 import { GalleryDetail } from "./GalleryDetail"
 import { GalleryLightbox } from "./GalleryLightbox"
@@ -88,7 +88,6 @@ export default function GalleryPage() {
   const [hasMore, setHasMore] = createSignal<boolean>(Boolean(cached?.hasMore))
   const [loadingList, setLoadingList] = createSignal<boolean>(!cached)
   const [errorText, setErrorText] = createSignal<string>("")
-  const [actionNotice, setActionNotice] = createSignal<string>("")
 
   const [category, setCategory] = createSignal<GalleryCategory>("all")
   const [selectedSession, setSelectedSession] = createSignal<string>("")
@@ -113,25 +112,19 @@ export default function GalleryPage() {
   let filterGen = 0
   let detailGen = 0
   let flightSeq = 0
-  let noticeTimer: any = null
   let albumEl: any = null
   let detailStageEl: any = null
   const tileEls = new Map<string, any>()
 
   onCleanup(() => {
     disposed = true
-    if (noticeTimer) clearTimeout(noticeTimer)
     tileEls.clear()
   })
 
-  const showNotice = (msg: string) => {
+  const notifyHost = (msg: string, tone: "info" | "success" | "warning" | "error" = "info") => {
     const clean = (msg || "").trim()
     if (!clean) return
-    setActionNotice(clean)
-    if (noticeTimer) clearTimeout(noticeTimer)
-    noticeTimer = setTimeout(() => {
-      if (!disposed) setActionNotice("")
-    }, 2400)
+    ;(PlumeHost as any).notify?.(clean, tone)
   }
 
   const persistCache = (patch?: Partial<GalleryViewCache>) => {
@@ -408,11 +401,10 @@ export default function GalleryPage() {
     if (idx >= 0) openDetailSettled(list[(idx + delta + list.length) % list.length])
   }
 
-  const mediaActions = createGalleryMediaActions({ copy, showNotice, setErrorText })
+  const mediaActions = createGalleryMediaActions({ copy, notifyHost })
 
   const runAnnotate = async (item: GalleryItem) => {
     if (!item?.mediaRef) return
-    setErrorText("")
     try {
       const res = await invokeGalleryAnnotate(item.mediaRef)
       if (disposed) return
@@ -422,10 +414,10 @@ export default function GalleryPage() {
         const cur = openItem()
         if (cur) void loadDetail(cur)
       } else if (res?.status === "error" && res.error) {
-        setErrorText(res.error)
+        notifyHost(res.error, "error")
       }
     } catch (err: any) {
-      if (!disposed) setErrorText(String(err?.message || err || "Annotate failed"))
+      if (!disposed) notifyHost(String(err?.message || err || "Annotate failed"), "error")
     }
   }
 
@@ -435,7 +427,6 @@ export default function GalleryPage() {
     const marked = markedMediaRef().trim()
     if (!text && !marked) return
     setEditSubmitting(true)
-    setErrorText("")
     try {
       const res = await invokeGalleryEditSend({
         item,
@@ -447,10 +438,10 @@ export default function GalleryPage() {
       if (res?.ok) {
         setEditDraft("")
         setMarkedMediaRef("")
-        showNotice(res.message || (res.status === "drafted" ? copy().statusDrafted : copy().statusSent))
+        notifyHost(res.message || (res.status === "drafted" ? copy().statusDrafted : copy().statusSent), "info")
       }
     } catch (err: any) {
-      if (!disposed) setErrorText(String(err?.message || err || "Edit submission failed"))
+      if (!disposed) notifyHost(String(err?.message || err || "Edit submission failed"), "error")
     } finally {
       if (!disposed) setEditSubmitting(false)
     }
@@ -460,7 +451,6 @@ export default function GalleryPage() {
     const target = pendingDelete()
     if (!target || deleting()) return
     setDeleting(true)
-    setErrorText("")
     try {
       const res = await invokeGalleryDelete(target)
       if (disposed) return
@@ -473,11 +463,11 @@ export default function GalleryPage() {
           setEditDraft("")
           setMarkedMediaRef("")
         }
-        showNotice(res.message || copy().statusDeleted)
+        notifyHost(res.message || copy().statusDeleted, "success")
         void loadList(true)
       }
     } catch (err: any) {
-      if (!disposed) setErrorText(String(err?.message || err || "Delete failed"))
+      if (!disposed) notifyHost(String(err?.message || err || "Delete failed"), "error")
     } finally {
       if (!disposed) setDeleting(false)
     }
@@ -564,7 +554,6 @@ export default function GalleryPage() {
           editDraft={editDraft}
           markedMediaRef={markedMediaRef}
           editSubmitting={editSubmitting}
-          actionNotice={actionNotice}
           copy={copy}
           theme={th}
           onStageRef={(el) => {

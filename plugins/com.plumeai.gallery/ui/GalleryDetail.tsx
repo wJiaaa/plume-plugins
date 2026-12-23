@@ -30,7 +30,7 @@ import {
   containStageBox,
   maxPanelWidthFor,
 } from "./layout"
-import type { ThemeTokens } from "./theme"
+import { inkTint, type ThemeTokens } from "./theme"
 import type { GalleryDetailResponse, GalleryItem } from "./types"
 
 const FALLBACK_ITEM: GalleryItem = {
@@ -56,7 +56,6 @@ export function GalleryDetail(props: {
   editDraft: () => string
   markedMediaRef: () => string
   editSubmitting: () => boolean
-  actionNotice: () => string
   copy: () => GalleryCopy
   theme: () => ThemeTokens
   onStageRef: (el: any) => void
@@ -338,6 +337,7 @@ export function GalleryDetail(props: {
             tooltip={() => props.copy().zoom}
             onClick={props.onOpenLightbox}
             style={{
+              position: "relative",
               width: () => stageDims()[0],
               height: () => stageDims()[1],
               radius: () => props.theme().radiusCard,
@@ -364,6 +364,20 @@ export function GalleryDetail(props: {
                 radius: props.theme().radiusCard,
               })}
             />
+            <Box
+              key="gallery-stage-border"
+              passThrough
+              style={{
+                position: "absolute",
+                top: 0,
+                left: 0,
+                right: 0,
+                bottom: 0,
+                radius: () => props.theme().radiusCard,
+                borderWidth: 1,
+                borderColor: () => inkTint(props.theme(), 0.08, 0.12),
+              }}
+            />
           </Box>
         </Show>
       </Box>
@@ -374,25 +388,12 @@ export function GalleryDetail(props: {
           width: "fill",
           align: "center",
           noShrink: true,
-          gap: 6,
           paddingTop: () => (props.narrow() ? 10 : 16),
           paddingRight: () => (props.narrow() ? 12 : 32),
           paddingBottom: () => (props.narrow() ? 12 : 24),
           paddingLeft: () => (props.narrow() ? 12 : 32),
         }}
       >
-        <Show when={() => props.actionNotice().length > 0}>
-          <Text
-            style={{
-              fontSize: 12,
-              color: () => props.theme().inkMuted,
-              singleLine: true,
-            }}
-          >
-            {props.actionNotice()}
-          </Text>
-        </Show>
-
         <GalleryEditBar
           draft={props.editDraft}
           markedMediaRef={props.markedMediaRef}
