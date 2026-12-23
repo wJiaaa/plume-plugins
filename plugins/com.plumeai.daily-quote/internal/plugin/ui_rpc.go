@@ -100,10 +100,9 @@ func (p *Plugin) rpcStepQuote(h *pluginsdk.Host, delta int) (pluginapi.UIRPCResp
 		}
 		p.offset = next
 	}
-	wMounted := p.welcomeMounted
 	p.mu.Unlock()
 
-	if wMounted {
+	if h != nil {
 		p.publishWelcomeLine(h)
 	}
 	return encodeRPCResult(p.snapshot(h))
@@ -113,10 +112,9 @@ func (p *Plugin) rpcResetToday(h *pluginsdk.Host) (pluginapi.UIRPCResponse, erro
 	p.mu.Lock()
 	p.syncDayLocked()
 	p.offset = 0
-	wMounted := p.welcomeMounted
 	p.mu.Unlock()
 
-	if wMounted {
+	if h != nil {
 		p.publishWelcomeLine(h)
 	}
 	return encodeRPCResult(p.snapshot(h))
@@ -212,10 +210,9 @@ func (p *Plugin) rpcAddCustom(ctx context.Context, h *pluginsdk.Host, rawArgs js
 	p.settings = next
 	p.settingsLoaded = true
 	p.offset = 0
-	wMounted := p.welcomeMounted
 	p.mu.Unlock()
 
-	if wMounted {
+	if h != nil {
 		p.publishWelcomeLine(h)
 	}
 	return encodeRPCResult(p.snapshot(h))
@@ -270,10 +267,9 @@ func (p *Plugin) rpcSaveSettings(ctx context.Context, h *pluginsdk.Host, rawArgs
 		p.offset = 0
 	}
 	p.syncDayLocked()
-	wMounted := p.welcomeMounted
 	p.mu.Unlock()
 
-	if wMounted {
+	if h != nil {
 		p.publishWelcomeLine(h)
 	}
 	return encodeRPCResult(p.snapshot(h))

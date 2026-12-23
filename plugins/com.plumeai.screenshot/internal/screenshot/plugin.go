@@ -69,6 +69,8 @@ type Plugin struct {
 	goos   string
 	nowFn  func() time.Time
 
+	readyOnce       sync.Once
+	readyCh         chan struct{}
 	mu              sync.Mutex
 	cfg             Settings
 	hkStatus        pluginsdk.ShortcutStatusResult
@@ -97,6 +99,7 @@ func New(opts Options) (*Plugin, error) {
 		server:          srv,
 		goos:            goos,
 		nowFn:           nowFn,
+		readyCh:         make(chan struct{}),
 		cfg:             DefaultSettings(),
 		mountedSurfaces: make(map[string]mountedTSXSurface),
 	}
@@ -131,8 +134,20 @@ func (p *Plugin) registerHandlers() error {
 	return p.server.OnUIRPC(p.handleUIRPC)
 }
 
+func (p *Plugin) waitReady(ctx context.Context) error {
+	select {
+	case <-p.readyCh:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 func (p *Plugin) handleStarted(ctx context.Context, host *pluginsdk.Host) {
-	p.loadSettings(ctx, host)
+	p.readyOnce.Do(func() {
+		p.loadSettings(ctx, host)
+		close(p.readyCh)
+	})
 	p.refreshPermission(ctx, host)
 	p.syncShortcut(ctx, host, true)
 	p.publishComposerItem(ctx, host)
@@ -143,11 +158,17 @@ func (p *Plugin) handleShortcutTriggered(ctx context.Context, ev pluginapi.Short
 	if ev.ID != ShortcutID {
 		return nil
 	}
-	go p.runCapture(ctx, host, ev.GestureToken)
+	if err := p.waitReady(ctx); err != nil {
+		return err
+	}
+	go p.runCapture(context.WithoutCancel(ctx), host, ev.GestureToken)
 	return nil
 }
 
 func (p *Plugin) handleUIMount(ctx context.Context, req pluginapi.UIMountRequest, host *pluginsdk.Host) error {
+	if err := p.waitReady(ctx); err != nil {
+		return err
+	}
 	if req.SlotID == SettingsSlotID && strings.TrimSpace(req.SurfaceID) != "" {
 		p.mu.Lock()
 		p.mountedSurfaces[req.SurfaceID] = mountedTSXSurface{
@@ -171,11 +192,17 @@ func (p *Plugin) handleUIUnmount(_ context.Context, body pluginapi.UIUnmountBody
 }
 
 func (p *Plugin) handleLocaleChanged(ctx context.Context, _ string, host *pluginsdk.Host) error {
+	if err := p.waitReady(ctx); err != nil {
+		return err
+	}
 	p.publishComposerItem(ctx, host)
 	return nil
 }
 
 func (p *Plugin) handleUIAction(ctx context.Context, req pluginapi.UIActionRequest, host *pluginsdk.Host) error {
+	if err := p.waitReady(ctx); err != nil {
+		return err
+	}
 	actionID := req.ActionID
 	gestureToken := ""
 	if len(req.Payload) > 0 {
@@ -193,10 +220,19 @@ func (p *Plugin) handleUIAction(ctx context.Context, req pluginapi.UIActionReque
 }
 
 func (p *Plugin) handleUIRPC(ctx context.Context, req pluginapi.UIRPCRequest, host *pluginsdk.Host) (pluginapi.UIRPCResponse, error) {
+	if err := p.waitReady(ctx); err != nil {
+		return pluginapi.UIRPCResponse{}, err
+	}
 	switch req.Method {
 	case "slot.invoke":
+		var in struct {
+			GestureToken string `json:"gestureToken"`
+		}
+		if len(req.Args) > 0 {
+			_ = json.Unmarshal(req.Args, &in)
+		}
 		// 因为 ui.rpc 返回后宿主会立即取消当次请求 ctx，所以后台截屏必须脱离请求取消信号。
-		go p.runCapture(context.WithoutCancel(ctx), host, "")
+		go p.runCapture(context.WithoutCancel(ctx), host, strings.TrimSpace(in.GestureToken))
 		return marshalRPC(map[string]any{"ok": true})
 	case "screenshot.state":
 		p.refreshPermission(ctx, host)

@@ -1,7 +1,7 @@
 {
   "manifestVersion": 2,
   "id": "com.plumeai.screenshot",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "displayName": "截屏",
   "description": "全局快捷键定格截屏、取色放大镜、原地标注与桌面钉图",
   "category": "extension",
@@ -106,7 +106,6 @@
     }
   ],
   "activation": {
-    "mode": "onStartup",
-    "reason": "启动后注册全局截屏快捷键并在输入框展示截屏入口"
+    "mode": "onDemand"
   }
 }

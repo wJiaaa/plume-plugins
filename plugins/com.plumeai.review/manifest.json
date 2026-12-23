@@ -1,0 +1,216 @@
+{
+  "manifestVersion": 2,
+  "id": "com.plumeai.review",
+  "version": "0.1.0",
+  "displayName": "代码审阅",
+  "description": "通过 /review 编排多路审阅子智能体检查本地改动、PR 与指定文件，沉淀审阅简报并汇总决策。",
+  "category": "workflow",
+  "icon": "file-search",
+  "api": {
+    "major": 2,
+    "minMinor": 8,
+    "maxMinor": 10
+  },
+  "runtime": "native-bin",
+  "artifacts": {
+    "darwin-arm64": {
+      "path": "bin/darwin-arm64/plugin",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "size": 1
+    }
+  },
+  "activation": {
+    "mode": "onDemand"
+  },
+  "capabilities": [
+    {
+      "name": "sessions.read",
+      "reason": "Verify top-level session role and read user utterances and approved plan metadata"
+    },
+    {
+      "name": "scratch.write",
+      "reason": "Atomically write structured review intent brief to session scratch review/intent.md"
+    },
+    {
+      "name": "tools.list",
+      "reason": "Discover available delegate tools for /review orchestration"
+    },
+    {
+      "name": "store.read",
+      "reason": "Read persisted default review effort preference"
+    },
+    {
+      "name": "store.write",
+      "reason": "Persist default review effort preference"
+    },
+    {
+      "name": "ui.publish",
+      "reason": "Publish native settings form, live review brief card updates, and start pane review intent summary items"
+    },
+    {
+      "name": "ui.host_action",
+      "reason": "Open review/intent.md file preview in the host panel"
+    }
+  ],
+  "tools": [
+    {
+      "name": "review_brief",
+      "title": "Review Brief",
+      "description": "Write a structured code-review brief to <scratchDir>/review/intent.md (automatically appending session user utterances and any approved plan summary) so reviewers share verified intent, scope boundaries, and focus areas.",
+      "readOnly": false,
+      "topLevelOnly": true,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "background": {
+            "type": [
+              "string",
+              "array"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "Problem context, motivation, and goal of the changes under review."
+          },
+          "decisions": {
+            "type": [
+              "string",
+              "array"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "Key design decisions, trade-offs, and constraints already agreed upon."
+          },
+          "implementation": {
+            "type": [
+              "string",
+              "array"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "Concise summary of what was changed and how it works."
+          },
+          "files": {
+            "type": [
+              "array",
+              "string"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "List of changed or target file paths included in this review."
+          },
+          "out_of_scope": {
+            "type": [
+              "string",
+              "array"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "Explicitly excluded changes, deferred follow-ups, or areas reviewers should not flag."
+          },
+          "unverified": {
+            "type": [
+              "string",
+              "array"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "Tests, environments, or edge cases not yet verified."
+          },
+          "focus": {
+            "type": [
+              "string",
+              "array"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "Specific risks, invariants, or questions reviewers should prioritize."
+          }
+        },
+        "required": [
+          "background",
+          "implementation"
+        ]
+      }
+    }
+  ],
+  "commands": [
+    {
+      "name": "review",
+      "prefix": "/",
+      "title": "代码审阅",
+      "description": "标准 — 审阅本地改动、PR、分支或指定文件（审阅/审查/评审/pr/diff/audit）",
+      "usage": "[target] [--effort low|medium|high] [--comment]"
+    }
+  ],
+  "events": [
+    "session.deleted",
+    "session.archived"
+  ],
+  "uiSlots": [
+    {
+      "kind": "tool_card",
+      "id": "review-brief-card",
+      "presentation": "tsx",
+      "entry": "ui/BriefCard.tsx",
+      "title": "审阅简报",
+      "icon": "file-search",
+      "tools": [
+        "review_brief"
+      ],
+      "order": 40,
+      "locales": {
+        "en": {
+          "title": "Review Brief"
+        }
+      }
+    },
+    {
+      "kind": "native_settings",
+      "id": "settings",
+      "title": "代码审阅",
+      "icon": "file-search",
+      "order": 40,
+      "locales": {
+        "en": {
+          "title": "Code Review"
+        }
+      }
+    },
+    {
+      "kind": "start_pane_item",
+      "id": "review-intent",
+      "title": "审阅简报",
+      "icon": "file-search",
+      "order": 40,
+      "locales": {
+        "en": {
+          "title": "Review Brief"
+        }
+      }
+    }
+  ],
+  "uiAssets": [
+    {
+      "path": "ui/BriefCard.tsx",
+      "sha256": "d2474761305b10bb92eb2a885167453e92d32d2cd60af5b0a64c45274523ebda",
+      "size": 24626
+    },
+    {
+      "path": "ui/i18n.ts",
+      "sha256": "4bbf7e584e62bd849ef578b7aaf4168752146a70aa249a4abd46be67e28323f9",
+      "size": 1572
+    },
+    {
+      "path": "ui/theme.ts",
+      "sha256": "631afeb3c97452241563642575d4d7c1611b1f4a916e7f9a6160f5907327cfbf",
+      "size": 1389
+    }
+  ]
+}

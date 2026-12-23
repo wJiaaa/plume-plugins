@@ -317,6 +317,51 @@
       "license": "MIT"
     },
     {
+      "id": "com.plumeai.review",
+      "kind": "plugin",
+      "source": "./plugins/com.plumeai.review",
+      "author": "Plume",
+      "category": "工作流",
+      "keywords": [
+        "review",
+        "code-review",
+        "audit",
+        "diff",
+        "pr",
+        "brief",
+        "代码审阅",
+        "审阅",
+        "代码审查",
+        "评审"
+      ],
+      "homepage": "https://github.com/wJiaaa/plume-plugins/tree/main/plugins/com.plumeai.review",
+      "license": "MIT"
+    },
+    {
+      "id": "com.plumeai.pull-requests",
+      "kind": "plugin",
+      "source": "./plugins/com.plumeai.pull-requests",
+      "author": "Plume",
+      "category": "工作流",
+      "keywords": [
+        "pull-requests",
+        "pr",
+        "mr",
+        "github",
+        "gitlab",
+        "gitee",
+        "gitea",
+        "forgejo",
+        "diff",
+        "review",
+        "拉取请求",
+        "代码托管",
+        "代码审查"
+      ],
+      "homepage": "https://github.com/wJiaaa/plume-plugins/tree/main/plugins/com.plumeai.pull-requests",
+      "license": "MIT"
+    },
+    {
       "id": "arxiv",
       "kind": "connector",
       "source": "./connectors/arxiv"

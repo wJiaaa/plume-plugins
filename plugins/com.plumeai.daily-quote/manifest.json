@@ -1,7 +1,7 @@
 {
   "manifestVersion": 2,
   "id": "com.plumeai.daily-quote",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "displayName": "每日一句",
   "description": "在新对话欢迎页、右侧灵感面板与设置页展示原生每日语录（mygo-tsx 试点），支持键盘切句、收藏夹与自定义语录。",
   "category": "appearance",
