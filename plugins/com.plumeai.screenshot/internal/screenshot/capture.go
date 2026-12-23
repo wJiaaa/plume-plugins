@@ -1,47 +1,14 @@
-// capture.go 实现截屏插件的交互式全屏采集触发、目录选择器交互与截后动作分发（剪贴板、导出、插入输入框、桌面钉图、取色）。
+// capture.go 实现截屏插件的交互式全屏采集触发与截后动作分发（剪贴板、导出、插入输入框、桌面钉图、取色）。
 package screenshot
 
 import (
 	"context"
-	"encoding/json"
 	"path/filepath"
 	"strings"
 
 	"github.com/wJiaaa/plume/pkg/pluginsdk"
 	"github.com/wJiaaa/plume/pkg/uischema"
 )
-
-func (p *Plugin) pickDirectory(ctx context.Context, host *pluginsdk.Host, gestureToken string, forDownload bool) {
-	m := messagesFor(host.Locale())
-	title := m.chooseDirTitleSave
-	if forDownload {
-		title = m.chooseDirTitleDL
-	}
-	raw, err := host.HostActionWithResult(ctx, uischema.HostAction{
-		Kind:         uischema.HostActionPickDirectory,
-		GestureToken: gestureToken,
-		Payload:      map[string]any{"title": title},
-	})
-	if err != nil || len(raw) == 0 {
-		return
-	}
-	var res struct {
-		Path      string `json:"path"`
-		Cancelled bool   `json:"cancelled"`
-	}
-	if json.Unmarshal(raw, &res) != nil || res.Cancelled || strings.TrimSpace(res.Path) == "" {
-		return
-	}
-	chosen := strings.TrimSpace(res.Path)
-	p.mutateAndPersist(ctx, host, func(s *Settings) {
-		if forDownload {
-			s.DownloadDir = chosen
-		} else {
-			s.SaveDir = chosen
-			s.AutoSave = true
-		}
-	}, false)
-}
 
 func (p *Plugin) runCapture(ctx context.Context, host *pluginsdk.Host, triggerGesture string) {
 	p.mu.Lock()
@@ -67,7 +34,7 @@ func (p *Plugin) runCapture(ctx context.Context, host *pluginsdk.Host, triggerGe
 				p.mu.Lock()
 				p.permStatus = guided
 				p.mu.Unlock()
-				p.publishSettings(ctx, host)
+				p.notifyTSXSurfaces(ctx, host)
 			}
 			return
 		}

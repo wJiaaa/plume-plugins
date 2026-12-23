@@ -53,7 +53,7 @@ func TestSettingsNormalizationAndFormatting(t *testing.T) {
 	}
 }
 
-func TestPluginEndToEndCaptureAndSettingsFlow(t *testing.T) {
+func TestPluginEndToEndCaptureAndTSXSettingsRPCFlow(t *testing.T) {
 	var (
 		mu              sync.Mutex
 		regAccelerators []string
@@ -63,7 +63,6 @@ func TestPluginEndToEndCaptureAndSettingsFlow(t *testing.T) {
 		pins            []pluginsdk.ScreenPinOpenRequest
 		overlayToasts   []pluginsdk.OverlayToastRequest
 		hostActions     []uischema.HostAction
-		publishedDocs   = map[string]uischema.Document{}
 		permGranted     = true
 		nextCapture     = pluginsdk.ScreenCaptureResult{
 			Action:       "copy",
@@ -147,68 +146,87 @@ func TestPluginEndToEndCaptureAndSettingsFlow(t *testing.T) {
 			var in pluginsdk.FileExportRequest
 			_ = json.Unmarshal(req.Payload, &in)
 			exports = append(exports, in)
-			return okCap(pluginsdk.FileExportResult{Path: "/Users/demo/Desktop/" + in.Filename, Size: 128})
+			return okCap(pluginsdk.FileExportResult{Path: "/tmp/plume-demo-desktop/" + in.Filename, Size: 128})
 		}),
 		plugintest.WithHostActionHandler(func(_ context.Context, act uischema.HostAction) (json.RawMessage, error) {
 			mu.Lock()
 			defer mu.Unlock()
 			hostActions = append(hostActions, act)
-			if act.Kind == uischema.HostActionPickDirectory {
-				return json.RawMessage(`{"path":"/Users/demo/Shots","cancelled":false}`), nil
-			}
 			return json.RawMessage(`{"ok":true}`), nil
 		}),
 	)
 
-	// 1. 启动自动注册默认热键 Alt+A 并发布 composer_item 与 native_settings。
-	waitUntil(t, 2*time.Second, "startup registration & publish", func() bool {
+	// 1. 启动自动注册默认热键 Alt+A 并仅发布 composer_item（不再发布旧声明式 native_settings）。
+	waitUntil(t, 2*time.Second, "startup registration & composer publish", func() bool {
+		hasComposer := false
 		for _, pub := range h.PublishedUIs() {
 			if len(pub.Document) > 0 {
 				if doc, derr := uischema.DecodeDocument(pub.Document); derr == nil {
-					mu.Lock()
-					publishedDocs[doc.ID] = doc
-					mu.Unlock()
+					if doc.Slot == uischema.SlotNativeSettings {
+						t.Errorf("迁移为 TSX 后不应再发布声明式 native_settings 文档")
+					}
+					if doc.ID == ComposerSlotID {
+						hasComposer = true
+					}
 				}
 			}
 		}
 		mu.Lock()
 		defer mu.Unlock()
-		return len(regAccelerators) > 0 && publishedDocs[ComposerSlotID].ID == ComposerSlotID && publishedDocs[SettingsSlotID].ID == SettingsSlotID
+		return len(regAccelerators) > 0 && hasComposer
 	})
 	mu.Lock()
 	if regAccelerators[0] != DefaultShortcut {
 		t.Fatalf("startup shortcut = %q, want %q", regAccelerators[0], DefaultShortcut)
 	}
-	if publishedDocs[ComposerSlotID].Icon != "camera" || publishedDocs[ComposerSlotID].Disabled {
-		t.Fatalf("unexpected initial composer_item: %+v", publishedDocs[ComposerSlotID])
-	}
 	mu.Unlock()
 
-	// 2. 开启自动插入并选择保存目录。
-	sendAction := func(actionID string, vals map[string]any, gesture string) {
-		t.Helper()
-		rawVals := make(map[string]json.RawMessage, len(vals))
-		for k, v := range vals {
-			b, _ := json.Marshal(v)
-			rawVals[k] = b
-		}
-		evRaw, _ := json.Marshal(uischema.ActionEvent{
-			DocumentID: SettingsSlotID, Slot: uischema.SlotNativeSettings,
-			Revision: 1, ActionID: actionID, Values: rawVals, GestureToken: gesture,
-		})
-		if err := h.TriggerUIAction(pluginapi.UIActionRequest{
-			SurfaceID: SettingsSlotID, SlotID: string(uischema.SlotNativeSettings),
-			ActionID: actionID, Payload: evRaw,
-		}); err != nil {
-			t.Fatalf("TriggerUIAction(%s): %v", actionID, err)
-		}
+	// 2. 挂载 TSX 设置表面并经 screenshot.state / screenshot.update RPC 读写配置，同时推送 screenshot.updated 事件。
+	const tsxSurfaceID = "ext:com.plumeai.screenshot:settings"
+	if err := h.MountUI(pluginapi.UIMountRequest{
+		SurfaceID: tsxSurfaceID,
+		SlotID:    SettingsSlotID,
+		Kind:      pluginapi.UISlotSettings,
+		MountSeq:  7,
+	}); err != nil {
+		t.Fatalf("MountUI(settings): %v", err)
 	}
-	sendAction("insert_into_composer", map[string]any{"insert_into_composer": true}, "")
-	sendAction("pick_save_dir", nil, "ui:1:1")
-	waitUntil(t, 2*time.Second, "pick_save_dir persisted", func() bool {
-		p.mu.Lock()
-		defer p.mu.Unlock()
-		return p.cfg.SaveDir == "/Users/demo/Shots" && p.cfg.InsertIntoComposer
+	stateResp, err := h.CallUIRPC(pluginapi.UIRPCRequest{
+		SurfaceID: tsxSurfaceID,
+		Method:    "screenshot.state",
+	})
+	if err != nil {
+		t.Fatalf("screenshot.state failed: %v", err)
+	}
+	var snap stateSnapshot
+	if err := json.Unmarshal(stateResp.Result, &snap); err != nil {
+		t.Fatalf("unmarshal screenshot.state: %v", err)
+	}
+	if !snap.Settings.Enabled || snap.Settings.ActiveShortcut != DefaultShortcut || !snap.Permission.Granted {
+		t.Fatalf("unexpected initial snapshot: %+v", snap)
+	}
+
+	updResp, err := h.CallUIRPC(pluginapi.UIRPCRequest{
+		SurfaceID: tsxSurfaceID,
+		Method:    "screenshot.update",
+		Args:      json.RawMessage(`{"insertIntoComposer":true,"saveDir":"/tmp/plume-demo-shots"}`),
+	})
+	if err != nil {
+		t.Fatalf("screenshot.update failed: %v", err)
+	}
+	if err := json.Unmarshal(updResp.Result, &snap); err != nil {
+		t.Fatalf("unmarshal screenshot.update: %v", err)
+	}
+	if !snap.Settings.InsertIntoComposer || snap.Settings.SaveDir != "/tmp/plume-demo-shots" || !snap.Settings.AutoSave {
+		t.Fatalf("unexpected updated snapshot: %+v", snap)
+	}
+	waitUntil(t, 2*time.Second, "screenshot.updated event pushed to mounted TSX surface", func() bool {
+		for _, pub := range h.PublishedUIs() {
+			if pub.SurfaceID == tsxSurfaceID && pub.Event == uiEventUpdated && pub.MountSeq == 7 {
+				return true
+			}
+		}
+		return false
 	})
 
 	// 3. 全局热键触发 -> copy 分发至剪贴板 + 自动保存目录 + 自动插入输入框 + 桌面浮卡。
@@ -220,12 +238,11 @@ func TestPluginEndToEndCaptureAndSettingsFlow(t *testing.T) {
 	waitUntil(t, 2*time.Second, "copy delivery", func() bool {
 		mu.Lock()
 		defer mu.Unlock()
-		// 因为 runCapture 在 ShowOverlayToast 返回后才释放 capturing 锁，须等锁释放再触发下一次热键。
 		return len(clipImages) == 1 && len(exports) == 1 && len(overlayToasts) == 1 && !p.capturing.Load()
 	})
 	mu.Lock()
-	if exports[0].Dir != "/Users/demo/Shots" {
-		t.Fatalf("auto-save export dir = %q, want /Users/demo/Shots", exports[0].Dir)
+	if exports[0].Dir != "/tmp/plume-demo-shots" {
+		t.Fatalf("auto-save export dir = %q, want /tmp/plume-demo-shots", exports[0].Dir)
 	}
 	foundDraft := false
 	for _, ha := range hostActions {
@@ -278,12 +295,18 @@ func TestPluginEndToEndCaptureAndSettingsFlow(t *testing.T) {
 		return len(pins) == 1 && pins[0].X == 12 && pins[0].Width == 400 && !p.capturing.Load()
 	})
 
-	// 5. 关闭输入框快捷按钮 -> composer_item 以 Disabled=true 隐藏态发布。
-	sendAction("show_in_composer", map[string]any{"show_in_composer": false}, "")
+	// 5. 经 RPC 关闭输入框快捷按钮 -> composer_item 以 Disabled=true 隐藏态发布。
+	if _, err := h.CallUIRPC(pluginapi.UIRPCRequest{
+		SurfaceID: tsxSurfaceID,
+		Method:    "screenshot.update",
+		Args:      json.RawMessage(`{"showInComposer":false}`),
+	}); err != nil {
+		t.Fatalf("screenshot.update showInComposer: %v", err)
+	}
 	waitUntil(t, 2*time.Second, "composer_item hidden", func() bool {
 		pubs := h.PublishedUIs()
 		for i := len(pubs) - 1; i >= 0; i-- {
-			if pubs[i].SurfaceID == ComposerSlotID {
+			if pubs[i].SurfaceID == ComposerSlotID && len(pubs[i].Document) > 0 {
 				doc, derr := uischema.DecodeDocument(pubs[i].Document)
 				return derr == nil && doc.Disabled
 			}
@@ -291,24 +314,22 @@ func TestPluginEndToEndCaptureAndSettingsFlow(t *testing.T) {
 		return false
 	})
 
-	// 6. 切换至英文 locale -> 设置文档标题切换为 Screenshot。
-	if err := h.EmitStateSync(pluginapi.StateSyncBody{
-		Scope:    pluginapi.StateScopeLocale,
-		Revision: 1,
-		Data:     json.RawMessage(`{"locale":"en"}`),
+	// 6. 恢复默认与卸载表面清理。
+	if _, err := h.CallUIRPC(pluginapi.UIRPCRequest{
+		SurfaceID: tsxSurfaceID,
+		Method:    "screenshot.reset",
 	}); err != nil {
-		t.Fatalf("EmitStateSync(locale=en): %v", err)
+		t.Fatalf("screenshot.reset failed: %v", err)
 	}
-	waitUntil(t, 2*time.Second, "english settings title", func() bool {
-		pubs := h.PublishedUIs()
-		for i := len(pubs) - 1; i >= 0; i-- {
-			if pubs[i].SurfaceID == SettingsSlotID {
-				doc, derr := uischema.DecodeDocument(pubs[i].Document)
-				return derr == nil && doc.Title == "Screenshot"
-			}
-		}
-		return false
-	})
+	if err := h.UnmountUI(pluginapi.UIUnmountBody{SurfaceID: tsxSurfaceID}); err != nil {
+		t.Fatalf("UnmountUI failed: %v", err)
+	}
+	p.mu.Lock()
+	remaining := len(p.mountedSurfaces)
+	p.mu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("UnmountUI 应清理已挂载表面，剩余 %d", remaining)
+	}
 }
 
 func TestShortcutConflictDedupAndPermissionDeniedGuide(t *testing.T) {
@@ -382,7 +403,7 @@ func TestShortcutConflictDedupAndPermissionDeniedGuide(t *testing.T) {
 	mu.Unlock()
 }
 
-func TestPluginHandshakeVersionMatchesManifestAndSlotInvokeSurvivesRPCCancel(t *testing.T) {
+func TestPluginManifestTSXSlotAndRPCCaptureSurvivesCancel(t *testing.T) {
 	raw, err := os.ReadFile(filepath.Join("..", "..", "manifest.json"))
 	if err != nil {
 		t.Fatalf("read manifest.json: %v", err)
@@ -390,6 +411,19 @@ func TestPluginHandshakeVersionMatchesManifestAndSlotInvokeSurvivesRPCCancel(t *
 	manifest, err := pluginapi.ParseManifest(raw)
 	if err != nil {
 		t.Fatalf("parse manifest.json: %v", err)
+	}
+
+	foundTSXSettings := false
+	for _, slot := range manifest.UISlots {
+		if slot.Kind == pluginapi.UISlotNativeSettings {
+			t.Fatal("manifest.json 不应再声明已清退的 native_settings 槽位")
+		}
+		if slot.Kind == pluginapi.UISlotSettings && slot.Presentation == pluginapi.PresentationTSX && slot.Entry == "ui/ScreenshotSettings.tsx" {
+			foundTSXSettings = true
+		}
+	}
+	if !foundTSXSettings {
+		t.Fatalf("manifest.json 应声明 presentation=tsx 的 settings 槽位，got=%+v", manifest.UISlots)
 	}
 
 	rpcReturned := make(chan struct{})
@@ -427,17 +461,21 @@ func TestPluginHandshakeVersionMatchesManifestAndSlotInvokeSurvivesRPCCancel(t *
 		t.Fatalf("Hello.PluginVersion = %q, want manifest.json version %q", got, manifest.Version)
 	}
 
-	if _, err := h.CallUIRPC(pluginapi.UIRPCRequest{SurfaceID: ComposerSlotID, Method: "slot.invoke"}); err != nil {
-		t.Fatalf("slot.invoke rpc failed: %v", err)
+	if _, err := h.CallUIRPC(pluginapi.UIRPCRequest{
+		SurfaceID: "ext:com.plumeai.screenshot:settings",
+		Method:    "screenshot.trigger",
+		Args:      json.RawMessage(`{"gestureToken":"tok-1"}`),
+	}); err != nil {
+		t.Fatalf("screenshot.trigger rpc failed: %v", err)
 	}
 	close(rpcReturned)
 
 	select {
 	case err := <-captureDone:
 		if err != nil {
-			t.Fatalf("slot.invoke capture context was cancelled after RPC return: %v", err)
+			t.Fatalf("screenshot.trigger capture context was cancelled after RPC return: %v", err)
 		}
 	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for slot.invoke interactive capture")
+		t.Fatal("timed out waiting for screenshot.trigger interactive capture")
 	}
 }

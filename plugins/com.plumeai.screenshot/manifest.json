@@ -1,13 +1,15 @@
 {
   "manifestVersion": 2,
   "id": "com.plumeai.screenshot",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "displayName": "截屏",
   "description": "全局快捷键定格截屏、取色放大镜、原地标注与桌面钉图",
+  "category": "extension",
+  "icon": "camera",
   "api": {
     "major": 2,
-    "minMinor": 2,
-    "maxMinor": 2
+    "minMinor": 10,
+    "maxMinor": 10
   },
   "runtime": "native-bin",
   "artifacts": {
@@ -48,28 +50,59 @@
     },
     {
       "name": "ui.publish",
-      "reason": "发布原生设置页与对话输入框圆形截屏快捷按钮"
+      "reason": "发布对话输入框圆形截屏快捷按钮并向原生 TSX 设置页推送实时状态更新"
     },
     {
       "name": "ui.host_action",
-      "reason": "选择保存目录、将截屏插入当前对话输入框并展示状态通知"
+      "reason": "将截屏插入当前对话输入框并展示状态通知"
     }
   ],
   "uiSlots": [
     {
-      "kind": "native_settings",
+      "kind": "settings",
       "id": "settings",
+      "presentation": "tsx",
+      "entry": "ui/ScreenshotSettings.tsx",
       "title": "截屏",
+      "description": "全局快捷键定格截屏、取色放大镜、原地标注与桌面钉图",
       "icon": "camera",
       "settingsNavGroup": "agent",
-      "order": 70
+      "order": 70,
+      "locales": {
+        "en": {
+          "title": "Screenshot",
+          "description": "Global hotkey screen capture, color loupe, in-place annotation, and desktop pinning"
+        }
+      }
     },
     {
       "kind": "composer_item",
       "id": "capture",
       "title": "截屏",
       "icon": "camera",
-      "order": 10
+      "order": 10,
+      "locales": {
+        "en": {
+          "title": "Screenshot"
+        }
+      }
+    }
+  ],
+  "uiAssets": [
+    {
+      "path": "ui/ScreenshotSettings.tsx",
+      "sha256": "6fa56d8212e77cadb186e246d1dc5bc925eb7ce680d4d3b0fa9b2d46a33a31fb",
+      "size": 25163
+    },
+    {
+      "path": "ui/i18n.ts",
+      "sha256": "b604c367adc0747e1a53fb1963880d978c9ef981b1ef757a6051abf70e8d36f7",
+      "size": 8247
+    },
+    {
+      "path": "ui/theme.ts",
+      "sha256": "8af869e1d4f3e27942fcbd1fbdb141c942fcbf949972473edf7c62682559ff62",
+      "size": 2616
     }
   ],
   "activation": {

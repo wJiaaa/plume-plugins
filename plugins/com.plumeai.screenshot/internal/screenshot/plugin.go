@@ -1,5 +1,5 @@
 // plugin.go 装配 com.plumeai.screenshot 的 pluginsdk.Server，
-// 编排启动加载、全局热键绑定与冲突去重、权限检测、交互式截屏结果分发（剪贴板/落盘/插框/钉图/取色）与设置实时响应。
+// 编排启动加载、全局热键绑定与冲突去重、权限检测、TSX 设置页 ui.rpc/事件推送与输入框轻槽位发布。
 package screenshot
 
 import (
@@ -17,10 +17,50 @@ import (
 	"github.com/wJiaaa/plume/pkg/uischema"
 )
 
+const uiEventUpdated = "screenshot.updated"
+
 // Options 配置截屏插件的可选平台与时钟覆盖（留空时走运行期默认实现）。
 type Options struct {
 	GOOS  string
 	NowFn func() time.Time
+}
+
+type mountedTSXSurface struct {
+	surfaceID string
+	slotID    string
+	mountSeq  uint64
+}
+
+type settingsDTO struct {
+	Enabled            bool   `json:"enabled"`
+	Shortcut           string `json:"shortcut"`
+	ShortcutDisabled   bool   `json:"shortcutDisabled"`
+	ActiveShortcut     string `json:"activeShortcut"`
+	SaveDir            string `json:"saveDir"`
+	DownloadDir        string `json:"downloadDir"`
+	AutoSave           bool   `json:"autoSave"`
+	OpenEditor         bool   `json:"openEditor"`
+	InsertIntoComposer bool   `json:"insertIntoComposer"`
+	CopyToClipboard    bool   `json:"copyToClipboard"`
+	ShowInComposer     bool   `json:"showInComposer"`
+}
+
+type stateSnapshot struct {
+	GOOS           string                           `json:"goos"`
+	Settings       settingsDTO                      `json:"settings"`
+	ShortcutStatus pluginsdk.ShortcutStatusResult   `json:"shortcutStatus"`
+	Permission     pluginsdk.ScreenPermissionResult `json:"permission"`
+}
+
+type settingsPatch struct {
+	Enabled            *bool   `json:"enabled"`
+	Shortcut           *string `json:"shortcut"`
+	SaveDir            *string `json:"saveDir"`
+	DownloadDir        *string `json:"downloadDir"`
+	OpenEditor         *bool   `json:"openEditor"`
+	InsertIntoComposer *bool   `json:"insertIntoComposer"`
+	CopyToClipboard    *bool   `json:"copyToClipboard"`
+	ShowInComposer     *bool   `json:"showInComposer"`
 }
 
 // Plugin 是 com.plumeai.screenshot 独立原生插件的主控制器。
@@ -29,13 +69,13 @@ type Plugin struct {
 	goos   string
 	nowFn  func() time.Time
 
-	mu          sync.Mutex
-	cfg         Settings
-	hkStatus    pluginsdk.ShortcutStatusResult
-	permStatus  pluginsdk.ScreenPermissionResult
-	settingsRev uint64
-	composerRev uint64
-	capturing   atomic.Bool
+	mu              sync.Mutex
+	cfg             Settings
+	hkStatus        pluginsdk.ShortcutStatusResult
+	permStatus      pluginsdk.ScreenPermissionResult
+	composerRev     uint64
+	mountedSurfaces map[string]mountedTSXSurface
+	capturing       atomic.Bool
 }
 
 // New 构造并装配 com.plumeai.screenshot 插件服务端实例。
@@ -51,13 +91,14 @@ func New(opts Options) (*Plugin, error) {
 	srv := pluginsdk.New(pluginapi.Identity{
 		ID:      PluginID,
 		Version: PluginVersion,
-		API:     pluginapi.V2_2Range,
+		API:     pluginapi.V2_10Range,
 	})
 	p := &Plugin{
-		server: srv,
-		goos:   goos,
-		nowFn:  nowFn,
-		cfg:    DefaultSettings(),
+		server:          srv,
+		goos:            goos,
+		nowFn:           nowFn,
+		cfg:             DefaultSettings(),
+		mountedSurfaces: make(map[string]mountedTSXSurface),
 	}
 	if err := p.registerHandlers(); err != nil {
 		return nil, err
@@ -78,6 +119,9 @@ func (p *Plugin) registerHandlers() error {
 	if err := p.server.OnUIMount(p.handleUIMount); err != nil {
 		return err
 	}
+	if err := p.server.OnUIUnmount(p.handleUIUnmount); err != nil {
+		return err
+	}
 	if err := p.server.OnLocaleChanged(p.handleLocaleChanged); err != nil {
 		return err
 	}
@@ -91,7 +135,8 @@ func (p *Plugin) handleStarted(ctx context.Context, host *pluginsdk.Host) {
 	p.loadSettings(ctx, host)
 	p.refreshPermission(ctx, host)
 	p.syncShortcut(ctx, host, true)
-	p.publishAll(ctx, host)
+	p.publishComposerItem(ctx, host)
+	p.notifyTSXSurfaces(ctx, host)
 }
 
 func (p *Plugin) handleShortcutTriggered(ctx context.Context, ev pluginapi.ShortcutTriggeredEvent, host *pluginsdk.Host) error {
@@ -102,103 +147,154 @@ func (p *Plugin) handleShortcutTriggered(ctx context.Context, ev pluginapi.Short
 	return nil
 }
 
-func (p *Plugin) handleUIMount(ctx context.Context, _ pluginapi.UIMountRequest, host *pluginsdk.Host) error {
-	p.refreshPermission(ctx, host)
-	p.publishAll(ctx, host)
+func (p *Plugin) handleUIMount(ctx context.Context, req pluginapi.UIMountRequest, host *pluginsdk.Host) error {
+	if req.SlotID == SettingsSlotID && strings.TrimSpace(req.SurfaceID) != "" {
+		p.mu.Lock()
+		p.mountedSurfaces[req.SurfaceID] = mountedTSXSurface{
+			surfaceID: req.SurfaceID,
+			slotID:    req.SlotID,
+			mountSeq:  req.MountSeq,
+		}
+		p.mu.Unlock()
+		p.refreshPermission(ctx, host)
+		p.notifyTSXSurfaces(ctx, host)
+	}
+	p.publishComposerItem(ctx, host)
+	return nil
+}
+
+func (p *Plugin) handleUIUnmount(_ context.Context, body pluginapi.UIUnmountBody, _ *pluginsdk.Host) error {
+	p.mu.Lock()
+	delete(p.mountedSurfaces, body.SurfaceID)
+	p.mu.Unlock()
 	return nil
 }
 
 func (p *Plugin) handleLocaleChanged(ctx context.Context, _ string, host *pluginsdk.Host) error {
-	p.publishAll(ctx, host)
+	p.publishComposerItem(ctx, host)
 	return nil
-}
-
-func (p *Plugin) handleUIRPC(ctx context.Context, req pluginapi.UIRPCRequest, host *pluginsdk.Host) (pluginapi.UIRPCResponse, error) {
-	if req.Method == "slot.invoke" {
-		// 因为 ui.rpc 返回后宿主会立即取消当次请求 ctx，所以后台截屏必须脱离请求取消信号。
-		go p.runCapture(context.WithoutCancel(ctx), host, "")
-		return pluginapi.UIRPCResponse{Result: json.RawMessage(`{"ok":true}`)}, nil
-	}
-	return pluginapi.UIRPCResponse{}, pluginapi.NewError(pluginapi.CodeUnsupported, "unsupported ui.rpc method")
 }
 
 func (p *Plugin) handleUIAction(ctx context.Context, req pluginapi.UIActionRequest, host *pluginsdk.Host) error {
 	actionID := req.ActionID
-	var values map[string]json.RawMessage
 	gestureToken := ""
 	if len(req.Payload) > 0 {
 		if ev, err := pluginsdk.DecodeUIActionEvent(req); err == nil {
 			if ev.ActionID != "" {
 				actionID = ev.ActionID
 			}
-			values = ev.Values
 			gestureToken = ev.GestureToken
 		}
 	}
-
-	switch actionID {
-	case ComposerSlotID, "trigger_capture":
+	if actionID == ComposerSlotID {
 		go p.runCapture(context.WithoutCancel(ctx), host, gestureToken)
-		return nil
-	case "enabled":
-		if on, ok := decodeBoolValue(values, "enabled"); ok {
-			p.mutateAndPersist(ctx, host, func(s *Settings) { s.Enabled = BoolPtr(on) }, true)
+	}
+	return nil
+}
+
+func (p *Plugin) handleUIRPC(ctx context.Context, req pluginapi.UIRPCRequest, host *pluginsdk.Host) (pluginapi.UIRPCResponse, error) {
+	switch req.Method {
+	case "slot.invoke":
+		// 因为 ui.rpc 返回后宿主会立即取消当次请求 ctx，所以后台截屏必须脱离请求取消信号。
+		go p.runCapture(context.WithoutCancel(ctx), host, "")
+		return marshalRPC(map[string]any{"ok": true})
+	case "screenshot.state":
+		p.refreshPermission(ctx, host)
+		return marshalRPC(p.snapshot())
+	case "screenshot.update":
+		var patch settingsPatch
+		if len(req.Args) > 0 {
+			if err := json.Unmarshal(req.Args, &patch); err != nil {
+				return pluginapi.UIRPCResponse{}, pluginapi.NewError(pluginapi.CodeInvalidArgument, "invalid screenshot.update args")
+			}
 		}
-	case "shortcut":
-		if raw, ok := decodeStringValue(values, "shortcut"); ok {
-			norm := NormalizeOptionalShortcut(raw)
-			p.mutateAndPersist(ctx, host, func(s *Settings) {
+		resyncShortcut := patch.Enabled != nil || patch.Shortcut != nil
+		p.mutateAndPersist(ctx, host, func(s *Settings) {
+			if patch.Enabled != nil {
+				s.Enabled = BoolPtr(*patch.Enabled)
+			}
+			if patch.Shortcut != nil {
+				norm := NormalizeOptionalShortcut(*patch.Shortcut)
 				s.Shortcut = norm
 				s.ShortcutDisabled = norm == ""
 				s.ConflictNotified = false
-			}, true)
-		}
-	case "show_in_composer":
-		if on, ok := decodeBoolValue(values, "show_in_composer"); ok {
-			p.mutateAndPersist(ctx, host, func(s *Settings) { s.ShowInComposer = BoolPtr(on) }, false)
-		}
-	case "open_editor":
-		if on, ok := decodeBoolValue(values, "open_editor"); ok {
-			p.mutateAndPersist(ctx, host, func(s *Settings) { s.OpenEditor = BoolPtr(on) }, false)
-		}
-	case "insert_into_composer":
-		if on, ok := decodeBoolValue(values, "insert_into_composer"); ok {
-			p.mutateAndPersist(ctx, host, func(s *Settings) { s.InsertIntoComposer = on }, false)
-		}
-	case "copy_to_clipboard":
-		if on, ok := decodeBoolValue(values, "copy_to_clipboard"); ok {
-			p.mutateAndPersist(ctx, host, func(s *Settings) { s.CopyToClipboard = BoolPtr(on) }, false)
-		}
-	case "clear_save_dir":
-		p.mutateAndPersist(ctx, host, func(s *Settings) {
-			s.SaveDir = ""
-			s.AutoSave = false
-		}, false)
-	case "clear_download_dir":
-		p.mutateAndPersist(ctx, host, func(s *Settings) { s.DownloadDir = "" }, false)
-	case "pick_save_dir":
-		go p.pickDirectory(context.WithoutCancel(ctx), host, gestureToken, false)
-	case "pick_download_dir":
-		go p.pickDirectory(context.WithoutCancel(ctx), host, gestureToken, true)
-	case "check_perm":
-		p.refreshPermission(ctx, host)
-		p.publishSettings(ctx, host)
-	case "open_perm":
-		go func() {
-			gCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
-			defer cancel()
-			if res, err := host.Screen().PermissionGuide(gCtx); err == nil {
-				p.mu.Lock()
-				p.permStatus = res
-				p.mu.Unlock()
-				p.publishSettings(gCtx, host)
 			}
-		}()
-	case "reset_defaults":
+			if patch.SaveDir != nil {
+				dir := strings.TrimSpace(*patch.SaveDir)
+				s.SaveDir = dir
+				s.AutoSave = dir != ""
+			}
+			if patch.DownloadDir != nil {
+				s.DownloadDir = strings.TrimSpace(*patch.DownloadDir)
+			}
+			if patch.OpenEditor != nil {
+				s.OpenEditor = BoolPtr(*patch.OpenEditor)
+			}
+			if patch.InsertIntoComposer != nil {
+				s.InsertIntoComposer = *patch.InsertIntoComposer
+			}
+			if patch.CopyToClipboard != nil {
+				s.CopyToClipboard = BoolPtr(*patch.CopyToClipboard)
+			}
+			if patch.ShowInComposer != nil {
+				s.ShowInComposer = BoolPtr(*patch.ShowInComposer)
+			}
+		}, resyncShortcut)
+		return marshalRPC(p.snapshot())
+	case "screenshot.trigger":
+		var in struct {
+			GestureToken string `json:"gestureToken"`
+		}
+		if len(req.Args) > 0 {
+			_ = json.Unmarshal(req.Args, &in)
+		}
+		go p.runCapture(context.WithoutCancel(ctx), host, strings.TrimSpace(in.GestureToken))
+		return marshalRPC(map[string]any{"ok": true})
+	case "screenshot.permission.check":
+		p.refreshPermission(ctx, host)
+		p.notifyTSXSurfaces(ctx, host)
+		return marshalRPC(p.snapshot())
+	case "screenshot.permission.guide":
+		gCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		if res, err := host.Screen().PermissionGuide(gCtx); err == nil {
+			p.mu.Lock()
+			p.permStatus = res
+			p.mu.Unlock()
+			p.notifyTSXSurfaces(gCtx, host)
+		}
+		return marshalRPC(p.snapshot())
+	case "screenshot.reset":
 		p.mutateAndPersist(ctx, host, func(s *Settings) { *s = DefaultSettings() }, true)
 		p.notify(ctx, host, messagesFor(host.Locale()).resetDoneToast, "", "success")
+		return marshalRPC(p.snapshot())
+	default:
+		return pluginapi.UIRPCResponse{}, pluginapi.NewError(pluginapi.CodeUnsupported, "unsupported ui.rpc method")
 	}
-	return nil
+}
+
+func (p *Plugin) snapshot() stateSnapshot {
+	p.mu.Lock()
+	cfg, hk, perm := p.cfg, p.hkStatus, p.permStatus
+	p.mu.Unlock()
+	return stateSnapshot{
+		GOOS: p.goos,
+		Settings: settingsDTO{
+			Enabled:            cfg.EffectiveEnabled(),
+			Shortcut:           cfg.Shortcut,
+			ShortcutDisabled:   cfg.ShortcutDisabled,
+			ActiveShortcut:     cfg.ActiveShortcut(),
+			SaveDir:            cfg.SaveDir,
+			DownloadDir:        cfg.DownloadDir,
+			AutoSave:           cfg.AutoSave,
+			OpenEditor:         cfg.EffectiveOpenEditor(),
+			InsertIntoComposer: cfg.InsertIntoComposer,
+			CopyToClipboard:    cfg.EffectiveCopyToClipboard(),
+			ShowInComposer:     cfg.EffectiveShowInComposer(),
+		},
+		ShortcutStatus: hk,
+		Permission:     perm,
+	}
 }
 
 func (p *Plugin) loadSettings(ctx context.Context, host *pluginsdk.Host) {
@@ -226,7 +322,8 @@ func (p *Plugin) mutateAndPersist(ctx context.Context, host *pluginsdk.Host, fn 
 	if resyncShortcut {
 		p.syncShortcut(ctx, host, false)
 	}
-	p.publishAll(ctx, host)
+	p.publishComposerItem(ctx, host)
+	p.notifyTSXSurfaces(ctx, host)
 }
 
 func (p *Plugin) syncShortcut(ctx context.Context, host *pluginsdk.Host, startup bool) {
@@ -280,43 +377,57 @@ func (p *Plugin) refreshPermission(ctx context.Context, host *pluginsdk.Host) {
 	p.mu.Unlock()
 }
 
-func (p *Plugin) publishAll(ctx context.Context, host *pluginsdk.Host) {
-	p.publishComposerItem(ctx, host)
-	p.publishSettings(ctx, host)
-}
-
-func (p *Plugin) publishSettings(ctx context.Context, host *pluginsdk.Host) {
-	p.mu.Lock()
-	p.settingsRev++
-	rev, cfg, hk, perm := p.settingsRev, p.cfg, p.hkStatus, p.permStatus
-	p.mu.Unlock()
-	doc := BuildSettingsDocument(host.Locale(), p.goos, cfg, hk, perm)
-	_ = publishExplicit(ctx, host, rev, doc)
-}
-
 func (p *Plugin) publishComposerItem(ctx context.Context, host *pluginsdk.Host) {
 	p.mu.Lock()
 	p.composerRev++
 	rev, cfg := p.composerRev, p.cfg
 	p.mu.Unlock()
 	doc := BuildComposerItemDocument(host.Locale(), p.goos, cfg)
-	_ = publishExplicit(ctx, host, rev, doc)
-}
-
-func publishExplicit(ctx context.Context, host *pluginsdk.Host, rev uint64, doc uischema.Document) error {
 	if err := doc.Validate(); err != nil {
-		return err
+		return
 	}
 	raw, err := json.Marshal(doc)
 	if err != nil {
-		return err
+		return
 	}
-	return host.PublishUI(ctx, pluginapi.UIPublishBody{
+	_ = host.PublishUI(ctx, pluginapi.UIPublishBody{
 		SurfaceID: doc.ID,
 		SlotID:    string(doc.Slot),
 		Revision:  rev,
 		Document:  raw,
 	})
+}
+
+func (p *Plugin) notifyTSXSurfaces(ctx context.Context, host *pluginsdk.Host) {
+	if host == nil {
+		return
+	}
+	p.mu.Lock()
+	if len(p.mountedSurfaces) == 0 {
+		p.mu.Unlock()
+		return
+	}
+	surfaces := make([]mountedTSXSurface, 0, len(p.mountedSurfaces))
+	for _, s := range p.mountedSurfaces {
+		surfaces = append(surfaces, s)
+	}
+	p.mu.Unlock()
+
+	raw, err := json.Marshal(p.snapshot())
+	if err != nil {
+		return
+	}
+	pubCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 1500*time.Millisecond)
+	defer cancel()
+	for _, surf := range surfaces {
+		_ = host.PublishUI(pubCtx, pluginapi.UIPublishBody{
+			SurfaceID: surf.surfaceID,
+			SlotID:    surf.slotID,
+			MountSeq:  surf.mountSeq,
+			Event:     uiEventUpdated,
+			Payload:   raw,
+		})
+	}
 }
 
 func (p *Plugin) notify(ctx context.Context, host *pluginsdk.Host, title, body, level string) {
@@ -330,28 +441,12 @@ func (p *Plugin) notify(ctx context.Context, host *pluginsdk.Host, title, body, 
 	})
 }
 
-func decodeBoolValue(vals map[string]json.RawMessage, key string) (bool, bool) {
-	raw, ok := vals[key]
-	if !ok || len(raw) == 0 {
-		return false, false
+func marshalRPC(v any) (pluginapi.UIRPCResponse, error) {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return pluginapi.UIRPCResponse{}, err
 	}
-	var out bool
-	if err := json.Unmarshal(raw, &out); err != nil {
-		return false, false
-	}
-	return out, true
-}
-
-func decodeStringValue(vals map[string]json.RawMessage, key string) (string, bool) {
-	raw, ok := vals[key]
-	if !ok || len(raw) == 0 {
-		return "", false
-	}
-	var out string
-	if err := json.Unmarshal(raw, &out); err != nil {
-		return "", false
-	}
-	return out, true
+	return pluginapi.UIRPCResponse{Result: raw}, nil
 }
 
 // String 返回调试用插件标识。
