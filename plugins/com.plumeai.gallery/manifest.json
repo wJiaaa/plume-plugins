@@ -77,8 +77,8 @@
   "uiAssets": [
     {
       "path": "ui/GalleryAlbum.tsx",
-      "sha256": "07a41728870637b781685d18d7bd7f6bfcd33310494ae64d6d4716042c72900e",
-      "size": 20037
+      "sha256": "b615a6061bdfcc4b96eb06e1df5d7a5367fd5dfb526519695101b7b9ed13fffa",
+      "size": 20093
     },
     {
       "path": "ui/GalleryDetail.tsx",
@@ -92,8 +92,8 @@
     },
     {
       "path": "ui/GalleryFactsSection.tsx",
-      "sha256": "869ba183d7494e7fca1ea5245764e10ac87a0770358e68e5fc883a3134021823",
-      "size": 11173
+      "sha256": "58575c1bda67f19709e60ee044111f4efa2ca979a0cff451df1b6c7c2652acfa",
+      "size": 11197
     },
     {
       "path": "ui/GalleryLightbox.tsx",

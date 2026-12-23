@@ -349,7 +349,7 @@ export function GalleryAlbum(props: {
                 >
                   <PlumeTextField
                     key="gallery-search-input"
-                    value={props.searchQuery}
+                    value={() => props.searchQuery()}
                     prefixIcon="search"
                     clearable
                     height={30}
@@ -384,7 +384,7 @@ export function GalleryAlbum(props: {
                 }}
               >
                 <Row style={{ wrap: true, align: "center", gap: 6 }}>
-                  <For each={props.filterChips}>
+                  <For each={() => props.filterChips()}>
                     {(chip: { id: GalleryCategory; label: string; count: number }) => {
                       const isSelected = () => props.category() === chip.id
                       return (
@@ -405,9 +405,9 @@ export function GalleryAlbum(props: {
                   <PlumeSelect
                     key="gallery-session-filter"
                     label={() => props.copy().sessionFilterLabel}
-                    value={props.selectedSession}
+                    value={() => props.selectedSession()}
                     placeholder={() => props.copy().allSessions}
-                    options={props.sessionOptionsJSON}
+                    options={() => props.sessionOptionsJSON()}
                     width={200}
                     height={28}
                     onChange={props.onUpdateSession}
@@ -443,7 +443,7 @@ export function GalleryAlbum(props: {
                     color: () => props.theme().danger,
                   }}
                 >
-                  {props.errorText}
+                  {() => props.errorText()}
                 </Text>
                 <PlumeButton
                   key="gallery-error-retry"
@@ -525,7 +525,7 @@ export function GalleryAlbum(props: {
                 >
                   {() => props.copy().noMatch}
                 </Text>
-                <Show when={props.hasActiveFilter}>
+                <Show when={() => props.hasActiveFilter()}>
                   <PlumeButton
                     key="gallery-clear-filters"
                     text={() => props.copy().clearFilters}
@@ -539,7 +539,7 @@ export function GalleryAlbum(props: {
 
             <Show when={() => props.visibleItems().length > 0}>
               <Column key="gallery-grid" style={{ width: "fill" }}>
-                <For each={props.daySections}>
+                <For each={() => props.daySections()}>
                   {(group: { sec: DaySection; rows: PlacedRow[] }) => (
                     <Column
                       key={`gallery-day-${group.sec.key}`}

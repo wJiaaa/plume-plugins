@@ -38,7 +38,7 @@ export function GalleryDetailSessionHeader(props: {
     <Column key="gallery-detail-session-sec" style={{ width: "fill" }}>
       <Box
         key="gallery-detail-session"
-        label={props.sessionTitle}
+        label={() => props.sessionTitle()}
         onHover={(inH: boolean) => setSessionHovered(inH)}
         onClick={() => {
           if (props.hasSession()) props.onOpenSession()
@@ -57,7 +57,7 @@ export function GalleryDetailSessionHeader(props: {
             color: () => props.theme().ink,
           }}
         >
-          {props.sessionTitle}
+          {() => props.sessionTitle()}
         </Text>
       </Box>
 
@@ -70,7 +70,7 @@ export function GalleryDetailSessionHeader(props: {
             color: () => props.theme().inkFaint,
           }}
         >
-          {props.whenAndProject}
+          {() => props.whenAndProject()}
         </Text>
       </Show>
 
