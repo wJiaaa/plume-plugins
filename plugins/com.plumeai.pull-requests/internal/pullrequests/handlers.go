@@ -4,7 +4,6 @@ package pullrequests
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"sort"
 	"strconv"
 	"strings"
@@ -37,10 +36,13 @@ func (s *pluginServer) handleReadPRTool(ctx context.Context, run pluginsdk.ToolR
 	if err := s.waitReady(ctx); err != nil {
 		return pluginapi.ToolResult{}, err
 	}
+	host := s.effectiveHost(run.Host)
+	loc := s.currentLocale(host)
+
 	var in readPRInput
 	if err := json.Unmarshal(run.Call.Input, &in); err != nil {
 		return pluginapi.ToolResult{
-			Content:    "参数解析失败：" + err.Error(),
+			Content:    formatToolParseArgsError(loc, err),
 			IsError:    true,
 			Uneventful: true,
 		}, nil
@@ -48,7 +50,7 @@ func (s *pluginServer) handleReadPRTool(ctx context.Context, run pluginsdk.ToolR
 	repo := strings.TrimSpace(in.Repo)
 	if repo == "" || in.Number <= 0 {
 		return pluginapi.ToolResult{
-			Content:    "参数错误：必须提供有效的 repo（如 owner/repo）与正整数 number。",
+			Content:    formatToolInvalidRepoOrNumError(loc),
 			IsError:    true,
 			Uneventful: true,
 		}, nil
@@ -65,19 +67,18 @@ func (s *pluginServer) handleReadPRTool(ctx context.Context, run pluginsdk.ToolR
 	accountID, err := s.service.ResolveAccountIDForTool(in.AccountID, repo, in.Number)
 	if err != nil {
 		return pluginapi.ToolResult{
-			Content: "无法定位已启用的托管账号：" + RedactText(err.Error()),
+			Content: formatToolResolveAccountError(loc, err),
 			IsError: true,
 		}, nil
 	}
 
-	host := s.effectiveHost(run.Host)
 	det, _, err := s.service.LoadDetail(ctx, host, accountID, repo, in.Number, LoadDetailOptions{
 		IncludeDiff:     incDiff,
 		IncludeComments: incComments,
 	})
 	if err != nil {
 		return pluginapi.ToolResult{
-			Content: "读取拉取请求失败：" + formatUserFacingError(s.currentLocale(host), err),
+			Content: formatToolReadFailedError(loc, err),
 			IsError: true,
 		}, nil
 	}
@@ -97,7 +98,7 @@ func (s *pluginServer) handleReadPRTool(ctx context.Context, run pluginsdk.ToolR
 	})
 	return pluginapi.ToolResult{
 		Content: text,
-		Summary: fmt.Sprintf("只读拉取 %s #%d（%d 个变更文件）", det.Summary.RepoFullName, det.Summary.Number, det.Diff.TotalFiles),
+		Summary: formatToolReadSummary(loc, det.Summary.RepoFullName, det.Summary.Number, det.Diff.TotalFiles),
 		Details: detailsBytes,
 	}, nil
 }
@@ -476,7 +477,7 @@ func (s *pluginServer) handlePRAction(ctx context.Context, req PRActionRequest, 
 		}, nil
 
 	case prActionReviewAgent, prActionAskAgent:
-		prompt := buildAgentHandoffPrompt(coord.Summary, req.ActionID == prActionAskAgent, req.Body)
+		prompt := buildAgentHandoffPrompt(s.currentLocale(host), coord.Summary, req.ActionID == prActionAskAgent, req.Body)
 		return PRActionResponse{
 			OK:         true,
 			PromptText: prompt,

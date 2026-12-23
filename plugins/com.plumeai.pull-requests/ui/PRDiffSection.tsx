@@ -10,7 +10,7 @@ import {
   PlumeSegmented,
 } from "mygo/go"
 import type { PRCopy } from "./i18n"
-import { fileStatusLook, inkTint, withAlpha, type ThemeTokens } from "./theme"
+import { fileStatusLook, inkTint, type ThemeTokens } from "./theme"
 import type { PRDetailResponse, PRFile, PRPatchResponse } from "./types"
 
 interface PatchEntry {
@@ -20,20 +20,29 @@ interface PatchEntry {
   resp?: PRPatchResponse
 }
 
+function splitDisplayPath(fp: string): { dir: string; name: string } {
+  const clean = (fp || "").trim().replace(/^\/+/, "")
+  const idx = clean.lastIndexOf("/")
+  if (idx <= 0) return { dir: "", name: clean }
+  return { dir: clean.slice(0, idx), name: clean.slice(idx + 1) }
+}
+
 export function PRDiffSection(props: {
   prId: () => string
   detail: () => PRDetailResponse
   surfaceWidth: () => number
+  invalidateSeq: () => number
   copy: () => PRCopy
   th: () => ThemeTokens
 }) {
   const [split, setSplit] = createSignal(false)
-  const [wrap, setWrap] = createSignal(false)
+  // 原版默认开启自动换行（diffWrap = true）
+  const [wrap, setWrap] = createSignal(true)
   const [openFiles, setOpenFiles] = createSignal<Record<string, boolean>>({})
   const [patches, setPatches] = createSignal<Record<string, PatchEntry>>({})
 
   const files = createMemo(() => props.detail().files || [])
-  const canSplit = createMemo(() => props.surfaceWidth() >= 780)
+  const canSplit = createMemo(() => props.surfaceWidth() >= 760)
   const totals = createMemo(() => {
     let added = 0
     let removed = 0
@@ -44,13 +53,13 @@ export function PRDiffSection(props: {
     return { added, removed }
   })
 
-  const fileKey = (fp: string) => `${props.prId()}::${fp}`
+  const fileKey = (fp: string) => `${props.prId()}::${props.invalidateSeq()}::${fp}`
 
   const isFileOpen = (f: PRFile): boolean => {
     const map = openFiles()
     const k = fileKey(f.path)
     if (k in map) return map[k]
-    return files().length <= 3 && Boolean(f.inlinePatch) && !f.binary
+    return false
   }
 
   const anyExpanded = createMemo(() => files().some((f) => isFileOpen(f)))
@@ -61,11 +70,12 @@ export function PRDiffSection(props: {
     const cur = patches()[k]
     if (cur && (cur.loading || cur.loaded)) return
 
+    const reqPrId = props.prId()
     setPatches((prev) => ({ ...prev, [k]: { loading: true, loaded: false, error: "" } }))
     void (async () => {
       try {
         const resp = (await PlumeHost.rpc("pr.patch", {
-          itemId: props.prId(),
+          itemId: reqPrId,
           filePath: f.path,
           patchRef: f.patchRef || "",
           version: f.version || "",
@@ -97,57 +107,78 @@ export function PRDiffSection(props: {
     setOpenFiles(nextMap)
   }
 
-  const copyPath = (fp: string) => {
-    void PlumeHost.copyText(fp)
-    PlumeHost.notify(props.copy().diffCopied, "info")
-  }
+  const fileCount = createMemo(() => props.detail().totalFiles || files().length)
 
   return (
-    <Column style={{ width: "fill", grow: 1, minHeight: 0, gap: 8 }}>
+    <Column
+      key="pr-diff-sec"
+      style={{
+        width: "fill",
+        grow: 1,
+        minWidth: 0,
+        minHeight: 0,
+        background: () => props.th().shell,
+      }}
+    >
       <Show when={() => files().length === 0}>
-        <Box style={{ width: "fill", grow: 1, align: "center", justify: "center", padding: [28, 16, 28, 16] }}>
+        <Box
+          style={{
+            width: "fill",
+            grow: 1,
+            padding: [24, 24, 24, 24],
+            align: "center",
+            justify: "center",
+          }}
+        >
           <Text style={{ fontSize: 13, color: () => props.th().inkFaint }}>{() => props.copy().diffEmpty}</Text>
         </Box>
       </Show>
 
       <Show when={() => files().length > 0}>
         <Row
+          key="pr-diff-tb"
           style={{
             width: "fill",
-            padding: [0, 16, 2, 16],
+            noShrink: true,
+            padding: [0, 16, 6, 16],
             gap: 8,
             align: "center",
-            noShrink: true,
           }}
         >
-          <Text style={{ fontSize: 12, color: () => props.th().inkMuted, noShrink: true }}>
-            {() => props.copy().filesSummary(props.detail().totalFiles || files().length)}
+          <Text style={{ fontSize: 12, color: () => props.th().inkFaint, singleLine: true, noShrink: true }}>
+            {() => props.copy().metaFiles(fileCount())}
           </Text>
-          <Show when={() => totals().added > 0}>
-            <Text style={{ fontSize: 12, fontWeight: "medium", color: () => props.th().ok }}>
-              {() => `+${totals().added}`}
-            </Text>
-          </Show>
-          <Show when={() => totals().removed > 0}>
-            <Text style={{ fontSize: 12, fontWeight: "medium", color: () => props.th().danger }}>
-              {() => `-${totals().removed}`}
-            </Text>
+          <Show when={() => totals().added > 0 || totals().removed > 0}>
+            <Row style={{ gap: 5, align: "center", noShrink: true }}>
+              <Show when={() => totals().added > 0}>
+                <Text style={{ fontSize: 11.5, color: () => props.th().ok, singleLine: true }}>
+                  {() => `+${totals().added}`}
+                </Text>
+              </Show>
+              <Show when={() => totals().removed > 0}>
+                <Text style={{ fontSize: 11.5, color: () => props.th().danger, singleLine: true }}>
+                  {() => `-${totals().removed}`}
+                </Text>
+              </Show>
+            </Row>
           </Show>
           <Spacer />
           <Show when={canSplit}>
             <PlumeSegmented
-              key="pr-diff-split"
+              key="pr-diff-layout"
               labels={() => `${props.copy().diffUnified},${props.copy().diffSplit}`}
-              selected={() => (split() ? 1 : 0)}
+              icons="rows-3,columns"
+              iconOnly
               compact
+              selected={() => (split() ? 1 : 0)}
               onChange={(idx: number) => setSplit(idx === 1)}
             />
           </Show>
           <PlumeIconButton
             key="pr-diff-wrap"
             icon="wrap-text"
-            size={24}
-            iconSize={13}
+            size={22}
+            iconSize={12.5}
             tooltip={() => props.copy().diffWrap}
             active={wrap}
             onClick={() => setWrap(!wrap())}
@@ -162,109 +193,170 @@ export function PRDiffSection(props: {
         </Row>
 
         <Show when={() => Boolean(props.detail().truncatedFiles)}>
-          <Box style={{ width: "fill", padding: [0, 16, 0, 16], noShrink: true }}>
+          <Box style={{ width: "fill", noShrink: true, padding: [0, 16, 8, 16] }}>
             <PlumeCallout
               tone="warning"
-              text={() => props.copy().diffTruncatedFiles(files().length, props.detail().totalFiles || files().length)}
+              icon="triangle-alert"
+              text={() =>
+                props.copy().diffTruncatedFiles(files().length, props.detail().totalFiles || files().length)
+              }
             />
           </Box>
         </Show>
 
-        <PlumeScrollView key="pr-diff-scroll" style={{ width: "fill", grow: 1, minHeight: 0 }}>
-          <Column style={{ width: "fill", gap: 8, padding: [2, 16, 20, 16] }}>
-            <For each={files} keyFn={(f: PRFile) => f.path}>
+        <PlumeScrollView
+          key="pr-code-scroll"
+          topInset={2}
+          bottomInset={10}
+          style={{ width: "fill", grow: 1, minHeight: 0 }}
+        >
+          <Column key="pr-code-body" style={{ width: "fill", padding: [0, 8, 16, 8] }}>
+            <For each={files} keyFn={(f: PRFile) => `${props.prId()}:${f.path}`}>
               {(f: PRFile) => {
+                const [hovered, setHovered] = createSignal(false)
+                const [copied, setCopied] = createSignal(false)
                 const k = () => fileKey(f.path)
                 const open = () => isFileOpen(f)
                 const st = () => fileStatusLook(f.status || "", props.th())
+                const { dir, name } = splitDisplayPath(f.path)
                 const entry = () => patches()[k()]
                 const effPatch = () => entry()?.resp?.patch || f.inlinePatch || ""
                 const effOld = () => entry()?.resp?.oldText || ""
                 const effNew = () => entry()?.resp?.newText || ""
                 const isBin = () => Boolean(f.binary || entry()?.resp?.binary)
                 const isTrunc = () => Boolean(f.tooLarge || entry()?.resp?.truncated)
-                const useSplit = () =>
-                  canSplit() && split() && st().badge !== "A" && st().badge !== "D"
+                const useSplit = () => canSplit() && split() && st().code !== "A" && st().code !== "D"
+
+                const handleCopy = () => {
+                  void PlumeHost.copyText(f.path)
+                  setCopied(true)
+                  setTimeout(() => setCopied(false), 1400)
+                }
 
                 return (
                   <Column
-                    key={`pr-file-${f.path}`}
+                    key={`pr-df-${f.path}`}
                     style={{
                       width: "fill",
-                      borderWidth: 1,
-                      borderColor: () => props.th().lineSoft,
-                      radius: () => props.th().radiusCard,
-                      overflow: "clip",
-                      background: () => props.th().shell,
+                      borderWidth: [0, 0, 1, 0],
+                      borderColor: () => (open() ? props.th().line : props.th().lineSoft),
                     }}
                   >
-                    <Row
+                    <Box
+                      key={`pr-df-pin-${f.path}`}
                       style={{
                         width: "fill",
-                        padding: [7, 10, 7, 10],
-                        gap: 8,
-                        align: "center",
-                        cursor: "pointer",
-                        background: () => props.th().card,
-                        hover: () => ({ background: inkTint(props.th(), 0.06, 0.1) }),
+                        noShrink: true,
+                        position: () => (open() ? "sticky" : "relative"),
+                        top: 0,
+                        zIndex: 10,
+                        background: () => (open() ? props.th().codeBg : props.th().shell),
+                        borderWidth: () => (open() ? [0, 0, 1, 0] : 0),
+                        borderColor: () => props.th().lineSoft,
                       }}
-                      onClick={() => toggleFile(f)}
+                      onHover={(h: boolean) => setHovered(h)}
                     >
-                      <PlumeIcon
-                        name={() => (open() ? "chevron-down" : "chevron-right")}
-                        size={13}
-                        tone="muted"
-                      />
-                      <Box
+                      <Show when={open}>
+                        <Box
+                          style={{
+                            position: "absolute",
+                            left: 0,
+                            top: 0,
+                            bottom: 0,
+                            width: 2,
+                            background: () => props.th().accent,
+                          }}
+                        />
+                      </Show>
+                      <Row
+                        key={`pr-df-hd-${f.path}`}
                         style={{
-                          padding: [1, 5, 1, 5],
-                          radius: 4,
-                          noShrink: true,
-                          background: () => withAlpha(st().color, props.th().dark ? 0.22 : 0.12),
+                          width: "fill",
+                          height: 32,
+                          padding: [0, 12, 0, 12],
+                          gap: 6,
+                          align: "center",
+                          cursor: "pointer",
+                          hover: () => ({ background: inkTint(props.th(), 0.045, 0.075) }),
                         }}
+                        onClick={() => toggleFile(f)}
                       >
-                        <Text style={{ fontSize: 10.5, fontWeight: "semibold", color: () => st().color }}>
+                        <PlumeIcon
+                          key={`pr-df-chev-${f.path}`}
+                          name="chevron-right"
+                          size={12}
+                          tone="faint"
+                          rotate={() => (open() ? 90 : 0)}
+                        />
+                        <PlumeIcon name={`file:${f.path}`} size={14} />
+                        <Text
+                          style={{
+                            fontSize: 12.5,
+                            fontWeight: "medium",
+                            singleLine: true,
+                            noShrink: true,
+                            strikethrough: st().code === "D",
+                            color: () => (st().code === "D" ? props.th().inkMuted : props.th().ink),
+                          }}
+                        >
+                          {name}
+                        </Text>
+                        <Show when={() => dir !== ""}>
+                          <Text
+                            style={{
+                              grow: 1,
+                              minWidth: 0,
+                              fontSize: 11.5,
+                              singleLine: true,
+                              color: () => props.th().inkFaint,
+                            }}
+                          >
+                            {dir}
+                          </Text>
+                        </Show>
+                        <Show when={() => dir === ""}>
+                          <Spacer />
+                        </Show>
+                        <Show when={() => hovered() || copied()}>
+                          <PlumeIconButton
+                            key={`pr-df-cp-${f.path}`}
+                            icon={() => (copied() ? "check" : "copy")}
+                            size={20}
+                            iconSize={12}
+                            tone={() => (copied() ? "active" : "muted")}
+                            tooltip={() => (copied() ? props.copy().diffCopiedPath : props.copy().diffCopyPath)}
+                            onClick={handleCopy}
+                          />
+                        </Show>
+                        <Show when={() => (f.added || 0) > 0}>
+                          <Text style={{ fontSize: 11, color: () => props.th().ok, noShrink: true }}>
+                            {`+${f.added}`}
+                          </Text>
+                        </Show>
+                        <Show when={() => (f.removed || 0) > 0}>
+                          <Text style={{ fontSize: 11, color: () => props.th().danger, noShrink: true }}>
+                            {`-${f.removed}`}
+                          </Text>
+                        </Show>
+                        <Text
+                          style={{
+                            fontSize: 11,
+                            fontWeight: "semibold",
+                            noShrink: true,
+                            color: () => st().color,
+                          }}
+                        >
                           {() => st().badge}
                         </Text>
-                      </Box>
-                      <Text
-                        style={{
-                          grow: 1,
-                          minWidth: 0,
-                          fontSize: 12,
-                          fontWeight: "medium",
-                          singleLine: true,
-                          color: () => props.th().ink,
-                        }}
-                      >
-                        {f.oldPath ? `${f.oldPath} → ${f.path}` : f.path}
-                      </Text>
-                      <Show when={() => (f.added || 0) > 0}>
-                        <Text style={{ fontSize: 11.5, color: () => props.th().ok, noShrink: true }}>
-                          {`+${f.added}`}
-                        </Text>
-                      </Show>
-                      <Show when={() => (f.removed || 0) > 0}>
-                        <Text style={{ fontSize: 11.5, color: () => props.th().danger, noShrink: true }}>
-                          {`-${f.removed}`}
-                        </Text>
-                      </Show>
-                      <PlumeIconButton
-                        key={`pr-copy-${f.path}`}
-                        icon="copy"
-                        size={22}
-                        iconSize={12}
-                        tooltip={() => props.copy().diffCopyPath}
-                        onClick={() => copyPath(f.path)}
-                      />
-                    </Row>
+                      </Row>
+                    </Box>
 
                     <Show when={open}>
                       <Column
+                        key={`pr-df-body-${f.path}`}
                         style={{
                           width: "fill",
-                          borderWidth: [1, 0, 0, 0],
-                          borderColor: () => props.th().lineSoft,
+                          background: () => props.th().codeBg,
                         }}
                       >
                         <Show when={isTrunc}>
@@ -288,7 +380,7 @@ export function PRDiffSection(props: {
                               {() => entry()?.error || ""}
                             </Text>
                             <PlumeButton
-                              key={`pr-retry-${f.path}`}
+                              key={`pr-df-retry-${f.path}`}
                               text={() => props.copy().retry}
                               tone="outline"
                               size="xs"
@@ -329,14 +421,14 @@ export function PRDiffSection(props: {
                           }
                         >
                           <PlumeDiff
-                            key={`pr-diff-view-${f.path}`}
+                            key={`pr-dv-${f.path}`}
                             path={f.path}
                             patch={effPatch}
                             oldText={effOld}
                             newText={effNew}
                             split={useSplit}
                             wrap={wrap}
-                            maxHeight={380}
+                            maxHeight={360}
                           />
                         </Show>
 
@@ -352,7 +444,7 @@ export function PRDiffSection(props: {
                         >
                           <Box style={{ width: "fill", padding: [12, 12, 12, 12], align: "center" }}>
                             <Text style={{ fontSize: 12, color: () => props.th().inkFaint }}>
-                              {() => props.copy().diffEmpty}
+                              {() => props.copy().diffNoLineDiff}
                             </Text>
                           </Box>
                         </Show>

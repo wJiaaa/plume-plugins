@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -518,5 +519,92 @@ func TestDirectHTTPBlocksRedirectsAndPaginationErrors(t *testing.T) {
 	}
 	if acctList.AccountErrors[acct2ID] == "" || acctList.FetchedAtUnix <= 0 {
 		t.Fatalf("expected accountErrors & fetchedAtUnix propagated, got %+v", acctList)
+	}
+}
+
+func TestRepoSegmentPathTraversalBlockedAcrossAllPlatforms(t *testing.T) {
+	ctx := context.Background()
+	var reqHits atomic.Int32
+	trapRT := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		reqHits.Add(1)
+		return mockJSONResp(200, `{}`), nil
+	})
+
+	platforms := []Platform{PlatformGitHub, PlatformGitLab, PlatformGitee, PlatformGitea}
+	badRepos := []string{
+		"",
+		"..",
+		".",
+		"../users",
+		"org/..",
+		"org/.",
+		"org/sub/..",
+		"org/./repo",
+		"org/repo?admin=1",
+		"org/repo#frag",
+		"org/repo%2f..",
+		"org/repo\\sub",
+		"org/re po",
+	}
+
+	for _, plat := range platforms {
+		cl, err := NewForgeClient(ClientOptions{
+			Account:   Account{ID: "acc-" + string(plat), Platform: plat, BaseURL: "https://git.corp.example"},
+			Token:     "tok_test_1234567890",
+			Transport: trapRT,
+		})
+		if err != nil {
+			t.Fatalf("NewForgeClient(%s): %v", plat, err)
+		}
+		for _, bad := range badRepos {
+			if _, err := cl.GetPRDetail(ctx, bad, 1, PRDetailOptions{}); !errors.Is(err, ErrInvalidRepoOrNumber) {
+				t.Fatalf("%s GetPRDetail(%q) expected ErrInvalidRepoOrNumber, got %v", plat, bad, err)
+			}
+			if _, err := cl.GetFilePatch(ctx, bad, 1, "a.go"); !errors.Is(err, ErrInvalidRepoOrNumber) {
+				t.Fatalf("%s GetFilePatch(%q) expected ErrInvalidRepoOrNumber, got %v", plat, bad, err)
+			}
+			if err := cl.SubmitReview(ctx, ReviewRequest{RepoFullName: bad, Number: 1, Action: ActionApprove}); !errors.Is(err, ErrInvalidRepoOrNumber) {
+				t.Fatalf("%s SubmitReview(%q) expected ErrInvalidRepoOrNumber, got %v", plat, bad, err)
+			}
+		}
+	}
+	if reqHits.Load() != 0 {
+		t.Fatalf("traversal repo inputs must be rejected before issuing any HTTP request, hits=%d", reqHits.Load())
+	}
+}
+
+func TestLinkLocalAndMetadataBlockedWhileEnterprisePrivateLANAllowed(t *testing.T) {
+	blockedURLs := []string{
+		"http://169.254.169.254",
+		"http://169.254.169.254/latest/meta-data",
+		"http://100.100.100.200",
+		"http://0.0.0.0:3000",
+		"http://[::]:3000",
+		"http://[fe80::1]:3000",
+		"http://[fe80::1%25en0]:3000",
+	}
+	for _, raw := range blockedURLs {
+		if _, err := NormalizeBaseURL(PlatformGitLab, raw); !errors.Is(err, ErrUnsafeTargetBlocked) {
+			t.Fatalf("NormalizeBaseURL(%q) expected ErrUnsafeTargetBlocked, got %v", raw, err)
+		}
+	}
+
+	allowedEnterprise := []struct {
+		raw  string
+		want string
+	}{
+		{"http://127.0.0.1:3000/gitea/", "http://127.0.0.1:3000/gitea"},
+		{"https://10.10.20.30/gitlab/", "https://10.10.20.30/gitlab"},
+		{"https://192.168.1.50:8443", "https://192.168.1.50:8443"},
+	}
+	for _, tc := range allowedEnterprise {
+		got, err := NormalizeBaseURL(PlatformGitea, tc.raw)
+		if err != nil || got != tc.want {
+			t.Fatalf("NormalizeBaseURL(%q) = (%q, %v), want (%q, nil)", tc.raw, got, err, tc.want)
+		}
+	}
+
+	if err := validateForgeDialIP(netip.MustParseAddr("::ffff:169.254.169.254")); !errors.Is(err, ErrUnsafeTargetBlocked) {
+		t.Fatalf("IPv4-mapped metadata IP must be blocked, got %v", err)
 	}
 }

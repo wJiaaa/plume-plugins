@@ -48,7 +48,7 @@ func (c *gitlabClient) Verify(ctx context.Context) (Identity, error) {
 		return Identity{}, err
 	}
 	if strings.TrimSpace(u.Username) == "" {
-		return Identity{}, errors.New("GitLab 未返回有效用户名")
+		return Identity{}, errors.New("gitlab did not return a valid username")
 	}
 	return Identity{
 		Username:    u.Username,
@@ -198,9 +198,9 @@ func (c *gitlabClient) GetPRDetail(
 	number int,
 	opts PRDetailOptions,
 ) (PRDetail, error) {
-	cleanRepo := strings.Trim(strings.TrimSpace(repo), "/")
-	if cleanRepo == "" || number <= 0 {
-		return PRDetail{}, errors.New("GitLab 项目路径与合并请求编号无效")
+	cleanRepo, ok := cleanMultiSegmentRepoPath(repo)
+	if !ok || number <= 0 {
+		return PRDetail{}, ErrInvalidRepoOrNumber
 	}
 	mrBase := fmt.Sprintf("%s/projects/%s/merge_requests/%d", c.apiBase, url.PathEscape(cleanRepo), number)
 
@@ -324,9 +324,9 @@ func (c *gitlabClient) fetchNotesApprovalsCommits(ctx context.Context, mrBase st
 }
 
 func (c *gitlabClient) GetFilePatch(ctx context.Context, repo string, number int, filePath string) (DiffFile, error) {
-	cleanRepo := strings.Trim(strings.TrimSpace(repo), "/")
-	if cleanRepo == "" || number <= 0 {
-		return DiffFile{}, errors.New("GitLab 项目路径与合并请求编号无效")
+	cleanRepo, ok := cleanMultiSegmentRepoPath(repo)
+	if !ok || number <= 0 {
+		return DiffFile{}, ErrInvalidRepoOrNumber
 	}
 	mrBase := fmt.Sprintf("%s/projects/%s/merge_requests/%d", c.apiBase, url.PathEscape(cleanRepo), number)
 	diff, err := c.fetchDiff(ctx, mrBase)
@@ -336,7 +336,7 @@ func (c *gitlabClient) GetFilePatch(ctx context.Context, repo string, number int
 	if matched, found := findDiffFileByPath(diff.Files, filePath); found {
 		return matched, nil
 	}
-	return DiffFile{}, fmt.Errorf("未找到变更文件 %q 的补丁", filePath)
+	return DiffFile{}, fmt.Errorf("diff patch not found for %q", filePath)
 }
 
 func (c *gitlabClient) fetchDiff(ctx context.Context, mrBase string) (PRDiff, error) {
@@ -390,9 +390,9 @@ func (c *gitlabClient) AddComment(ctx context.Context, repo string, number int, 
 }
 
 func (c *gitlabClient) SubmitReview(ctx context.Context, req ReviewRequest) error {
-	cleanRepo := strings.Trim(strings.TrimSpace(req.RepoFullName), "/")
-	if cleanRepo == "" || req.Number <= 0 {
-		return errors.New("无效的 GitLab 项目路径或 MR 编号")
+	cleanRepo, ok := cleanMultiSegmentRepoPath(req.RepoFullName)
+	if !ok || req.Number <= 0 {
+		return ErrInvalidRepoOrNumber
 	}
 	body := strings.TrimSpace(req.Body)
 	mrBase := fmt.Sprintf("%s/projects/%s/merge_requests/%d", c.apiBase, url.PathEscape(cleanRepo), req.Number)
@@ -400,7 +400,7 @@ func (c *gitlabClient) SubmitReview(ctx context.Context, req ReviewRequest) erro
 	switch req.Action {
 	case ActionComment:
 		if body == "" {
-			return errors.New("评论正文不能为空")
+			return ErrCommentRequired
 		}
 		_, err := c.http.doJSON(ctx, "POST", mrBase+"/notes", c.headers(), map[string]string{"body": body}, nil)
 		return err
@@ -415,13 +415,13 @@ func (c *gitlabClient) SubmitReview(ctx context.Context, req ReviewRequest) erro
 		return nil
 	case ActionRequestChanges:
 		if body == "" {
-			return errors.New("请求修改时必须填写理由")
+			return ErrReasonRequired
 		}
 		payload := map[string]string{"body": "[Request Changes] " + body}
 		_, err := c.http.doJSON(ctx, "POST", mrBase+"/notes", c.headers(), payload, nil)
 		return err
 	default:
-		return fmt.Errorf("不支持的审查操作：%q", req.Action)
+		return fmt.Errorf("unsupported review action %q", req.Action)
 	}
 }
 

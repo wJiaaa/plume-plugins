@@ -20,6 +20,7 @@ const (
 	settingsDocID         = "settings"
 	toolCardSlotID        = "review-brief-card"
 	toolCardEntry         = "ui/BriefCard.tsx"
+	toolLineSlotID        = "review-brief-tool-line"
 	startPaneSlotID       = "review-intent"
 	selectDefaultEffortID = "default_effort"
 	openIntentActionID    = "open_intent"
@@ -72,6 +73,19 @@ var briefInputSchema = json.RawMessage(`{
 	},
 	"required": ["background", "implementation"]
 }`)
+
+func buildBriefToolLineRaw() json.RawMessage {
+	raw, err := json.Marshal(uischema.ToolLineRule{
+		Tool:       BriefToolName,
+		Verb:       manifestBriefVerbEN,
+		VerbByLang: map[string]string{"zh": manifestBriefVerbZH},
+		TargetExpr: "details.relPath || args.background",
+	})
+	if err != nil {
+		panic("review: marshal tool_line rule: " + err.Error())
+	}
+	return raw
+}
 
 func normalizeIdentity(id pluginapi.Identity) pluginapi.Identity {
 	id.ID = strings.TrimSpace(id.ID)
@@ -173,6 +187,18 @@ func buildManifest(id pluginapi.Identity) pluginapi.Manifest {
 				Icon:         "file-search",
 				Tools:        []string{BriefToolName},
 				Order:        pluginPriority,
+				Locales: map[string]pluginapi.UISlotText{
+					"en": {Title: manifestBriefTitleEN},
+				},
+			},
+			{
+				Kind:     pluginapi.UISlotToolLine,
+				ID:       toolLineSlotID,
+				Title:    manifestBriefTitleZH,
+				Icon:     "file-search",
+				Tools:    []string{BriefToolName},
+				Order:    pluginPriority,
+				ToolLine: buildBriefToolLineRaw(),
 				Locales: map[string]pluginapi.UISlotText{
 					"en": {Title: manifestBriefTitleEN},
 				},

@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"net"
 	"net/url"
@@ -117,7 +116,7 @@ func canonicalAccountOrigin(platform Platform, rawBaseURL string) (string, error
 	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
 	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
 	if (scheme != "http" && scheme != "https") || host == "" {
-		return "", errors.New("实例地址缺少合法来源")
+		return "", ErrInvalidBaseURL
 	}
 	port := strings.TrimSpace(u.Port())
 	if port == "" {
@@ -183,16 +182,20 @@ func (s *pluginServer) handleAccountsSave(
 		return pluginapi.UIRPCResponse{}, err
 	}
 	plat := Platform(strings.TrimSpace(in.Platform))
+	loc := s.currentLocale(host)
 	if !ValidPlatform(plat) {
 		return pluginapi.UIRPCResponse{}, pluginapi.NewError(
 			pluginapi.CodeInvalidArgument,
-			fmt.Sprintf("不支持的代码托管平台：%q", in.Platform),
+			localizeDomainError(loc, ErrUnsupportedPlatform),
 		)
 	}
 	id := strings.TrimSpace(in.ID)
 	tok := strings.TrimSpace(in.Token)
 	if id == "" && tok == "" {
-		return pluginapi.UIRPCResponse{}, pluginapi.NewError(pluginapi.CodeInvalidArgument, "请填写个人访问令牌（PAT）")
+		return pluginapi.UIRPCResponse{}, pluginapi.NewError(
+			pluginapi.CodeInvalidArgument,
+			localizeDomainError(loc, ErrTokenRequired),
+		)
 	}
 
 	s.actionMu.Lock()
@@ -224,7 +227,7 @@ func (s *pluginServer) handleAccountsSave(
 	}
 	saved, err := s.service.verifyAndSaveAccount(ctx, host, draft, in.Enabled != nil)
 	if err != nil {
-		return pluginapi.UIRPCResponse{}, mapAccountsSaveErr(err, tok)
+		return pluginapi.UIRPCResponse{}, mapAccountsSaveErr(loc, err, tok)
 	}
 	if !saved.Enabled || (hadPrev && (prevAcct.BaseURL != saved.BaseURL || prevAcct.Username != saved.Username)) {
 		s.service.InvalidateAccountCache(saved.ID)
@@ -567,7 +570,7 @@ func decodeStrictAccountsArgs(raw json.RawMessage, allowEmpty bool, dst any) err
 	return nil
 }
 
-func mapAccountsSaveErr(err error, secretToken string) error {
+func mapAccountsSaveErr(locale string, err error, secretToken string) error {
 	if err == nil {
 		return nil
 	}
@@ -575,15 +578,16 @@ func mapAccountsSaveErr(err error, secretToken string) error {
 	if errors.As(err, &perr) {
 		return pluginapi.NewError(perr.Code, RedactText(perr.Message, secretToken))
 	}
-	msg := RedactText(err.Error(), secretToken)
+	msg := RedactText(localizeDomainError(locale, err), secretToken)
 	switch {
 	case errors.Is(err, ErrAccountNotFound):
 		return pluginapi.NewError(pluginapi.CodeNotFound, msg)
-	case errors.Is(err, ErrTokenOriginMismatch):
-		return pluginapi.NewError(pluginapi.CodeInvalidArgument, msg)
-	case strings.Contains(msg, "不支持的代码托管平台"),
-		strings.Contains(msg, "实例地址"),
-		strings.Contains(msg, "请填写个人访问令牌"):
+	case errors.Is(err, ErrTokenOriginMismatch),
+		errors.Is(err, ErrUnsupportedPlatform),
+		errors.Is(err, ErrInvalidBaseURL),
+		errors.Is(err, ErrUnsafeTargetBlocked),
+		errors.Is(err, ErrTokenRequired),
+		errors.Is(err, ErrSavedTokenMissing):
 		return pluginapi.NewError(pluginapi.CodeInvalidArgument, msg)
 	default:
 		return pluginapi.NewError(pluginapi.CodeHandlerError, msg)

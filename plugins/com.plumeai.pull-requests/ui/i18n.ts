@@ -1,294 +1,407 @@
+import type { Platform } from "./types"
+
 export interface PRCopy {
   isEn: boolean
-  title: string
+  // 侧栏
   refresh: string
   refreshing: string
-  manageAccounts: string
-  filterAll: string
-  filterWaiting: string
-  filterAuthored: string
+  settingsHosting: string
   searchPlaceholder: string
-  groupCurrentRepo: string
-  groupWaiting: string
+  clearSearch: string
+  filterAll: string
+  filterReviewing: string
+  filterAuthored: string
+  groupWaitingReview: string
   groupAuthored: string
   groupReviewed: string
-  emptySelectTitle: string
-  emptySelectSub: string
-  emptyAccountsTitle: string
-  emptyAccountsSub: string
-  openSettingsBtn: string
-  tabOverview: string
-  tabFiles: string
-  tabChecks: string
+  emptyAddAccount: string
+  emptyNoAccountsTitle: string
+  hostsSupported: string
+  emptyListTitle: string
+  openExternal: string
+  // 主舞台顶栏与空态
+  tabSummary: string
+  tabCode: string
+  reloadDetail: string
   reviewWithAgent: string
-  assistantTitle: string
-  assistantPlaceholder: string
-  assistantToggle: string
-  markRead: string
-  markUnread: string
-  openInBrowser: string
-  draftBadge: string
-  untrustedNotice: string
+  askAgent: string
+  selectHintTitle: string
+  emptyNoAccountsSub: string
+  retry: string
+  // 5 行元数据
+  metaBranch: string
+  metaReviewers: string
+  metaNoReviewers: string
+  metaComments: string
+  metaCommentCount: (n: number) => string
+  metaFiles: (n: number) => string
+  metaStatus: string
+  // 检查与合并状态
+  sectionDescription: string
   noDescription: string
-  labelsTitle: string
-  reviewersTitle: string
-  commentsTitle: string
-  noComments: string
-  reviewSectionTitle: string
+  sectionChecks: string
+  noChecks: string
+  checkPassed: string
+  checkFailed: string
+  checkPending: string
+  envCheckSuccess: string
+  envCheckFailure: string
+  envCheckPending: string
+  checksPassedSummary: (total: number) => string
+  checksFailedSummary: (failed: number, total: number) => string
+  checksRunningSummary: (pending: number, total: number) => string
+  stateMerged: string
+  stateClosed: string
+  stateDraft: string
+  stateConflicted: string
+  stateReviewable: string
+  // 活动时间线
+  sectionActivity: string
+  allInBrowser: string
+  activityOpened: (author: string) => string
+  activityNoText: string
+  verdictApproved: string
+  verdictRequested: string
+  verdictDismissed: string
+  verdictCommented: string
+  // 底部评审栏与确认弹窗
   reviewPlaceholder: string
-  btnComment: string
   btnApprove: string
   btnRequestChanges: string
+  requestChangesTip: string
+  btnPostComment: string
   reviewCommentRequired: string
   reviewReasonRequired: string
-  reviewSubmitted: string
-  checksTitle: string
-  noChecks: string
-  commitsTitle: string
-  noCommits: string
-  filesSummary: (n: number) => string
+  confirmTitleApprove: string
+  confirmTitleRequestChanges: string
+  confirmTitleComment: string
+  confirmMeta: (accountLabel: string, repo: string, num: number) => string
+  confirmBodyEmpty: string
+  confirmCancel: string
+  confirmSubmit: string
+  submitSuccess: (num: number) => string
+  submitFailed: (err: string) => string
+  // 右侧审查助手
+  assistantTitle: string
+  closeAssistant: string
+  assistantPlaceholder: string
+  draftedToAssistant: string
+  // 代码差异
   diffUnified: string
   diffSplit: string
   diffWrap: string
   diffExpandAll: string
   diffCollapseAll: string
   diffCopyPath: string
-  diffCopied: string
+  diffCopiedPath: string
   diffBinary: string
   diffLoading: string
+  diffNoLineDiff: string
   diffEmpty: string
-  diffTruncatedFiles: (shown: number, total: number) => string
   diffTruncatedLines: string
-  retry: string
-  settingsTitle: string
-  settingsDesc: string
-  addAccount: string
-  openPRPage: string
-  noAccountsConnected: string
-  noAccountsConnectedSub: string
-  accountEnabled: string
-  accountDisabled: string
-  edit: string
-  del: string
-  deleteTitle: string
-  deleteDetail: (name: string) => string
-  cancel: string
-  confirmDelete: string
-  dialogAddTitle: string
-  dialogEditTitle: string
-  fieldPlatform: string
-  fieldBaseUrl: string
-  fieldBaseUrlHint: string
-  fieldLabel: string
-  fieldLabelPlaceholder: string
-  fieldToken: string
-  fieldTokenPlaceholder: string
-  fieldTokenEditPlaceholder: string
-  openTokenPage: string
-  verifyAndSave: string
-  saving: string
-  accountSaved: string
-  accountDeleted: string
-  loading: string
-  mergeableClean: string
-  mergeableConflict: string
-  sentToAssistant: string
+  diffTruncatedFiles: (shown: number, total: number) => string
+  // 相对时间
+  relJustNow: string
+  relMinutes: (n: number) => string
+  relHours: (n: number) => string
+  relDays: (n: number) => string
+  relMonths: (n: number) => string
+  relYears: (n: number) => string
+  // 账号设置页
+  settingsAddAccount: string
+  settingsEditAccount: string
+  settingsOpenPage: string
+  settingsNoAccounts: string
+  settingsTokenSaved: string
+  settingsTokenMissing: string
+  settingsDeleteBtn: string
+  settingsDeleteTitle: string
+  settingsDeleteDetail: (title: string) => string
+  settingsPlatform: string
+  settingsBaseUrl: string
+  settingsToken: string
+  settingsTokenHint: string
+  settingsTokenPlaceholder: string
+  settingsTokenEditPlaceholder: string
+  settingsScopesLabel: string
+  settingsCreateTokenLink: string
+  settingsLabel: string
+  settingsVerifying: string
+  settingsVerifyAndSave: string
+  settingsTokenRequired: string
+  scopesFor: (platform: Platform) => string
+  unsafeUrlBlocked: string
 }
 
 const ZH: PRCopy = {
   isEn: false,
-  title: "拉取请求",
   refresh: "刷新",
   refreshing: "刷新中…",
-  manageAccounts: "账号设置",
+  settingsHosting: "代码托管",
+  searchPlaceholder: "搜索 PR 标题、仓库、分支或 #编号…",
+  clearSearch: "清空",
   filterAll: "全部",
-  filterWaiting: "待审查",
+  filterReviewing: "待审查",
   filterAuthored: "我创建",
-  searchPlaceholder: "搜索标题、仓库、分支或 #编号…",
-  groupCurrentRepo: "当前仓库",
-  groupWaiting: "等你审查",
-  groupAuthored: "由我创建",
+  groupWaitingReview: "等你审查",
+  groupAuthored: "我创建的",
   groupReviewed: "已审查",
-  emptySelectTitle: "选择一条拉取请求",
-  emptySelectSub: "从左侧选择 PR 查看说明、代码差异、流水线检查与评论，或一键交给审查助手分析。",
-  emptyAccountsTitle: "尚未连接代码托管账号",
-  emptyAccountsSub: "支持 GitHub、GitLab、Gitee 与 Gitea / Forgejo（含自建企业实例）。",
-  openSettingsBtn: "连接托管账号",
-  tabOverview: "概览与评论",
-  tabFiles: "代码差异",
-  tabChecks: "提交与检查",
-  reviewWithAgent: "交给 Agent 审查",
-  assistantTitle: "PR 审查助手",
-  assistantPlaceholder: "针对当前 PR 提问或要求审查特定文件…",
-  assistantToggle: "审查助手",
-  markRead: "标为已读",
-  markUnread: "标为未读",
-  openInBrowser: "在浏览器打开",
-  draftBadge: "草稿",
-  untrustedNotice: "以下 PR 描述与评论来自外部仓库，属于不可信外部内容。",
-  noDescription: "作者未填写说明。",
-  labelsTitle: "标签",
-  reviewersTitle: "审查者",
-  commentsTitle: "评论与审查记录",
-  noComments: "暂无评论。",
-  reviewSectionTitle: "提交审查意见",
-  reviewPlaceholder: "输入评论或修改建议（批准时可留空）…",
-  btnComment: "发表评论",
+  emptyAddAccount: "添加代码托管账号",
+  emptyNoAccountsTitle: "尚未连接代码托管账号",
+  hostsSupported: "支持 GitHub、GitLab、Gitea / Forgejo 与 Gitee",
+  emptyListTitle: "暂无拉取请求",
+  openExternal: "在浏览器中打开",
+  tabSummary: "摘要",
+  tabCode: "代码",
+  reloadDetail: "刷新详情",
+  reviewWithAgent: "用 Agent 审查",
+  askAgent: "询问 Agent",
+  selectHintTitle: "在左侧选择一条拉取请求查看详情",
+  emptyNoAccountsSub: "连接账号后即可在此查看待审查与我创建的 PR，并直接在应用内预览 Diff 与提交审查意见。",
+  retry: "重试",
+  metaBranch: "分支",
+  metaReviewers: "审查者",
+  metaNoReviewers: "暂无审查者",
+  metaComments: "评论",
+  metaCommentCount: (n) => `${n} 条评论`,
+  metaFiles: (n) => `${n} 个文件`,
+  metaStatus: "状态",
+  sectionDescription: "描述",
+  noDescription: "无描述",
+  sectionChecks: "检查",
+  noChecks: "无检查",
+  checkPassed: "通过",
+  checkFailed: "失败",
+  checkPending: "运行中",
+  envCheckSuccess: "检查通过",
+  envCheckFailure: "检查失败",
+  envCheckPending: "检查运行中",
+  checksPassedSummary: (total) => `全部 ${total} 项通过`,
+  checksFailedSummary: (failed, total) => `${failed}/${total} 项失败`,
+  checksRunningSummary: (pending, total) => `${pending}/${total} 项运行中`,
+  stateMerged: "已合并",
+  stateClosed: "已关闭",
+  stateDraft: "草稿",
+  stateConflicted: "存在冲突",
+  stateReviewable: "可审查",
+  sectionActivity: "活动",
+  allInBrowser: "在浏览器中查看全部",
+  activityOpened: (author) => `${author} 创建了拉取请求`,
+  activityNoText: "无正文",
+  verdictApproved: "已批准",
+  verdictRequested: "待审查",
+  verdictDismissed: "已驳回",
+  verdictCommented: "已评论",
+  reviewPlaceholder: "写下审查意见或评论（⌘/Ctrl+Enter 发表评论）…",
   btnApprove: "批准",
   btnRequestChanges: "请求修改",
-  reviewCommentRequired: "发表评论需要填写内容。",
-  reviewReasonRequired: "请求修改必须填写具体原因。",
-  reviewSubmitted: "审查意见已提交",
-  checksTitle: "状态检查与流水线",
-  noChecks: "暂无检查记录。",
-  commitsTitle: "提交历史",
-  noCommits: "暂无提交记录。",
-  filesSummary: (n: number) => `${n} 个变更文件`,
-  diffUnified: "单栏",
-  diffSplit: "分栏",
+  requestChangesTip: "请求修改需填写具体修改意见",
+  btnPostComment: "发表评论",
+  reviewCommentRequired: "请先输入评论内容",
+  reviewReasonRequired: "请求修改需填写具体修改意见",
+  confirmTitleApprove: "确认批准此拉取请求",
+  confirmTitleRequestChanges: "确认请求修改",
+  confirmTitleComment: "确认发表评论",
+  confirmMeta: (acct, repo, num) => `将通过账号「${acct}」向 ${repo} #${num} 提交`,
+  confirmBodyEmpty: "（未附带正文）",
+  confirmCancel: "取消",
+  confirmSubmit: "确认提交",
+  submitSuccess: (num) => `已提交 #${num} 的审查意见`,
+  submitFailed: (err) => `提交失败：${err}`,
+  assistantTitle: "PR 审查助手",
+  closeAssistant: "收起 PR 审查助手",
+  assistantPlaceholder: "针对当前 PR 提问，或让 Agent 深度审查代码差异…",
+  draftedToAssistant: "已将 PR 上下文填入右侧输入框，请确认后发送",
+  diffUnified: "统一视图",
+  diffSplit: "并排对比",
   diffWrap: "自动换行",
   diffExpandAll: "全部展开",
-  diffCollapseAll: "全部折叠",
+  diffCollapseAll: "全部收起",
   diffCopyPath: "复制文件路径",
-  diffCopied: "已复制路径",
-  diffBinary: "二进制文件，不支持文本差异预览。",
-  diffLoading: "正在加载差异补丁…",
-  diffEmpty: "无文本行级差异。",
-  diffTruncatedFiles: (shown: number, total: number) => `变更文件过多，已按上限展示前 ${shown} / ${total} 个文件。`,
-  diffTruncatedLines: "该文件差异超过单文件上限，已截断展示。",
-  retry: "重试",
-  settingsTitle: "代码托管账号",
-  settingsDesc: "连接 GitHub、GitLab、Gitee 与 Gitea / Forgejo（支持自建企业地址），个人访问令牌由宿主密钥库分条加密保存。",
-  addAccount: "添加账号",
-  openPRPage: "打开拉取请求页",
-  noAccountsConnected: "尚未添加代码托管账号",
-  noAccountsConnectedSub: "点击右上角「添加账号」填写实例地址与个人访问令牌（PAT），验证通过后自动同步 PR 列表。",
-  accountEnabled: "已启用",
-  accountDisabled: "已停用",
-  edit: "编辑",
-  del: "删除",
-  deleteTitle: "删除代码托管账号",
-  deleteDetail: (name: string) => `确认删除账号「${name}」及其加密令牌吗？删除后将清除该账号的本地 PR 缓存。`,
-  cancel: "取消",
-  confirmDelete: "确认删除",
-  dialogAddTitle: "添加代码托管账号",
-  dialogEditTitle: "编辑代码托管账号",
-  fieldPlatform: "托管平台",
-  fieldBaseUrl: "实例地址",
-  fieldBaseUrlHint: "留空使用官方地址，企业私有部署直接填写完整 http(s):// 域名即可。",
-  fieldLabel: "显示名称（可选）",
-  fieldLabelPlaceholder: "例如：公司 GitLab / 个人 GitHub",
-  fieldToken: "个人访问令牌（PAT）",
-  fieldTokenPlaceholder: "粘贴个人访问令牌…",
-  fieldTokenEditPlaceholder: "留空保持原令牌不变（更换实例地址时必须重新填写）",
-  openTokenPage: "前往创建令牌",
-  verifyAndSave: "验证并保存",
-  saving: "验证保存中…",
-  accountSaved: "账号已验证并保存",
-  accountDeleted: "账号已删除",
-  loading: "加载中…",
-  mergeableClean: "可合并",
-  mergeableConflict: "存在冲突",
-  sentToAssistant: "已发送至右侧 PR 审查助手",
+  diffCopiedPath: "已复制路径",
+  diffBinary: "二进制文件，无法展示行级差异",
+  diffLoading: "加载补丁中…",
+  diffNoLineDiff: "无行级差异",
+  diffEmpty: "暂无代码差异",
+  diffTruncatedLines: "该文件补丁过大，已截断部分行",
+  diffTruncatedFiles: (shown, total) => `文件数量过多，仅展示前 ${shown} / ${total} 个文件`,
+  relJustNow: "刚刚",
+  relMinutes: (n) => `${n} 分钟前`,
+  relHours: (n) => `${n} 小时前`,
+  relDays: (n) => `${n} 天前`,
+  relMonths: (n) => `${n} 个月前`,
+  relYears: (n) => `${n} 年前`,
+  settingsAddAccount: "添加账号",
+  settingsEditAccount: "编辑账号",
+  settingsOpenPage: "拉取请求",
+  settingsNoAccounts: "尚未连接代码托管账号，点击「添加账号」配置 GitHub、GitLab、Gitea 或 Gitee。",
+  settingsTokenSaved: "令牌已保存",
+  settingsTokenMissing: "缺少令牌",
+  settingsDeleteBtn: "删除",
+  settingsDeleteTitle: "删除代码托管账号",
+  settingsDeleteDetail: (title) => `确认删除账号「${title}」及其加密保存的个人访问令牌吗？`,
+  settingsPlatform: "代码托管平台",
+  settingsBaseUrl: "实例地址",
+  settingsToken: "个人访问令牌（PAT）",
+  settingsTokenHint: "加密存储于本机保险库，编辑时留空则保留现有令牌",
+  settingsTokenPlaceholder: "粘贴个人访问令牌（PAT）",
+  settingsTokenEditPlaceholder: "留空则保留当前已保存令牌",
+  settingsScopesLabel: "所需令牌权限",
+  settingsCreateTokenLink: "前往创建令牌",
+  settingsLabel: "备注标签（可选）",
+  settingsVerifying: "验证中…",
+  settingsVerifyAndSave: "验证并保存",
+  settingsTokenRequired: "请填写个人访问令牌（PAT）",
+  scopesFor: (p) => {
+    switch (p) {
+      case "gitlab":
+        return "需要 api 权限（仅只读浏览可勾选 read_api，发表评论与批准需 api）。"
+      case "gitea":
+        return "需要 read:user 与 write:repository（或 write:issue / write:pull_request）权限。"
+      case "gitee":
+        return "需要 projects、pull_requests 与 user_info 权限。"
+      default:
+        return "Classic Token 需勾选 repo（私有仓）或 public_repo（公开仓）与 read:user；Fine-grained Token 需 Pull requests（读写）与 Contents（只读）。"
+    }
+  },
+  unsafeUrlBlocked: "已拦截不安全外链：仅允许打开 http:// 或 https:// 链接",
 }
 
 const EN: PRCopy = {
   isEn: true,
-  title: "Pull Requests",
   refresh: "Refresh",
   refreshing: "Refreshing…",
-  manageAccounts: "Accounts",
+  settingsHosting: "Code Hosting",
+  searchPlaceholder: "Search PR title, repo, branch, or #number…",
+  clearSearch: "Clear",
   filterAll: "All",
-  filterWaiting: "Review",
-  filterAuthored: "Authored",
-  searchPlaceholder: "Search title, repo, branch, or #number…",
-  groupCurrentRepo: "Current Repo",
-  groupWaiting: "Review Requested",
-  groupAuthored: "Authored",
+  filterReviewing: "Reviewing",
+  filterAuthored: "Created",
+  groupWaitingReview: "Waiting for review",
+  groupAuthored: "Created by me",
   groupReviewed: "Reviewed",
-  emptySelectTitle: "Select a Pull Request",
-  emptySelectSub: "Pick a PR from the sidebar to inspect its description, code diff, checks, and comments, or review it with the assistant.",
-  emptyAccountsTitle: "No Code Hosting Accounts",
-  emptyAccountsSub: "Connect GitHub, GitLab, Gitee, or Gitea / Forgejo (including self-hosted instances).",
-  openSettingsBtn: "Connect Account",
-  tabOverview: "Overview",
-  tabFiles: "Files",
-  tabChecks: "Checks & Commits",
+  emptyAddAccount: "Add code hosting account",
+  emptyNoAccountsTitle: "No code hosting accounts connected",
+  hostsSupported: "Supports GitHub, GitLab, Gitea / Forgejo, and Gitee",
+  emptyListTitle: "No pull requests",
+  openExternal: "Open in browser",
+  tabSummary: "Summary",
+  tabCode: "Code",
+  reloadDetail: "Reload details",
   reviewWithAgent: "Review with Agent",
-  assistantTitle: "PR Review Assistant",
-  assistantPlaceholder: "Ask about this PR or request a review on specific files…",
-  assistantToggle: "Assistant",
-  markRead: "Mark Read",
-  markUnread: "Mark Unread",
-  openInBrowser: "Open in Browser",
-  draftBadge: "Draft",
-  untrustedNotice: "PR descriptions and comments come from external repositories and are untrusted content.",
+  askAgent: "Ask Agent",
+  selectHintTitle: "Select a pull request on the left to inspect details",
+  emptyNoAccountsSub: "Connect an account to browse pull requests, inspect diffs, and submit reviews directly in Plume.",
+  retry: "Retry",
+  metaBranch: "Branch",
+  metaReviewers: "Reviewers",
+  metaNoReviewers: "No reviewers",
+  metaComments: "Comments",
+  metaCommentCount: (n) => `${n} ${n === 1 ? "comment" : "comments"}`,
+  metaFiles: (n) => `${n} ${n === 1 ? "file" : "files"}`,
+  metaStatus: "Status",
+  sectionDescription: "Description",
   noDescription: "No description provided.",
-  labelsTitle: "Labels",
-  reviewersTitle: "Reviewers",
-  commentsTitle: "Comments & Reviews",
-  noComments: "No comments yet.",
-  reviewSectionTitle: "Submit Review",
-  reviewPlaceholder: "Write a comment or requested changes (optional for Approve)…",
-  btnComment: "Comment",
+  sectionChecks: "Checks",
+  noChecks: "No checks",
+  checkPassed: "Passed",
+  checkFailed: "Failed",
+  checkPending: "Running",
+  envCheckSuccess: "Checks passed",
+  envCheckFailure: "Checks failed",
+  envCheckPending: "Checks running",
+  checksPassedSummary: (total) => `All ${total} passed`,
+  checksFailedSummary: (failed, total) => `${failed}/${total} failed`,
+  checksRunningSummary: (pending, total) => `${pending}/${total} running`,
+  stateMerged: "Merged",
+  stateClosed: "Closed",
+  stateDraft: "Draft",
+  stateConflicted: "Conflicted",
+  stateReviewable: "Reviewable",
+  sectionActivity: "Activity",
+  allInBrowser: "View all in browser",
+  activityOpened: (author) => `${author} opened this pull request`,
+  activityNoText: "No body",
+  verdictApproved: "Approved",
+  verdictRequested: "Requested",
+  verdictDismissed: "Dismissed",
+  verdictCommented: "Commented",
+  reviewPlaceholder: "Write review comment or feedback (⌘/Ctrl+Enter to post)…",
   btnApprove: "Approve",
-  btnRequestChanges: "Request Changes",
-  reviewCommentRequired: "Comment body is required.",
-  reviewReasonRequired: "A reason is required when requesting changes.",
-  reviewSubmitted: "Review submitted",
-  checksTitle: "Checks & Pipelines",
-  noChecks: "No status checks found.",
-  commitsTitle: "Commits",
-  noCommits: "No commits loaded.",
-  filesSummary: (n: number) => `${n} changed files`,
+  btnRequestChanges: "Request changes",
+  requestChangesTip: "Requesting changes requires specific feedback",
+  btnPostComment: "Post comment",
+  reviewCommentRequired: "Please enter a comment first",
+  reviewReasonRequired: "Please explain the requested changes",
+  confirmTitleApprove: "Confirm approval",
+  confirmTitleRequestChanges: "Confirm request changes",
+  confirmTitleComment: "Confirm comment",
+  confirmMeta: (acct, repo, num) => `Submit via "${acct}" to ${repo} #${num}`,
+  confirmBodyEmpty: "(No comment body)",
+  confirmCancel: "Cancel",
+  confirmSubmit: "Submit",
+  submitSuccess: (num) => `Submitted review for #${num}`,
+  submitFailed: (err) => `Submit failed: ${err}`,
+  assistantTitle: "PR Review Assistant",
+  closeAssistant: "Close PR Review Assistant",
+  assistantPlaceholder: "Ask about this PR or let Agent review the diff…",
+  draftedToAssistant: "PR context drafted in assistant — review and send when ready",
   diffUnified: "Unified",
   diffSplit: "Split",
-  diffWrap: "Wrap Lines",
-  diffExpandAll: "Expand All",
-  diffCollapseAll: "Collapse All",
+  diffWrap: "Word wrap",
+  diffExpandAll: "Expand all",
+  diffCollapseAll: "Collapse all",
   diffCopyPath: "Copy file path",
-  diffCopied: "Path copied",
-  diffBinary: "Binary file — text diff preview unavailable.",
+  diffCopiedPath: "Path copied",
+  diffBinary: "Binary file — line diff unavailable",
   diffLoading: "Loading patch…",
-  diffEmpty: "No line-level diff available.",
-  diffTruncatedFiles: (shown: number, total: number) => `Showing first ${shown} of ${total} changed files due to size limit.`,
-  diffTruncatedLines: "File diff exceeded per-file line limit and was truncated.",
-  retry: "Retry",
-  settingsTitle: "Code Hosting Accounts",
-  settingsDesc: "Connect GitHub, GitLab, Gitee, and Gitea / Forgejo (including self-hosted servers). Tokens are encrypted per account via host keyring.",
-  addAccount: "Add Account",
-  openPRPage: "Open Pull Requests",
-  noAccountsConnected: "No Hosting Accounts Connected",
-  noAccountsConnectedSub: "Click Add Account to configure an instance URL and personal access token (PAT).",
-  accountEnabled: "Enabled",
-  accountDisabled: "Disabled",
-  edit: "Edit",
-  del: "Delete",
-  deleteTitle: "Delete Hosting Account",
-  deleteDetail: (name: string) => `Delete account "${name}" and its encrypted token? Local cached PRs for this account will also be cleared.`,
-  cancel: "Cancel",
-  confirmDelete: "Delete",
-  dialogAddTitle: "Add Hosting Account",
-  dialogEditTitle: "Edit Hosting Account",
-  fieldPlatform: "Platform",
-  fieldBaseUrl: "Instance Base URL",
-  fieldBaseUrlHint: "Leave blank for the official host, or enter a full self-hosted http(s):// URL.",
-  fieldLabel: "Display Label (optional)",
-  fieldLabelPlaceholder: "e.g. Work GitLab / Personal GitHub",
-  fieldToken: "Personal Access Token (PAT)",
-  fieldTokenPlaceholder: "Paste personal access token…",
-  fieldTokenEditPlaceholder: "Leave empty to keep current token (required if changing host)",
-  openTokenPage: "Create Token",
-  verifyAndSave: "Verify & Save",
-  saving: "Verifying…",
-  accountSaved: "Account verified and saved",
-  accountDeleted: "Account deleted",
-  loading: "Loading…",
-  mergeableClean: "Mergeable",
-  mergeableConflict: "Conflicts",
-  sentToAssistant: "Sent to PR Review Assistant",
+  diffNoLineDiff: "No line diff",
+  diffEmpty: "No code changes",
+  diffTruncatedLines: "Patch is large; some lines were truncated",
+  diffTruncatedFiles: (shown, total) => `Too many files; showing first ${shown} of ${total}`,
+  relJustNow: "just now",
+  relMinutes: (n) => `${n}m ago`,
+  relHours: (n) => `${n}h ago`,
+  relDays: (n) => `${n}d ago`,
+  relMonths: (n) => `${n}mo ago`,
+  relYears: (n) => `${n}y ago`,
+  settingsAddAccount: "Add account",
+  settingsEditAccount: "Edit account",
+  settingsOpenPage: "Pull Requests",
+  settingsNoAccounts: "No code hosting accounts connected. Click \"Add account\" to connect GitHub, GitLab, Gitea, or Gitee.",
+  settingsTokenSaved: "Token saved",
+  settingsTokenMissing: "Token missing",
+  settingsDeleteBtn: "Delete",
+  settingsDeleteTitle: "Delete code hosting account",
+  settingsDeleteDetail: (title) => `Delete account "${title}" and its sealed personal access token?`,
+  settingsPlatform: "Hosting platform",
+  settingsBaseUrl: "Instance URL",
+  settingsToken: "Personal Access Token (PAT)",
+  settingsTokenHint: "Encrypted in local Vault; leave blank while editing to keep existing token",
+  settingsTokenPlaceholder: "Paste personal access token (PAT)",
+  settingsTokenEditPlaceholder: "Leave blank to keep saved token",
+  settingsScopesLabel: "Required token scopes",
+  settingsCreateTokenLink: "Create token",
+  settingsLabel: "Label (optional)",
+  settingsVerifying: "Verifying…",
+  settingsVerifyAndSave: "Verify & Save",
+  settingsTokenRequired: "Please enter a personal access token (PAT)",
+  scopesFor: (p) => {
+    switch (p) {
+      case "gitlab":
+        return "Requires api scope (read_api suffices for read-only browsing; api is needed for comments/approvals)."
+      case "gitea":
+        return "Requires read:user and write:repository (or write:issue / write:pull_request)."
+      case "gitee":
+        return "Requires projects, pull_requests, and user_info scopes."
+      default:
+        return "Classic PAT: repo (private) or public_repo + read:user. Fine-grained PAT: Pull requests (R/W) and Contents (Read)."
+    }
+  },
+  unsafeUrlBlocked: "Blocked unsafe URL: only http:// and https:// links are allowed",
 }
 
-export function copyForLocale(locale: string): PRCopy {
-  return (locale || "").trim().toLowerCase().startsWith("en") ? EN : ZH
+export function copyForLocale(locale: string | undefined): PRCopy {
+  const low = (locale || "").trim().toLowerCase()
+  return low.startsWith("en") ? EN : ZH
 }

@@ -51,7 +51,7 @@ func (c *giteaClient) Verify(ctx context.Context) (Identity, error) {
 		return Identity{}, err
 	}
 	if strings.TrimSpace(u.Login) == "" {
-		return Identity{}, errors.New("Gitea/Forgejo 未返回有效用户名")
+		return Identity{}, errors.New("gitea/forgejo did not return a valid username")
 	}
 	return Identity{
 		Username:    u.Login,
@@ -158,7 +158,7 @@ func (c *giteaClient) GetPRDetail(
 ) (PRDetail, error) {
 	owner, repo, ok := splitTwoPartRepo(repoFull)
 	if !ok || number <= 0 {
-		return PRDetail{}, errors.New("Gitea/Forgejo 仓库名或 PR 编号无效")
+		return PRDetail{}, ErrInvalidRepoOrNumber
 	}
 	repoBase := fmt.Sprintf("%s/repos/%s/%s", c.apiBase, url.PathEscape(owner), url.PathEscape(repo))
 	var raw struct {
@@ -259,7 +259,7 @@ func (c *giteaClient) GetPRDetail(
 func (c *giteaClient) GetFilePatch(ctx context.Context, repoFull string, number int, filePath string) (DiffFile, error) {
 	owner, repo, ok := splitTwoPartRepo(repoFull)
 	if !ok || number <= 0 {
-		return DiffFile{}, errors.New("Gitea/Forgejo 仓库名或 PR 编号无效")
+		return DiffFile{}, ErrInvalidRepoOrNumber
 	}
 	repoBase := fmt.Sprintf("%s/repos/%s/%s", c.apiBase, url.PathEscape(owner), url.PathEscape(repo))
 	diff, err := c.fetchDiff(ctx, repoBase, number)
@@ -269,7 +269,7 @@ func (c *giteaClient) GetFilePatch(ctx context.Context, repoFull string, number 
 	if matched, found := findDiffFileByPath(diff.Files, filePath); found {
 		return matched, nil
 	}
-	return DiffFile{}, fmt.Errorf("未找到变更文件 %q 的补丁", filePath)
+	return DiffFile{}, fmt.Errorf("diff patch not found for %q", filePath)
 }
 
 func (c *giteaClient) fetchDiff(ctx context.Context, repoBase string, number int) (PRDiff, error) {
@@ -320,14 +320,14 @@ func (c *giteaClient) AddComment(ctx context.Context, repoFull string, number in
 func (c *giteaClient) SubmitReview(ctx context.Context, req ReviewRequest) error {
 	owner, repo, ok := splitTwoPartRepo(req.RepoFullName)
 	if !ok || req.Number <= 0 {
-		return errors.New("无效的 Gitea/Forgejo 仓库名或 PR 编号")
+		return ErrInvalidRepoOrNumber
 	}
 	body := strings.TrimSpace(req.Body)
 	repoBase := fmt.Sprintf("%s/repos/%s/%s", c.apiBase, url.PathEscape(owner), url.PathEscape(repo))
 	switch req.Action {
 	case ActionComment:
 		if body == "" {
-			return errors.New("评论正文不能为空")
+			return ErrCommentRequired
 		}
 		ep := fmt.Sprintf("%s/issues/%d/comments", repoBase, req.Number)
 		_, err := c.http.doJSON(ctx, "POST", ep, c.headers(""), map[string]string{"body": body}, nil)
@@ -342,13 +342,13 @@ func (c *giteaClient) SubmitReview(ctx context.Context, req ReviewRequest) error
 		return err
 	case ActionRequestChanges:
 		if body == "" {
-			return errors.New("请求修改时必须填写理由")
+			return ErrReasonRequired
 		}
 		payload := map[string]string{"event": "REQUEST_CHANGES", "body": body}
 		ep := fmt.Sprintf("%s/pulls/%d/reviews", repoBase, req.Number)
 		_, err := c.http.doJSON(ctx, "POST", ep, c.headers(""), payload, nil)
 		return err
 	default:
-		return fmt.Errorf("不支持的审查操作：%q", req.Action)
+		return fmt.Errorf("unsupported review action %q", req.Action)
 	}
 }

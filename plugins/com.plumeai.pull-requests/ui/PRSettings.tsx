@@ -1,4 +1,4 @@
-import { Column, For, Row, Show, Spacer, Text, createMemo, createSignal } from "mygo/ui"
+import { Box, Column, For, Row, Show, Spacer, Text, createMemo, createSignal, onCleanup } from "mygo/ui"
 import {
   PlumeBadge,
   PlumeButton,
@@ -6,8 +6,9 @@ import {
   PlumeCard,
   PlumeConfirmDialog,
   PlumeDialog,
-  PlumeEmptyState,
   PlumeHost,
+  PlumeIcon,
+  PlumeIconButton,
   PlumeSelect,
   PlumeSwitch,
   PlumeTextField,
@@ -15,9 +16,11 @@ import {
   useSignal,
 } from "mygo/go"
 import { copyForLocale } from "./i18n"
-import { defaultTheme, type ThemeTokens } from "./theme"
+import { defaultTheme, withAlpha, type ThemeTokens } from "./theme"
 import {
   PLATFORMS,
+  accountDisplayTitle,
+  accountSubtitle,
   platformInfoFor,
   tokenCreateUrlFor,
   type AccountView,
@@ -37,9 +40,8 @@ export default function PRSettings() {
 
   const [accounts, setAccounts] = createSignal<AccountView[]>([])
   const [accountErrors, setAccountErrors] = createSignal<Record<string, string>>({})
-  const [status, setStatus] = createSignal<string>("")
-  const [statusTone, setStatusTone] = createSignal<"success" | "danger">("success")
-  const [busy, setBusy] = createSignal<boolean>(false)
+  const [errMsg, setErrMsg] = createSignal<string>("")
+  const [verifying, setVerifying] = createSignal<boolean>(false)
 
   const [dialogOpen, setDialogOpen] = createSignal<boolean>(false)
   const [editingId, setEditingId] = createSignal<string>("")
@@ -51,6 +53,18 @@ export default function PRSettings() {
 
   const [deleteTarget, setDeleteTarget] = createSignal<AccountView | null>(null)
 
+  let disposed = false
+  onCleanup(() => {
+    disposed = true
+    setToken("")
+  })
+
+  const accountsById = createMemo(() => {
+    const map = new Map<string, AccountView>()
+    for (const a of accounts()) map.set(a.id, a)
+    return map
+  })
+
   const applyResp = (resp: AccountsListResponse) => {
     setAccounts(Array.isArray(resp?.accounts) ? resp.accounts : [])
     setAccountErrors(resp?.accountErrors || {})
@@ -59,53 +73,76 @@ export default function PRSettings() {
   const loadAccounts = async () => {
     try {
       const resp = (await PlumeHost.rpc("pr.accounts.list", {})) as AccountsListResponse
-      applyResp(resp)
+      if (!disposed) {
+        setErrMsg("")
+        applyResp(resp)
+      }
     } catch (e: any) {
-      setStatusTone("danger")
-      setStatus(String(e?.message ?? e))
+      if (!disposed) setErrMsg(String(e?.message ?? e))
     }
   }
 
   setTimeout(() => {
-    void loadAccounts()
+    if (!disposed) void loadAccounts()
   }, 0)
 
   onEvent("pr.accounts.changed", () => {
     void loadAccounts()
   })
 
+  const closeEditor = () => {
+    if (verifying()) return
+    // 关闭/取消立即清零内存明文令牌，严禁残留
+    setToken("")
+    setDialogErr("")
+    setDialogOpen(false)
+  }
+
   const openAddDialog = () => {
+    setToken("")
     setEditingId("")
     setPlatform("github")
     setBaseUrl(platformInfoFor("github").defaultBaseUrl)
     setLabel("")
-    setToken("")
     setDialogErr("")
+    setDeleteTarget(null)
+    setErrMsg("")
     setDialogOpen(true)
   }
 
   const openEditDialog = (acct: AccountView) => {
+    // 编辑态严禁回显明文令牌，token 始终留空
+    setToken("")
     setEditingId(acct.id)
     setPlatform(acct.platform)
     setBaseUrl(acct.baseUrl)
     setLabel(acct.label)
-    setToken("")
     setDialogErr("")
+    setDeleteTarget(null)
+    setErrMsg("")
     setDialogOpen(true)
   }
 
   const handlePlatformChange = (next: string) => {
     const p = (next || "github") as Platform
-    const prevMeta = platformInfoFor(platform())
+    const prevDefault = platformInfoFor(platform()).defaultBaseUrl
     setPlatform(p)
-    if (!baseUrl().trim() || baseUrl().trim() === prevMeta.defaultBaseUrl) {
+    const cur = baseUrl().trim()
+    if (!cur || cur === prevDefault) {
       setBaseUrl(platformInfoFor(p).defaultBaseUrl)
     }
+    setDialogErr("")
   }
 
   const handleSave = async () => {
-    if (busy()) return
-    setBusy(true)
+    if (verifying()) return
+    const isEdit = editingId() !== ""
+    const tok = token().trim()
+    if (!isEdit && !tok) {
+      setDialogErr(copy().settingsTokenRequired)
+      return
+    }
+    setVerifying(true)
     setDialogErr("")
     try {
       const resp = (await PlumeHost.rpc("pr.accounts.save", {
@@ -113,17 +150,22 @@ export default function PRSettings() {
         platform: platform(),
         baseUrl: baseUrl().trim(),
         label: label().trim(),
-        token: token().trim(),
+        token: tok,
       })) as AccountsListResponse
-      applyResp(resp)
-      setDialogOpen(false)
+      if (disposed) {
+        setToken("")
+        return
+      }
       setToken("")
-      setStatusTone("success")
-      setStatus(copy().accountSaved)
+      setDialogOpen(false)
+      setErrMsg("")
+      applyResp(resp)
     } catch (e: any) {
-      setDialogErr(String(e?.message ?? e))
+      if (!disposed) {
+        setDialogErr(String(e?.message ?? e))
+      }
     } finally {
-      setBusy(false)
+      if (!disposed) setVerifying(false)
     }
   }
 
@@ -133,232 +175,293 @@ export default function PRSettings() {
         id: acct.id,
         enabled,
       })) as AccountsListResponse
-      applyResp(resp)
+      if (!disposed) {
+        setErrMsg("")
+        applyResp(resp)
+      }
     } catch (e: any) {
-      setStatusTone("danger")
-      setStatus(String(e?.message ?? e))
+      if (!disposed) setErrMsg(String(e?.message ?? e))
     }
   }
 
   const handleConfirmDelete = async () => {
     const target = deleteTarget()
-    if (!target || busy()) return
-    setBusy(true)
+    if (!target || verifying()) return
+    setDeleteTarget(null)
     try {
       const resp = (await PlumeHost.rpc("pr.accounts.delete", { id: target.id })) as AccountsListResponse
-      applyResp(resp)
-      setDeleteTarget(null)
-      setStatusTone("success")
-      setStatus(copy().accountDeleted)
+      if (!disposed) {
+        setErrMsg("")
+        applyResp(resp)
+      }
     } catch (e: any) {
-      setStatusTone("danger")
-      setStatus(String(e?.message ?? e))
-    } finally {
-      setBusy(false)
+      if (!disposed) setErrMsg(String(e?.message ?? e))
     }
   }
 
-  const currentScopeHint = createMemo(() => {
-    const info = platformInfoFor(platform())
-    return copy().isEn ? info.scopesEn : info.scopesZh
-  })
-
   return (
-    <Column style={{ width: "fill", gap: 12 }}>
-      <Row style={{ width: "fill", align: "center", gap: 10 }}>
-        <Column style={{ grow: 1, minWidth: 0, gap: 4 }}>
-          <Text style={{ fontSize: 15, fontWeight: "semibold", color: () => th().ink }}>
-            {() => copy().settingsTitle}
-          </Text>
-          <Text style={{ fontSize: 12.5, color: () => th().inkMuted }}>
-            {() => copy().settingsDesc}
-          </Text>
-        </Column>
-        <PlumeButton
-          key="pr-set-open-page"
-          text={() => copy().openPRPage}
-          icon="git-pull-request"
-          tone="ghost"
-          size="sm"
-          onClick={() => void PlumeHost.rpcWithGesture("pr.accounts.open_page", {})}
-        />
-        <PlumeButton
-          key="pr-set-add"
-          text={() => copy().addAccount}
-          icon="plus"
-          tone="primary"
-          size="sm"
-          onClick={openAddDialog}
-        />
-      </Row>
-
-      <Show when={() => status() !== ""}>
-        <PlumeCallout tone={statusTone} text={status} />
+    <Column key="pr-settings-body" style={{ width: "fill", gap: 16 }}>
+      <Show when={() => errMsg() !== ""}>
+        <PlumeCallout tone="danger" icon="circle-alert" text={errMsg} />
       </Show>
 
-      <Show when={() => accounts().length === 0}>
-        <PlumeCard variant="settings" padX={16} padY={24} style={{ width: "fill" }}>
-          <PlumeEmptyState
-            key="pr-set-empty"
-            icon="git-pull-request"
-            title={() => copy().noAccountsConnected}
-            subtitle={() => copy().noAccountsConnectedSub}
-            actionLabel={() => copy().addAccount}
-            actionTone="primary"
-            onAction={openAddDialog}
+      {/* 顶部操作栏：添加账号（主钮）+ 拉取请求页（仅有账号时展示） */}
+      <Row key="pr-settings-top-actions" style={{ width: "fill", align: "center", gap: 8 }}>
+        <PlumeButton
+          key="pr-settings-add-btn"
+          text={() => copy().settingsAddAccount}
+          icon="plus"
+          tone="primary"
+          size="md"
+          onClick={openAddDialog}
+        />
+        <Show when={() => accounts().length > 0}>
+          <PlumeButton
+            key="pr-settings-open-page-btn"
+            text={() => copy().settingsOpenPage}
+            icon="git-pull-request-arrow"
+            tone="outline"
+            size="md"
+            onClick={() => void PlumeHost.rpcWithGesture("pr.accounts.open_page", {})}
           />
+        </Show>
+        <Spacer />
+      </Row>
+
+      {/* 无账号引导空卡 */}
+      <Show when={() => accounts().length === 0}>
+        <PlumeCard
+          key="pr-settings-empty-card"
+          variant="settings"
+          padX={16}
+          padY={24}
+          style={{ width: "fill", align: "center", justify: "center" }}
+        >
+          <Text
+            style={{
+              fontSize: 12,
+              lineHeight: 1.5,
+              color: () => th().inkMuted,
+              textAlign: "center",
+            }}
+          >
+            {() => copy().settingsNoAccounts}
+          </Text>
         </PlumeCard>
       </Show>
 
+      {/* 单卡分组账号列表 */}
       <Show when={() => accounts().length > 0}>
-        <PlumeCard variant="settings" flush dividers style={{ width: "fill" }}>
+        <PlumeCard key="pr-settings-acct-list" variant="settings" flush dividers style={{ width: "fill" }}>
           <For each={accounts} keyFn={(a: AccountView) => a.id}>
-            {(a: AccountView) => {
-              const acctErr = () => accountErrors()[a.id] || ""
-              const displayTitle = () => a.label || `${platformInfoFor(a.platform).name} (@${a.username})`
+            {(initAcct: AccountView) => {
+              const cur = () => accountsById().get(initAcct.id) || initAcct
+              const acctErr = () => accountErrors()[initAcct.id] || ""
               return (
-                <Column style={{ width: "fill", padding: [12, 16, 12, 16], gap: 8 }}>
-                  <Row style={{ width: "fill", align: "center", gap: 10 }}>
-                    <Column style={{ grow: 1, minWidth: 0, gap: 3 }}>
-                      <Row style={{ align: "center", gap: 6, wrap: true }}>
-                        <Text style={{ fontSize: 13.5, fontWeight: "semibold", color: () => th().ink }}>
-                          {displayTitle}
-                        </Text>
-                        <PlumeBadge text={platformInfoFor(a.platform).name} tone="info" />
-                        <PlumeBadge
-                          text={() => (a.enabled ? copy().accountEnabled : copy().accountDisabled)}
-                          tone={() => (a.enabled ? "success" : "neutral")}
-                        />
-                      </Row>
-                      <Text style={{ fontSize: 12, color: () => th().inkMuted }}>
-                        {`@${a.username} · ${a.baseUrl}`}
-                      </Text>
-                    </Column>
+                <Row
+                  key={`pr-acct-row-${initAcct.id}`}
+                  style={{
+                    width: "fill",
+                    padding: [12, 16, 12, 16],
+                    gap: 12,
+                    align: "center",
+                    background: "transparent",
+                    hover: () => ({ background: withAlpha(th().cardHover, 0.6) }),
+                  }}
+                >
+                  <PlumeIcon name={() => `brand:${cur().platform}`} size={32} />
 
+                  <Column style={{ grow: 1, minWidth: 0, gap: 4 }}>
+                    <Row style={{ width: "fill", align: "center", gap: 8, wrap: true }}>
+                      <Text
+                        style={{
+                          fontSize: 13.5,
+                          fontWeight: "medium",
+                          singleLine: true,
+                          color: () => th().ink,
+                        }}
+                      >
+                        {() => accountDisplayTitle(cur())}
+                      </Text>
+                      <PlumeBadge
+                        text={() => platformInfoFor(cur().platform).name}
+                        tone="neutral"
+                        dot={false}
+                      />
+                      <Show when={() => cur().hasToken}>
+                        <PlumeBadge text={() => copy().settingsTokenSaved} tone="success" dot />
+                      </Show>
+                      <Show when={() => !cur().hasToken}>
+                        <PlumeBadge text={() => copy().settingsTokenMissing} tone="warning" dot />
+                      </Show>
+                    </Row>
+
+                    <Text style={{ fontSize: 11.5, singleLine: true, color: () => th().inkMuted }}>
+                      {() => accountSubtitle(cur())}
+                    </Text>
+
+                    <Show when={() => acctErr() !== ""}>
+                      <Text style={{ fontSize: 12, lineHeight: 1.45, color: () => th().danger }}>
+                        {acctErr}
+                      </Text>
+                    </Show>
+                  </Column>
+
+                  <Row style={{ noShrink: true, align: "center", gap: 6 }}>
                     <PlumeSwitch
-                      key={`pr-acct-en-${a.id}`}
-                      checked={a.enabled}
-                      onChange={(next: boolean) => void handleToggleEnabled(a, next)}
+                      key={`pr-acct-sw-${initAcct.id}`}
+                      label={() => accountDisplayTitle(cur())}
+                      checked={() => cur().enabled}
+                      onChange={(next: boolean) => void handleToggleEnabled(cur(), next)}
                     />
-                    <PlumeButton
-                      key={`pr-acct-edit-${a.id}`}
-                      text={() => copy().edit}
+                    <PlumeIconButton
+                      key={`pr-acct-edit-${initAcct.id}`}
+                      icon="pencil"
+                      size={28}
+                      iconSize={14}
+                      tooltip={() => copy().settingsEditAccount}
+                      onClick={() => openEditDialog(cur())}
+                    />
+                    <PlumeIconButton
+                      key={`pr-acct-del-${initAcct.id}`}
+                      icon="trash-2"
+                      size={28}
+                      iconSize={14}
                       tone="ghost"
-                      size="xs"
-                      onClick={() => openEditDialog(a)}
-                    />
-                    <PlumeButton
-                      key={`pr-acct-del-${a.id}`}
-                      text={() => copy().del}
-                      tone="danger"
-                      size="xs"
-                      onClick={() => setDeleteTarget(a)}
+                      tooltip={() => copy().settingsDeleteBtn}
+                      onClick={() => setDeleteTarget(cur())}
                     />
                   </Row>
-
-                  <Show when={() => acctErr() !== ""}>
-                    <PlumeCallout tone="warning" text={acctErr} />
-                  </Show>
-                </Column>
+                </Row>
               )
             }}
           </For>
         </PlumeCard>
       </Show>
 
+      {/* 添加 / 编辑账号弹窗 */}
       <PlumeDialog
-        key="pr-acct-dialog"
+        key="pr-acct-ed-dialog"
         open={dialogOpen}
-        title={() => (editingId() ? copy().dialogEditTitle : copy().dialogAddTitle)}
-        width={480}
-        cancelLabel={() => copy().cancel}
-        confirmLabel={() => (busy() ? copy().saving : copy().verifyAndSave)}
+        title={() => (editingId() ? copy().settingsEditAccount : copy().settingsAddAccount)}
+        width={520}
+        cancelLabel={() => copy().confirmCancel}
+        confirmLabel={() => (verifying() ? copy().settingsVerifying : copy().settingsVerifyAndSave)}
         confirmTone="primary"
-        confirmDisabled={busy}
-        onClose={() => !busy() && setDialogOpen(false)}
+        cancelDisabled={verifying}
+        confirmDisabled={verifying}
+        onClose={closeEditor}
         onConfirm={() => void handleSave()}
       >
         <Column style={{ width: "fill", gap: 12 }}>
-          <Show when={() => dialogErr() !== ""}>
-            <PlumeCallout tone="danger" text={dialogErr} />
-          </Show>
-
           <PlumeSelect
-            key="pr-dlg-platform"
-            label={() => copy().fieldPlatform}
+            key="pr-ed-plat"
+            label={() => copy().settingsPlatform}
             value={platform}
             options={PLATFORM_SELECT_OPTIONS}
-            disabled={() => editingId() !== ""}
+            disabled={() => editingId() !== "" || verifying()}
             onChange={handlePlatformChange}
+          />
+
+          <PlumeTextField
+            key="pr-ed-url-in"
+            label={() => copy().settingsBaseUrl}
+            value={baseUrl}
+            placeholder={() => platformInfoFor(platform()).defaultBaseUrl}
+            monospace
+            disabled={verifying}
+            onChange={(v: string) => setBaseUrl(v)}
           />
 
           <Column style={{ width: "fill", gap: 4 }}>
             <PlumeTextField
-              key="pr-dlg-baseurl"
-              label={() => copy().fieldBaseUrl}
-              value={baseUrl}
-              placeholder={() => platformInfoFor(platform()).defaultBaseUrl}
+              key="pr-ed-tok-in"
+              label={() => copy().settingsToken}
+              value={token}
+              placeholder={() =>
+                editingId() ? copy().settingsTokenEditPlaceholder : copy().settingsTokenPlaceholder
+              }
+              password
               monospace
-              onChange={(v: string) => setBaseUrl(v)}
+              disabled={verifying}
+              onChange={(v: string) => setToken(v)}
             />
             <Text style={{ fontSize: 11.5, color: () => th().inkMuted }}>
-              {() => copy().fieldBaseUrlHint}
+              {() => copy().settingsTokenHint}
+            </Text>
+          </Column>
+
+          {/* 所需权限与前往创建令牌独立说明框 */}
+          <Column
+            key="pr-ed-scopes-box"
+            style={{
+              width: "fill",
+              padding: [10, 12, 10, 12],
+              gap: 6,
+              borderWidth: 1,
+              radius: () => th().radiusSM,
+              background: () => th().card,
+              borderColor: () => th().lineSoft,
+            }}
+          >
+            <Row style={{ width: "fill", align: "center" }}>
+              <Text
+                style={{
+                  fontSize: 11.5,
+                  fontWeight: "medium",
+                  color: () => th().ink,
+                  grow: 1,
+                  minWidth: 0,
+                }}
+              >
+                {() => copy().settingsScopesLabel}
+              </Text>
+              <PlumeButton
+                key="pr-ed-create-tok-link"
+                text={() => copy().settingsCreateTokenLink}
+                icon="external-link"
+                tone="ghost"
+                size="xs"
+                disabled={verifying}
+                onClick={() =>
+                  void PlumeHost.openExternal(tokenCreateUrlFor(platform(), baseUrl())).catch((err: any) => {
+                    if (!disposed) PlumeHost.notify(String(err?.message ?? err), "error")
+                  })
+                }
+              />
+            </Row>
+            <Text style={{ fontSize: 11.5, lineHeight: 1.45, color: () => th().inkMuted }}>
+              {() => copy().scopesFor(platform())}
             </Text>
           </Column>
 
           <PlumeTextField
-            key="pr-dlg-label"
-            label={() => copy().fieldLabel}
+            key="pr-ed-lbl-in"
+            label={() => copy().settingsLabel}
             value={label}
-            placeholder={() => copy().fieldLabelPlaceholder}
+            placeholder={() => platformInfoFor(platform()).name}
+            disabled={verifying}
             onChange={(v: string) => setLabel(v)}
           />
 
-          <Column style={{ width: "fill", gap: 6 }}>
-            <Row style={{ width: "fill", align: "center" }}>
-              <Text style={{ fontSize: 12, fontWeight: "medium", color: () => th().ink }}>
-                {() => copy().fieldToken}
-              </Text>
-              <Spacer />
-              <PlumeButton
-                key="pr-dlg-token-url"
-                text={() => copy().openTokenPage}
-                icon="external-link"
-                tone="ghost"
-                size="xs"
-                onClick={() => void PlumeHost.openExternal(tokenCreateUrlFor(platform(), baseUrl()))}
-              />
-            </Row>
-            <PlumeTextField
-              key="pr-dlg-token"
-              value={token}
-              placeholder={() =>
-                editingId() ? copy().fieldTokenEditPlaceholder : copy().fieldTokenPlaceholder
-              }
-              password
-              monospace
-              onChange={(v: string) => setToken(v)}
-            />
-            <Text style={{ fontSize: 11.5, color: () => th().inkMuted }}>
-              {currentScopeHint}
-            </Text>
-          </Column>
+          <Show when={() => dialogErr() !== ""}>
+            <Text style={{ fontSize: 12, color: () => th().danger }}>{dialogErr}</Text>
+          </Show>
         </Column>
       </PlumeDialog>
 
+      {/* 删除确认弹窗 */}
       <PlumeConfirmDialog
-        key="pr-acct-del-confirm"
+        key="pr-acct-del-dialog"
         open={() => deleteTarget() !== null}
-        title={() => copy().deleteTitle}
+        title={() => copy().settingsDeleteTitle}
         detail={() => {
           const t = deleteTarget()
-          return t ? copy().deleteDetail(t.label || `@${t.username}`) : ""
+          return t ? copy().settingsDeleteDetail(accountDisplayTitle(t)) : ""
         }}
-        icon="trash-2"
-        cancelLabel={() => copy().cancel}
-        confirmLabel={() => copy().confirmDelete}
+        cancelLabel={() => copy().confirmCancel}
+        confirmLabel={() => copy().settingsDeleteBtn}
         confirmTone="danger"
-        confirmDisabled={busy}
         onCancel={() => setDeleteTarget(null)}
         onConfirm={() => void handleConfirmDelete()}
       />

@@ -12,6 +12,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strings"
 	"sync"
@@ -60,14 +61,81 @@ func (t *schemeGuardTransport) RoundTrip(req *http.Request) (*http.Response, err
 	return t.base.RoundTrip(req)
 }
 
+var alibabaCloudMetadataIP = netip.AddrFrom4([4]byte{100, 100, 100, 200})
+
+// validateForgeDialIP 放行公网、企业自建 RFC1918 私网与显式回环地址，
+// 同时阻断云实例元数据、链路本地（169.254.0.0/16、fe80::/10）、未指定（0.0.0.0/8、::）及多播地址。
+func validateForgeDialIP(addr netip.Addr) error {
+	if !addr.IsValid() || addr.Zone() != "" {
+		return ErrUnsafeTargetBlocked
+	}
+	u := addr.Unmap()
+	if u.IsUnspecified() || u.IsLinkLocalUnicast() || u.IsLinkLocalMulticast() || u.IsMulticast() {
+		return ErrUnsafeTargetBlocked
+	}
+	if u.Is4() && u.As4()[0] == 0 {
+		return ErrUnsafeTargetBlocked
+	}
+	if u == alibabaCloudMetadataIP {
+		return ErrUnsafeTargetBlocked
+	}
+	return nil
+}
+
+func safeForgeDialContext(ctx context.Context, dialer *net.Dialer, network, address string) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(address)
+	if err != nil {
+		return nil, err
+	}
+	host = strings.TrimSpace(host)
+	if host == "" {
+		return nil, ErrInvalidBaseURL
+	}
+	if strings.Contains(host, "%") {
+		return nil, ErrUnsafeTargetBlocked
+	}
+	// 因为企业内网自建实例需要放行 RFC1918 私网段，同时必须防御 DNS Rebinding 探测云实例元数据与链路本地地址，
+	// 所以在拨号阶段先解析并逐 IP 复检，再按通过校验的字面 IP 直连。
+	if ip, perr := netip.ParseAddr(host); perr == nil {
+		if verr := validateForgeDialIP(ip); verr != nil {
+			return nil, verr
+		}
+		return dialer.DialContext(ctx, network, net.JoinHostPort(ip.Unmap().String(), port))
+	}
+	addrs, lerr := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+	if lerr != nil {
+		return nil, lerr
+	}
+	if len(addrs) == 0 {
+		return nil, &net.DNSError{Err: "no such host", Name: host}
+	}
+	for _, ip := range addrs {
+		if verr := validateForgeDialIP(ip); verr != nil {
+			return nil, verr
+		}
+	}
+	var lastErr error
+	for _, ip := range addrs {
+		conn, derr := dialer.DialContext(ctx, network, net.JoinHostPort(ip.Unmap().String(), port))
+		if derr == nil {
+			return conn, nil
+		}
+		lastErr = derr
+	}
+	return nil, lastErr
+}
+
 func sharedDirectTransport() http.RoundTripper {
 	directTransportOnce.Do(func() {
+		dialer := &net.Dialer{
+			Timeout:   15 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}
 		base := &http.Transport{
 			Proxy: http.ProxyFromEnvironment,
-			DialContext: (&net.Dialer{
-				Timeout:   15 * time.Second,
-				KeepAlive: 30 * time.Second,
-			}).DialContext,
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				return safeForgeDialContext(ctx, dialer, network, addr)
+			},
 			ForceAttemptHTTP2:     true,
 			MaxIdleConns:          32,
 			MaxIdleConnsPerHost:   8,
@@ -99,7 +167,7 @@ func NewForgeClient(opts ClientOptions) (ForgeClient, error) {
 	case PlatformGitea:
 		return newGiteaClient(opts), nil
 	default:
-		return nil, fmt.Errorf("不支持的代码托管平台：%q", opts.Account.Platform)
+		return nil, fmt.Errorf("%w: %q", ErrUnsupportedPlatform, opts.Account.Platform)
 	}
 }
 
@@ -192,7 +260,7 @@ func (h *safeHTTP) doBytes(
 	}
 
 	if resp.StatusCode == http.StatusUnauthorized {
-		return nil, resp.Header, resp.StatusCode, fmt.Errorf("%w: HTTP 401（请检查访问令牌是否有效）", ErrUnauthorized)
+		return nil, resp.Header, resp.StatusCode, fmt.Errorf("%w: HTTP 401", ErrUnauthorized)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		msg := extractAPIErrorMessage(data)
@@ -219,7 +287,7 @@ func (h *safeHTTP) doJSON(
 		return hdr, nil
 	}
 	if err := json.Unmarshal(data, dst); err != nil {
-		return hdr, fmt.Errorf("解析平台响应失败: %s", h.sanitizeString(err.Error()))
+		return hdr, fmt.Errorf("decode forge response: %s", h.sanitizeString(err.Error()))
 	}
 	return hdr, nil
 }
@@ -243,7 +311,8 @@ func (h *safeHTTP) sanitizeErr(err error) error {
 	if err == nil {
 		return nil
 	}
-	if errors.Is(err, ErrRedirectBlocked) || errors.Is(err, ErrResponseTooLarge) || errors.Is(err, ErrUnauthorized) {
+	if errors.Is(err, ErrRedirectBlocked) || errors.Is(err, ErrResponseTooLarge) ||
+		errors.Is(err, ErrUnauthorized) || errors.Is(err, ErrUnsafeTargetBlocked) || errors.Is(err, ErrInvalidBaseURL) {
 		return err
 	}
 	if isCanceledError(err) {
@@ -352,7 +421,7 @@ func clipStringRunes(s string, maxRunes int) string {
 	return cut + "…"
 }
 
-// NormalizeBaseURL 校验并规范化平台实例基础地址（保留实例子路径、去除尾斜杠、仅允许 http/https）。
+// NormalizeBaseURL 校验并规范化平台实例基础地址（保留实例子路径、去除尾斜杠、仅允许 http/https 且阻断链路本地/云元数据字面地址）。
 func NormalizeBaseURL(platform Platform, raw string) (string, error) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
@@ -363,14 +432,23 @@ func NormalizeBaseURL(platform Platform, raw string) (string, error) {
 	}
 	u, err := url.Parse(s)
 	if err != nil {
-		return "", fmt.Errorf("实例地址无效：%v", err)
+		return "", fmt.Errorf("%w: %v", ErrInvalidBaseURL, err)
 	}
 	scheme := strings.ToLower(u.Scheme)
 	if scheme != "https" && scheme != "http" {
-		return "", errors.New("实例地址仅支持 http:// 或 https://")
+		return "", ErrInvalidBaseURL
 	}
-	if strings.TrimSpace(u.Host) == "" {
-		return "", errors.New("实例地址缺少主机名")
+	host := strings.TrimSpace(u.Hostname())
+	if host == "" || strings.TrimSpace(u.Host) == "" {
+		return "", ErrInvalidBaseURL
+	}
+	if strings.Contains(host, "%") {
+		return "", ErrUnsafeTargetBlocked
+	}
+	if ip, perr := netip.ParseAddr(host); perr == nil {
+		if verr := validateForgeDialIP(ip); verr != nil {
+			return "", verr
+		}
 	}
 	u.User = nil
 	u.RawQuery = ""
@@ -398,12 +476,46 @@ func parseTimeFlexible(raw string) time.Time {
 	return time.Time{}
 }
 
+// isValidRepoSegment 校验单级仓库/组织路径段，阻断 "." / ".." 穿越段、控制字符与 URL 元字符注入。
+func isValidRepoSegment(seg string) bool {
+	if seg == "" || seg == "." || seg == ".." {
+		return false
+	}
+	for _, r := range seg {
+		if r <= 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
+			return false
+		}
+		switch r {
+		case '/', '\\', '?', '#', '%':
+			return false
+		}
+	}
+	return true
+}
+
 func splitTwoPartRepo(full string) (owner, repo string, ok bool) {
 	parts := strings.Split(strings.Trim(strings.TrimSpace(full), "/"), "/")
-	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+	if len(parts) != 2 || !isValidRepoSegment(parts[0]) || !isValidRepoSegment(parts[1]) {
 		return "", "", false
 	}
 	return parts[0], parts[1], true
+}
+
+func cleanMultiSegmentRepoPath(full string) (string, bool) {
+	trimmed := strings.Trim(strings.TrimSpace(full), "/")
+	if trimmed == "" {
+		return "", false
+	}
+	parts := strings.Split(trimmed, "/")
+	if len(parts) < 2 {
+		return "", false
+	}
+	for _, seg := range parts {
+		if !isValidRepoSegment(seg) {
+			return "", false
+		}
+	}
+	return strings.Join(parts, "/"), true
 }
 
 func mapSimpleCheckState(state string) CheckState {

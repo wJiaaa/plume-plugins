@@ -89,53 +89,10 @@ func stripControlChars(s string, allowMultiline bool) string {
 }
 
 func formatReadPRToolOutput(det PRDetail, opts PRDetailOptions) string {
-	var body strings.Builder
-	fmt.Fprintf(
-		&body,
-		"仓库：%s\n编号：#%d\n平台：%s\n标题：%s\n状态：%s (Draft=%v)\n作者：@%s\n分支：%s -> %s\n链接：%s\n检查：%s\n",
-		RedactText(det.Summary.RepoFullName), det.Summary.Number, det.Summary.Platform,
-		RedactText(det.Summary.Title), det.Summary.State, det.Summary.Draft,
-		RedactText(det.Summary.Author), RedactText(det.Summary.HeadBranch), RedactText(det.Summary.BaseBranch),
-		RedactText(det.Summary.WebURL), det.Summary.Checks,
-	)
-	if desc := strings.TrimSpace(det.Body); desc != "" {
-		body.WriteString("\n--- 描述 ---\n")
-		body.WriteString(RedactText(desc))
-		body.WriteString("\n")
-	}
-	if len(det.Checks) > 0 {
-		body.WriteString("\n--- 状态检查 ---\n")
-		for _, c := range det.Checks {
-			fmt.Fprintf(&body, "- %s: %s (%s)\n", RedactText(c.Name), RedactText(c.Status), RedactText(string(c.Conclusion)))
-		}
-	}
-	if opts.IncludeComments && len(det.Comments) > 0 {
-		body.WriteString("\n--- 评论与活动 ---\n")
-		for _, cm := range det.Comments {
-			fmt.Fprintf(&body, "[@%s]: %s\n", RedactText(cm.Author), RedactText(strings.TrimSpace(cm.Body)))
-		}
-	}
-	if opts.IncludeDiff && len(det.Diff.Files) > 0 {
-		fmt.Fprintf(&body, "\n--- 代码 Diff（共 %d 文件，已展示 %d 文件）---\n", det.Diff.TotalFiles, len(det.Diff.Files))
-		for _, f := range det.Diff.Files {
-			fmt.Fprintf(&body, "\n### %s [%c] (+%d/-%d)\n", RedactText(f.Path), f.Status, f.Added, f.Removed)
-			if f.Binary {
-				body.WriteString("(binary file)\n")
-				continue
-			}
-			if f.Patch != "" {
-				body.WriteString(RedactText(f.Patch))
-				body.WriteString("\n")
-			}
-			if f.TruncatedLines {
-				body.WriteString("[该文件 Diff 超过 4000 行上限已截断]\n")
-			}
-		}
-	}
-	return WrapUntrustedPRData(body.String(), maxToolOutputRunes, maxToolOutputBytes)
+	return WrapUntrustedPRData(formatReadPRToolBody(det, opts), maxToolOutputRunes, maxToolOutputBytes)
 }
 
-func buildAgentHandoffPrompt(pr PRSummary, askMode bool, userNote string) string {
+func buildAgentHandoffPrompt(locale string, pr PRSummary, askMode bool, userNote string) string {
 	var untrustedBody strings.Builder
 	fmt.Fprintf(
 		&untrustedBody,
@@ -146,27 +103,8 @@ func buildAgentHandoffPrompt(pr PRSummary, askMode bool, userNote string) string
 		RedactText(pr.WebURL),
 	)
 	fenced := WrapUntrustedPRData(untrustedBody.String(), 4000, 16*1024)
-
-	var out strings.Builder
-	if askMode {
-		fmt.Fprintf(
-			&out,
-			"请结合只读工具 `read_pull_request`（参数：`account_id=%q, repo=%q, number=%d`）帮我理解该拉取请求（严禁合并、推送或修改本地仓库）。\n\n",
-			pr.AccountID, RedactText(pr.RepoFullName), pr.Number,
-		)
-	} else {
-		fmt.Fprintf(
-			&out,
-			"请调用只读工具 `read_pull_request`（参数：`account_id=%q, repo=%q, number=%d, include_diff=true, include_comments=true`）对该拉取请求做全面代码审查，按严重程度给出可执行建议（仅只读审查，严禁合并、推送或修改本地仓库）。\n\n",
-			pr.AccountID, RedactText(pr.RepoFullName), pr.Number,
-		)
-	}
-	out.WriteString(fenced)
-	if note := strings.TrimSpace(RedactText(userNote)); note != "" {
-		out.WriteString("\n\n补充关注点：\n")
-		out.WriteString(note)
-	}
-	return sanitizeViewMultiline(out.String(), maxPRTextBytes)
+	note := strings.TrimSpace(RedactText(userNote))
+	return sanitizeViewMultiline(formatAgentHandoffPromptText(locale, pr, askMode, fenced, note), maxPRTextBytes)
 }
 
 func (s *pluginServer) toPRItem(txt prTexts, pr PRSummary, sameRepo bool) PRItem {
@@ -494,15 +432,21 @@ func mapDomainErrToPluginErr(locale string, err error) error {
 	if errors.As(err, &perr) {
 		return perr
 	}
+	msg := localizeDomainError(locale, err)
 	switch {
 	case isCanceledError(err):
 		return pluginapi.NewError(pluginapi.CodeCancelled, "request cancelled")
 	case errors.Is(err, ErrAccountNotFound):
-		return pluginapi.NewError(pluginapi.CodeNotFound, err.Error())
+		return pluginapi.NewError(pluginapi.CodeNotFound, msg)
 	case errors.Is(err, ErrAccountDisabled):
-		return pluginapi.NewError(pluginapi.CodePermissionDenied, err.Error())
-	case errors.Is(err, ErrReasonRequired), errors.Is(err, ErrCommentRequired), errors.Is(err, ErrTokenOriginMismatch):
-		return pluginapi.NewError(pluginapi.CodeInvalidArgument, err.Error())
+		return pluginapi.NewError(pluginapi.CodePermissionDenied, msg)
+	case errors.Is(err, ErrReasonRequired),
+		errors.Is(err, ErrCommentRequired),
+		errors.Is(err, ErrTokenOriginMismatch),
+		errors.Is(err, ErrInvalidRepoOrNumber),
+		errors.Is(err, ErrInvalidBaseURL),
+		errors.Is(err, ErrUnsafeTargetBlocked):
+		return pluginapi.NewError(pluginapi.CodeInvalidArgument, msg)
 	default:
 		return pluginapi.NewError(pluginapi.CodeHandlerError, formatUserFacingError(locale, err))
 	}

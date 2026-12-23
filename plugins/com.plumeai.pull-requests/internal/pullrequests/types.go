@@ -1,4 +1,4 @@
-// types.go 定义 plume.pull-requests 契约插件的标识常量、哨兵错误、四平台领域模型、筛选聚合与远程仓匹配逻辑。
+// types.go 定义 com.plumeai.pull-requests 契约插件的标识常量、哨兵错误、四平台领域模型、筛选聚合与远程仓匹配逻辑。
 package pullrequests
 
 import (
@@ -109,6 +109,22 @@ var (
 	ErrUnauthorized = errors.New("pullrequests: authentication failed")
 	// ErrRequestTimeout 表示远端代码托管平台接口在超时窗口内未响应。
 	ErrRequestTimeout = errors.New("pullrequests: request timed out")
+	// ErrInvalidBaseURL 表示实例基础地址格式、协议或主机名不合法。
+	ErrInvalidBaseURL = errors.New("pullrequests: invalid instance base url")
+	// ErrUnsafeTargetBlocked 表示目标地址命中链路本地、云元数据、未指定或多播等高危禁段。
+	ErrUnsafeTargetBlocked = errors.New("pullrequests: unsafe network target blocked")
+	// ErrUnsupportedPlatform 表示托管平台枚举不受支持。
+	ErrUnsupportedPlatform = errors.New("pullrequests: unsupported platform")
+	// ErrTokenRequired 表示新建或更新账号时缺少必填的个人访问令牌。
+	ErrTokenRequired = errors.New("pullrequests: personal access token required")
+	// ErrSavedTokenMissing 表示编辑账号沿用旧令牌时未能读取到有效已存令牌。
+	ErrSavedTokenMissing = errors.New("pullrequests: saved token missing")
+	// ErrInvalidRepoOrNumber 表示仓库路径（含空段或 ./.. 穿越段）或 PR/MR 编号无效。
+	ErrInvalidRepoOrNumber = errors.New("pullrequests: invalid repository path or pull request number")
+	// ErrNoEnabledAccounts 表示当前没有处于启用态的代码托管账号。
+	ErrNoEnabledAccounts = errors.New("pullrequests: no enabled hosting accounts")
+	// ErrAmbiguousAccount 表示存在多个已启用账号但调用未显式指定 account_id。
+	ErrAmbiguousAccount = errors.New("pullrequests: multiple enabled accounts require explicit account_id")
 )
 
 // PlatformMeta 描述代码托管平台的展示名称、默认实例地址、所需 PAT 权限与令牌创建链接。

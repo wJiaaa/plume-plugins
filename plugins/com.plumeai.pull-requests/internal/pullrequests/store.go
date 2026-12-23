@@ -317,14 +317,14 @@ func (s *Store) Upsert(ctx context.Context, host *pluginsdk.Host, acct Account, 
 		}
 		sealed, err := host.Secrets().Seal(ctx, tok)
 		if err != nil {
-			return Account{}, fmt.Errorf("封存令牌失败：%s", RedactText(err.Error(), tok))
+			return Account{}, fmt.Errorf("failed to seal token: %s", RedactText(err.Error(), tok))
 		}
 		sealed = strings.TrimSpace(sealed)
 		if sealed == "" || sealed == tok {
-			return Account{}, fmt.Errorf("%w: 宿主未返回有效密文", ErrTokenUnavailable)
+			return Account{}, fmt.Errorf("%w: host returned empty or unencrypted ciphertext", ErrTokenUnavailable)
 		}
 		if err := host.Store().Set(ctx, SealedTokenKey(acct.ID), sealed); err != nil {
-			return Account{}, fmt.Errorf("写入加密令牌失败：%s", RedactText(err.Error(), tok, sealed))
+			return Account{}, fmt.Errorf("failed to persist encrypted token: %s", RedactText(err.Error(), tok, sealed))
 		}
 		finalSealed = sealed
 	}
@@ -339,7 +339,7 @@ func (s *Store) Upsert(ctx context.Context, host *pluginsdk.Host, acct Account, 
 					_ = host.Store().Delete(ctx, SealedTokenKey(acct.ID))
 				}
 			}
-			return Account{}, fmt.Errorf("保存账号清单失败：%s", RedactText(err.Error(), tok))
+			return Account{}, fmt.Errorf("failed to save account list: %s", RedactText(err.Error(), tok))
 		}
 	}
 

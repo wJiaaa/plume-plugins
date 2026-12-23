@@ -12,6 +12,8 @@ const (
 	manifestCommandDescZH = "标准 — 审阅本地改动、PR、分支或指定文件（审阅/审查/评审/pr/diff/audit）"
 	manifestBriefTitleZH  = "审阅简报"
 	manifestBriefTitleEN  = "Review Brief"
+	manifestBriefVerbZH   = "写入审阅简报"
+	manifestBriefVerbEN   = "Write review brief"
 	manifestPluginTitleEN = "Code Review"
 	manifestDescEN        = "Orchestrate multi-pass review subagents via /review for local diffs, PRs, and files, saving a shared review brief."
 

@@ -172,6 +172,29 @@
       }
     },
     {
+      "kind": "tool_line",
+      "id": "review-brief-tool-line",
+      "title": "审阅简报",
+      "icon": "file-search",
+      "tools": [
+        "review_brief"
+      ],
+      "order": 40,
+      "toolLine": {
+        "tool": "review_brief",
+        "verb": "Write review brief",
+        "verbByLang": {
+          "zh": "写入审阅简报"
+        },
+        "targetExpr": "details.relPath || args.background"
+      },
+      "locales": {
+        "en": {
+          "title": "Review Brief"
+        }
+      }
+    },
+    {
       "kind": "native_settings",
       "id": "settings",
       "title": "代码审阅",

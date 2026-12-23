@@ -50,7 +50,7 @@ func (c *giteeClient) Verify(ctx context.Context) (Identity, error) {
 		return Identity{}, err
 	}
 	if strings.TrimSpace(u.Login) == "" {
-		return Identity{}, errors.New("Gitee 未返回有效用户名")
+		return Identity{}, errors.New("gitee did not return a valid username")
 	}
 	return Identity{
 		Username:    u.Login,
@@ -197,7 +197,7 @@ func (c *giteeClient) GetPRDetail(
 ) (PRDetail, error) {
 	owner, repo, ok := splitTwoPartRepo(repoFull)
 	if !ok || number <= 0 {
-		return PRDetail{}, errors.New("Gitee 仓库名或 PR 编号无效")
+		return PRDetail{}, ErrInvalidRepoOrNumber
 	}
 	prBase := fmt.Sprintf("%s/repos/%s/%s/pulls/%d", c.apiBase, url.PathEscape(owner), url.PathEscape(repo), number)
 	var it giteePRItem
@@ -251,7 +251,7 @@ func (c *giteeClient) GetPRDetail(
 func (c *giteeClient) GetFilePatch(ctx context.Context, repoFull string, number int, filePath string) (DiffFile, error) {
 	owner, repo, ok := splitTwoPartRepo(repoFull)
 	if !ok || number <= 0 {
-		return DiffFile{}, errors.New("Gitee 仓库名或 PR 编号无效")
+		return DiffFile{}, ErrInvalidRepoOrNumber
 	}
 	prBase := fmt.Sprintf("%s/repos/%s/%s/pulls/%d", c.apiBase, url.PathEscape(owner), url.PathEscape(repo), number)
 	diff, err := c.fetchDiff(ctx, prBase)
@@ -261,7 +261,7 @@ func (c *giteeClient) GetFilePatch(ctx context.Context, repoFull string, number 
 	if matched, found := findDiffFileByPath(diff.Files, filePath); found {
 		return matched, nil
 	}
-	return DiffFile{}, fmt.Errorf("未找到变更文件 %q 的补丁", filePath)
+	return DiffFile{}, fmt.Errorf("diff patch not found for %q", filePath)
 }
 
 func (c *giteeClient) fetchDiff(ctx context.Context, prBase string) (PRDiff, error) {
@@ -300,14 +300,14 @@ func (c *giteeClient) AddComment(ctx context.Context, repoFull string, number in
 func (c *giteeClient) SubmitReview(ctx context.Context, req ReviewRequest) error {
 	owner, repo, ok := splitTwoPartRepo(req.RepoFullName)
 	if !ok || req.Number <= 0 {
-		return errors.New("无效的 Gitee 仓库名或 PR 编号")
+		return ErrInvalidRepoOrNumber
 	}
 	body := strings.TrimSpace(req.Body)
 	prBase := fmt.Sprintf("%s/repos/%s/%s/pulls/%d", c.apiBase, url.PathEscape(owner), url.PathEscape(repo), req.Number)
 	switch req.Action {
 	case ActionComment:
 		if body == "" {
-			return errors.New("评论正文不能为空")
+			return ErrCommentRequired
 		}
 		_, err := c.http.doJSON(ctx, "POST", prBase+"/comments", c.headers(), map[string]string{"body": body}, nil)
 		return err
@@ -322,12 +322,12 @@ func (c *giteeClient) SubmitReview(ctx context.Context, req ReviewRequest) error
 		return nil
 	case ActionRequestChanges:
 		if body == "" {
-			return errors.New("请求修改时必须填写理由")
+			return ErrReasonRequired
 		}
-		payload := map[string]string{"body": "[请求修改] " + body}
+		payload := map[string]string{"body": giteeRequestChangesPrefix + body}
 		_, err := c.http.doJSON(ctx, "POST", prBase+"/comments", c.headers(), payload, nil)
 		return err
 	default:
-		return fmt.Errorf("不支持的审查操作：%q", req.Action)
+		return fmt.Errorf("unsupported review action %q", req.Action)
 	}
 }

@@ -31,7 +31,7 @@ type cachedPRDetail struct {
 	patchRefPath map[string]string
 }
 
-// Service 提供面向插件工具、diff_workspace RPC 与设置槽位的线程安全拉取请求核心业务门面。
+// Service 提供面向插件工具、私有 pr.* TSX ui.rpc 与轻槽位的线程安全拉取请求核心业务门面。
 type Service struct {
 	store *Store
 	clock func() time.Time
@@ -123,7 +123,7 @@ func (s *Service) verifyAndSaveAccount(
 	respectExplicitEnabled bool,
 ) (Account, error) {
 	if !ValidPlatform(draft.Platform) {
-		return Account{}, fmt.Errorf("不支持的代码托管平台：%q", draft.Platform)
+		return Account{}, fmt.Errorf("%w: %q", ErrUnsupportedPlatform, draft.Platform)
 	}
 	base, err := NormalizeBaseURL(draft.Platform, draft.BaseURL)
 	if err != nil {
@@ -141,20 +141,20 @@ func (s *Service) verifyAndSaveAccount(
 	}
 	if tok == "" {
 		if existingID == "" {
-			return Account{}, errors.New("请填写个人访问令牌（PAT）")
+			return Account{}, ErrTokenRequired
 		}
 		// 因为跨平台或跨来源复用旧密封令牌会导致凭据泄露到第三方实例，所以必须在 secrets.unseal 之前完成同平台与规范化来源核对。
 		if existing.Platform != draft.Platform {
-			return Account{}, fmt.Errorf("%w：更换托管平台时必须重新填写个人访问令牌（PAT）", ErrTokenOriginMismatch)
+			return Account{}, ErrTokenOriginMismatch
 		}
 		oldOrigin, oldErr := canonicalAccountOrigin(existing.Platform, existing.BaseURL)
 		newOrigin, newErr := canonicalAccountOrigin(draft.Platform, base)
 		if oldErr != nil || newErr != nil || oldOrigin != newOrigin {
-			return Account{}, fmt.Errorf("%w：变更实例来源地址时必须重新填写个人访问令牌（PAT）", ErrTokenOriginMismatch)
+			return Account{}, ErrTokenOriginMismatch
 		}
 		_, oldTok, terr := s.store.TokenForEnabled(ctx, host, existingID)
 		if terr != nil || oldTok == "" {
-			return Account{}, errors.New("未读取到已保存令牌，请重新填写个人访问令牌后再验证保存")
+			return Account{}, ErrSavedTokenMissing
 		}
 		tok = oldTok
 	}
@@ -180,7 +180,11 @@ func (s *Service) verifyAndSaveAccount(
 	}
 	ident, err := cl.Verify(ctx)
 	if err != nil {
-		return Account{}, fmt.Errorf("凭据验证失败：%s", RedactText(err.Error(), tok))
+		if errors.Is(err, ErrUnauthorized) || errors.Is(err, ErrUnsafeTargetBlocked) ||
+			errors.Is(err, ErrRedirectBlocked) || errors.Is(err, ErrRequestTimeout) {
+			return Account{}, err
+		}
+		return Account{}, fmt.Errorf("credential verification failed: %s", RedactText(err.Error(), tok))
 	}
 	acct.Username = ident.Username
 	acct.DisplayName = ident.DisplayName
@@ -324,7 +328,7 @@ func (s *Service) LoadFilePatch(
 ) (DiffFile, string, bool, error) {
 	coord, ok := s.ResolveItemCoord(itemID)
 	if !ok {
-		return DiffFile{}, "", false, fmt.Errorf("未找到拉取请求 %q", itemID)
+		return DiffFile{}, "", false, fmt.Errorf("pull request %q not found", itemID)
 	}
 	cleanPath := strings.TrimPrefix(strings.TrimSpace(filePath), "./")
 
@@ -346,7 +350,7 @@ func (s *Service) LoadFilePatch(
 	s.mu.RUnlock()
 
 	if cleanPath == "" {
-		return DiffFile{}, "", false, errors.New("缺少有效的文件路径")
+		return DiffFile{}, "", false, errors.New("valid file path is required")
 	}
 
 	acct, tok, err := s.store.TokenForEnabled(ctx, host, coord.AccountID)
@@ -459,12 +463,12 @@ func (s *Service) ResolveAccountIDForTool(explicitID, repo string, number int) (
 		return enabled[0].ID, nil
 	}
 	if len(enabled) == 0 {
-		return "", errors.New("当前没有已启用的代码托管账号")
+		return "", ErrNoEnabledAccounts
 	}
-	return "", errors.New("存在多个已启用账号，请在调用参数中指定 account_id")
+	return "", ErrAmbiguousAccount
 }
 
-// ResolveItemCoord 按 diff_workspace itemId 解析 PR 坐标与已知摘要。
+// ResolveItemCoord 按条目 itemId 解析 PR 坐标与已知摘要。
 func (s *Service) ResolveItemCoord(itemID string) (prCoord, bool) {
 	id := strings.TrimSpace(itemID)
 	if id == "" {

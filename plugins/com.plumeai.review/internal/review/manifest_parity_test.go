@@ -39,15 +39,21 @@ func TestManifestJSONMatchesCodeAndValidates(t *testing.T) {
 	if len(diskM.UISlots) != len(codeM.UISlots) {
 		t.Fatalf("uiSlots count mismatch: disk=%d code=%d", len(diskM.UISlots), len(codeM.UISlots))
 	}
-	var foundTSXCard bool
+	var foundTSXCard, foundToolLine bool
 	for _, sl := range diskM.UISlots {
 		if sl.Kind == pluginapi.UISlotToolCard && sl.ID == toolCardSlotID &&
 			sl.Presentation == pluginapi.PresentationTSX && sl.Entry == toolCardEntry {
 			foundTSXCard = true
 		}
+		if sl.Kind == pluginapi.UISlotToolLine && sl.ID == toolLineSlotID && len(sl.ToolLine) > 0 {
+			foundToolLine = true
+		}
 	}
 	if !foundTSXCard {
 		t.Fatalf("manifest.json missing TSX tool_card slot %s -> %s: %+v", toolCardSlotID, toolCardEntry, diskM.UISlots)
+	}
+	if !foundToolLine {
+		t.Fatalf("manifest.json missing tool_line slot %s: %+v", toolLineSlotID, diskM.UISlots)
 	}
 }
 

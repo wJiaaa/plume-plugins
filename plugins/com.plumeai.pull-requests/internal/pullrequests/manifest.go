@@ -24,15 +24,15 @@ const (
 	startPaneKindPR = "pull_request"
 )
 
-// PluginAPIRange 声明插件要求的宿主 v2 协议版本范围。
-var PluginAPIRange = pluginapi.VersionRange{Major: 2, MinMinor: 8, MaxMinor: 10}
+// PluginAPIRange 声明插件要求的宿主 v2.11 协议契约（依赖宿主 v2.11 原生 <PlumeDiff> 绑定）。
+var PluginAPIRange = pluginapi.VersionRange{Major: 2, MinMinor: 11, MaxMinor: 11}
 
 var platformMetas = map[Platform]PlatformMeta{
 	PlatformGitHub: {
 		Platform:         PlatformGitHub,
 		DisplayName:      "GitHub",
 		DefaultBaseURL:   "https://github.com",
-		ScopesZH:         "Classic Token 需勾选 repo（私有仓）或 public_repo（公开仓）；Fine-grained Token 需 Pull requests（读/写）与 Commit statuses（只读）。",
+		ScopesZH:         scopesGitHubZH,
 		ScopesEN:         "Classic token: repo (private) or public_repo (public). Fine-grained: Pull requests (read/write) & Commit statuses (read).",
 		TokenCreatePath:  "/settings/tokens/new?description=Plume+Pull+Requests&scopes=repo",
 		SupportsReviewed: true,
@@ -41,7 +41,7 @@ var platformMetas = map[Platform]PlatformMeta{
 		Platform:         PlatformGitLab,
 		DisplayName:      "GitLab",
 		DefaultBaseURL:   "https://gitlab.com",
-		ScopesZH:         "需要 api 权限（若仅只读查看可仅勾选 read_api，提交评论/批准需要 api）。",
+		ScopesZH:         scopesGitLabZH,
 		ScopesEN:         "Requires api scope (read_api for read-only browsing; api to post comments and approvals).",
 		TokenCreatePath:  "/-/user_settings/personal_access_tokens",
 		SupportsReviewed: true,
@@ -50,7 +50,7 @@ var platformMetas = map[Platform]PlatformMeta{
 		Platform:         PlatformGitee,
 		DisplayName:      "Gitee",
 		DefaultBaseURL:   "https://gitee.com",
-		ScopesZH:         "需要 projects、pull_requests 与 user_info 权限（仅扫描最近推送的 20 个仓库）。",
+		ScopesZH:         scopesGiteeZH,
 		ScopesEN:         "Requires projects, pull_requests, and user_info scopes (scans the 20 most recently pushed repos).",
 		TokenCreatePath:  "/profile/personal_access_tokens/new",
 		SupportsReviewed: false,
@@ -59,7 +59,7 @@ var platformMetas = map[Platform]PlatformMeta{
 		Platform:         PlatformGitea,
 		DisplayName:      "Gitea / Forgejo",
 		DefaultBaseURL:   "https://gitea.com",
-		ScopesZH:         "需要 read:user 与 write:repository（或 write:issue）权限以查看与审查 PR。",
+		ScopesZH:         scopesGiteaZH,
 		ScopesEN:         "Requires read:user and write:repository (or write:issue) scopes to browse and review PRs.",
 		TokenCreatePath:  "/user/settings/applications",
 		SupportsReviewed: true,
@@ -131,8 +131,8 @@ func buildManifest(id pluginapi.Identity) pluginapi.Manifest {
 		ManifestVersion: pluginapi.ManifestVersion,
 		ID:              id.ID,
 		Version:         id.Version,
-		DisplayName:     "拉取请求",
-		Description:     "连接 GitHub、GitLab、Gitee 与 Gitea（含自建企业实例）查看并审查拉取请求，提供只读 Agent 工具与原生差异工作台。",
+		DisplayName:     manifestDisplayNameZH,
+		Description:     manifestDescZH,
 		Category:        pluginapi.CategoryWorkflow,
 		Icon:            prIconName,
 		API:             id.API,
@@ -186,8 +186,8 @@ func buildManifest(id pluginapi.Identity) pluginapi.Manifest {
 				ID:           RailPageID,
 				Presentation: pluginapi.PresentationTSX,
 				Entry:        "ui/PRPage.tsx",
-				Title:        "拉取请求",
-				Description:  "代码托管 PR 列表与审查",
+				Title:        slotTitlePRZH,
+				Description:  slotPageDescZH,
 				Icon:         prIconName,
 				Locales: map[string]pluginapi.UISlotText{
 					pluginapi.LocaleEn: {Title: "Pull Requests", Description: "Pull requests and reviews"},
@@ -200,7 +200,7 @@ func buildManifest(id pluginapi.Identity) pluginapi.Manifest {
 				PageID:       RailPageID,
 				Presentation: pluginapi.PresentationTSX,
 				Entry:        "ui/PRSidebar.tsx",
-				Title:        "拉取请求",
+				Title:        slotTitlePRZH,
 				Icon:         prIconName,
 				Locales: map[string]pluginapi.UISlotText{
 					pluginapi.LocaleEn: {Title: "Pull Requests"},
@@ -211,7 +211,7 @@ func buildManifest(id pluginapi.Identity) pluginapi.Manifest {
 				ID:           settingsSlotID,
 				Presentation: pluginapi.PresentationTSX,
 				Entry:        "ui/PRSettings.tsx",
-				Title:        "拉取请求",
+				Title:        slotTitlePRZH,
 				Icon:         prIconName,
 				Locales: map[string]pluginapi.UISlotText{
 					pluginapi.LocaleEn: {Title: "Pull Requests"},
@@ -221,7 +221,7 @@ func buildManifest(id pluginapi.Identity) pluginapi.Manifest {
 			{
 				Kind:  pluginapi.UISlotEnvironmentSection,
 				ID:    envSlotID,
-				Title: "拉取请求",
+				Title: slotTitlePRZH,
 				Icon:  prIconName,
 				Locales: map[string]pluginapi.UISlotText{
 					pluginapi.LocaleEn: {Title: "Pull Requests"},
@@ -231,7 +231,7 @@ func buildManifest(id pluginapi.Identity) pluginapi.Manifest {
 			{
 				Kind:  pluginapi.UISlotStartPaneItem,
 				ID:    startPaneSlotID,
-				Title: "拉取请求",
+				Title: slotTitlePRZH,
 				Icon:  prIconName,
 				Locales: map[string]pluginapi.UISlotText{
 					pluginapi.LocaleEn: {Title: "Pull Requests"},

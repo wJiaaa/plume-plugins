@@ -8,8 +8,8 @@
   "icon": "git-pull-request",
   "api": {
     "major": 2,
-    "minMinor": 8,
-    "maxMinor": 10
+    "minMinor": 11,
+    "maxMinor": 11
   },
   "runtime": "native-bin",
   "artifacts": {
@@ -163,38 +163,38 @@
   "uiAssets": [
     {
       "path": "ui/PRDiffSection.tsx",
-      "sha256": "434cd89a6d49642995171adb5ae3a3d0661a7362a0d679812ac3d39d679b8f40",
-      "size": 14494
+      "sha256": "0d0c147ff105133b9a0338c049da014dd7d74d5e8bd879e8beaafe5ee430cda7",
+      "size": 17922
     },
     {
       "path": "ui/PRPage.tsx",
-      "sha256": "7ecec9153a0a81fc62cfa5a3d958102c220147428a96235a6c1a635b81725b05",
-      "size": 29470
+      "sha256": "e7f05bae8fce093c3b81744142ea204252b49268d798ec2dab834bf7e1191799",
+      "size": 66791
     },
     {
       "path": "ui/PRSettings.tsx",
-      "sha256": "f672a5a7c2588f487f47746bc92e15187d11761b098902269f1abb8a8af8710b",
-      "size": 12317
+      "sha256": "e9f413c2752554c40311c4b848c919d8214c70f2882b22278355a61c9e9aff33",
+      "size": 15436
     },
     {
       "path": "ui/PRSidebar.tsx",
-      "sha256": "f06b27a37b0424c3de114304ab3c47825f591591804af822e19a85c47b6fd036",
-      "size": 13084
+      "sha256": "aeaf4977a67cff87ee4ed153b6551432b14856a269222b34f2a74ab615a6ad60",
+      "size": 35923
     },
     {
       "path": "ui/i18n.ts",
-      "sha256": "4d90a11603c7ea17b68005af44a65cac8179449c17f5bf112e6c88ffe83e0413",
-      "size": 11146
+      "sha256": "2e031368a31eb0be21d16c764696917cb0442dab26c6d99c39ad4c556eabc764",
+      "size": 15616
     },
     {
       "path": "ui/theme.ts",
-      "sha256": "3853531249675b50e166e3ee2f468669fc621f79b85dc9f1821fb6fb1b7975f1",
-      "size": 3426
+      "sha256": "ccdc9914ecfff1a03e114c7514bca563240cd01b635bc2a5edea7b2cc2860ab1",
+      "size": 9474
     },
     {
       "path": "ui/types.ts",
-      "sha256": "ff56b53997575135bd085ae0891922635cace5d472e4a2e7ed573db0f04f20a7",
-      "size": 5507
+      "sha256": "c03620510e94e0fdbe2275eb97d091861ee6e76b1f49b4fde8a96cb570eeaeec",
+      "size": 6329
     }
   ]
 }

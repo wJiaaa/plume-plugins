@@ -70,7 +70,7 @@ func (c *githubClient) Verify(ctx context.Context) (Identity, error) {
 		return Identity{}, err
 	}
 	if strings.TrimSpace(u.Login) == "" {
-		return Identity{}, errors.New("GitHub 未返回有效用户名")
+		return Identity{}, errors.New("github did not return a valid username")
 	}
 	return Identity{
 		Username:    u.Login,
@@ -234,7 +234,7 @@ func (c *githubClient) GetPRDetail(
 ) (PRDetail, error) {
 	owner, repo, ok := splitTwoPartRepo(repoFull)
 	if !ok || number <= 0 {
-		return PRDetail{}, errors.New("GitHub 仓库名格式应为 owner/repo 且 PR 编号须大于 0")
+		return PRDetail{}, ErrInvalidRepoOrNumber
 	}
 	var raw struct {
 		Number       int    `json:"number"`
@@ -336,7 +336,7 @@ func (c *githubClient) GetPRDetail(
 func (c *githubClient) GetFilePatch(ctx context.Context, repoFull string, number int, filePath string) (DiffFile, error) {
 	owner, repo, ok := splitTwoPartRepo(repoFull)
 	if !ok || number <= 0 {
-		return DiffFile{}, errors.New("GitHub 仓库名格式应为 owner/repo 且 PR 编号须大于 0")
+		return DiffFile{}, ErrInvalidRepoOrNumber
 	}
 	baseRepoURL := c.repoURL(owner, repo)
 
@@ -356,7 +356,7 @@ func (c *githubClient) GetFilePatch(ctx context.Context, repoFull string, number
 	if matched, found := findDiffFileByPath(diff.Files, filePath); found {
 		return matched, nil
 	}
-	return DiffFile{}, fmt.Errorf("未找到变更文件 %q 的补丁", filePath)
+	return DiffFile{}, fmt.Errorf("diff patch not found for %q", filePath)
 }
 
 func (c *githubClient) fetchChecks(ctx context.Context, owner, repo, sha string) []CheckItem {
@@ -589,14 +589,14 @@ func (c *githubClient) AddComment(ctx context.Context, repoFull string, number i
 func (c *githubClient) SubmitReview(ctx context.Context, req ReviewRequest) error {
 	owner, repo, ok := splitTwoPartRepo(req.RepoFullName)
 	if !ok || req.Number <= 0 {
-		return errors.New("无效的仓库名或 PR 编号")
+		return ErrInvalidRepoOrNumber
 	}
 	body := strings.TrimSpace(req.Body)
 	baseRepoURL := c.repoURL(owner, repo)
 	switch req.Action {
 	case ActionComment:
 		if body == "" {
-			return errors.New("评论正文不能为空")
+			return ErrCommentRequired
 		}
 		ep := fmt.Sprintf("%s/issues/%d/comments", baseRepoURL, req.Number)
 		_, err := c.http.doJSON(ctx, "POST", ep, c.headers(""), map[string]string{"body": body}, nil)
@@ -611,14 +611,14 @@ func (c *githubClient) SubmitReview(ctx context.Context, req ReviewRequest) erro
 		return err
 	case ActionRequestChanges:
 		if body == "" {
-			return errors.New("请求修改时必须填写理由")
+			return ErrReasonRequired
 		}
 		payload := map[string]string{"event": "REQUEST_CHANGES", "body": body}
 		ep := fmt.Sprintf("%s/pulls/%d/reviews", baseRepoURL, req.Number)
 		_, err := c.http.doJSON(ctx, "POST", ep, c.headers(""), payload, nil)
 		return err
 	default:
-		return fmt.Errorf("不支持的审查操作：%q", req.Action)
+		return fmt.Errorf("unsupported review action %q", req.Action)
 	}
 }
 
