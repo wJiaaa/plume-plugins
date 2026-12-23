@@ -1,10 +1,11 @@
-// server.go 装配 com.plumeai.trace 插件的 pluginsdk.Server、受控遥测事件落盘、节流 UI 推送、
-// 分页受控 trace.snapshot 与脱敏导出（trace.export）RPC。
+// server.go 装配 com.plumeai.trace 按需（onDemand）插件服务端：
+// 历史与持久化轨迹单一读取宿主 telemetry.observe/list，仅在面板挂载期缓存未落盘的在途实时事件并节流通知 UI 刷新。
 package trace
 
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -18,21 +19,19 @@ const (
 	defaultFlushDebounce     = 80 * time.Millisecond
 	maxSnapshotPayloadBytes  = 192 * 1024 // 留足响应信封开销，确保永不超过 256 KiB RPC 载荷上限
 	maxSingleEntryBytes      = 160 * 1024
+	maxLiveEventsPerSession  = 512
+	hostTelemetryPageLimit   = 500
 	rpcMethodSnapshot        = "trace.snapshot"
 	rpcMethodExport          = "trace.export"
 	uiEventTraceUpdated      = "trace.updated"
 	uiEventTraceExportResult = "trace.exportResult"
 )
 
-// Options 配置调用轨迹插件的身份标识、存储路径与节流周期。
+// Options 配置调用轨迹插件的身份标识、导出临时目录与 UI 刷新防抖周期。
 type Options struct {
-	Identity        pluginapi.Identity
-	DataDir         string
-	TempDir         string
-	MaxMemSessions  int
-	MaxDiskSessions int
-	MaxDiskBytes    int64
-	FlushDebounce   time.Duration
+	Identity      pluginapi.Identity
+	TempDir       string
+	FlushDebounce time.Duration
 }
 
 type mountedSurface struct {
@@ -46,10 +45,9 @@ type pendingPush struct {
 	timer   *time.Timer
 }
 
-// Service 承载 com.plumeai.trace 的存储、节流推送协调器与 pluginsdk.Server。
+// Service 承载 com.plumeai.trace 的无盘按需视图协调器与 pluginsdk.Server。
 type Service struct {
 	srv           *pluginsdk.Server
-	store         *Store
 	tempDir       string
 	flushDebounce time.Duration
 	lifeCtx       context.Context
@@ -60,6 +58,8 @@ type Service struct {
 	closed          bool
 	host            *pluginsdk.Host
 	mountedSurfaces map[string]mountedSurface
+	liveEvents      map[string][]pluginapi.TelemetryEvent
+	versions        map[string]uint64
 	nextExportID    uint64
 	pendingPushes   map[string]*pendingPush
 }
@@ -88,21 +88,17 @@ func New(opts Options) (*Service, error) {
 			Version: id.Version,
 			API:     id.API,
 		}),
-		store: NewStore(StoreOptions{
-			DataDir:         opts.DataDir,
-			MaxMemSessions:  opts.MaxMemSessions,
-			MaxDiskSessions: opts.MaxDiskSessions,
-			MaxDiskBytes:    opts.MaxDiskBytes,
-		}),
 		tempDir:         strings.TrimSpace(opts.TempDir),
 		flushDebounce:   debounce,
 		lifeCtx:         lifeCtx,
 		lifeCancel:      lifeCancel,
 		mountedSurfaces: make(map[string]mountedSurface),
+		liveEvents:      make(map[string][]pluginapi.TelemetryEvent),
+		versions:        make(map[string]uint64),
 		pendingPushes:   make(map[string]*pendingPush),
 	}
 
-	// 抬高 UI/事件通道并发上限，避免遥测事件突发与面板 trace.snapshot RPC 争抢默认 8 槽位导致通知被丢弃。
+	// 抬高 UI/事件通道并发上限，避免遥测事件突发与面板 trace.snapshot RPC 争抢默认 8 槽位。
 	if err := svc.srv.WithUIEventConcurrency(32); err != nil {
 		return nil, err
 	}
@@ -115,9 +111,6 @@ func New(opts Options) (*Service, error) {
 // Server 返回底层 pluginsdk.Server 供 main.go 或 plugintest 驱动。
 func (s *Service) Server() *pluginsdk.Server { return s.srv }
 
-// Store 返回本地 JSONL 存储实例，便于测试核验持久化状态。
-func (s *Service) Store() *Store { return s.store }
-
 // Close 停止全部待触发节流定时器并取消在途异步导出，确保退出阶段无残留协程或临时文件。
 func (s *Service) Close() {
 	s.mu.Lock()
@@ -128,6 +121,7 @@ func (s *Service) Close() {
 		}
 		delete(s.pendingPushes, sid)
 	}
+	clear(s.liveEvents)
 	cancel := s.lifeCancel
 	s.mu.Unlock()
 	if cancel != nil {
@@ -170,10 +164,25 @@ func (s *Service) handleTelemetryEvent(_ context.Context, ev pluginapi.HookEvent
 	if err != nil {
 		return err
 	}
-	ver, err := s.store.Append(te)
-	if err != nil {
-		return err
+	s.mu.Lock()
+	if s.closed || len(s.mountedSurfaces) == 0 {
+		s.mu.Unlock()
+		return nil
 	}
+	if te.Source == pluginapi.TelemetrySourceLifecycle && te.Status != pluginapi.TelemetryStatusRunning {
+		// 回合终态到达时宿主 sessions.db 已落盘齐整，清空在途缓存并以宿主快照为准。
+		delete(s.liveEvents, te.SessionID)
+	} else if isInFlightLiveSource(te.Source) {
+		buf := append(s.liveEvents[te.SessionID], te)
+		if len(buf) > maxLiveEventsPerSession {
+			buf = buf[len(buf)-maxLiveEventsPerSession:]
+		}
+		s.liveEvents[te.SessionID] = buf
+	}
+	s.versions[te.SessionID]++
+	ver := s.versions[te.SessionID]
+	s.mu.Unlock()
+
 	s.scheduleThrottledUpdate(te.SessionID, ver)
 	return nil
 }
@@ -183,32 +192,33 @@ func (s *Service) handleSessionDeleted(_ context.Context, ev pluginapi.HookEvent
 	if sid == "" {
 		return nil
 	}
-	ver, err := s.store.DeleteSession(sid)
-	if err != nil {
-		return err
-	}
-	s.cancelPendingPush(sid)
+	s.mu.Lock()
+	delete(s.liveEvents, sid)
+	s.versions[sid]++
+	ver := s.versions[sid]
+	s.cancelPendingPushLocked(sid)
+	s.mu.Unlock()
+
 	s.pushTraceUpdateNow(sid, ver, "deleted")
 	return nil
 }
 
 func (s *Service) handleSessionTruncated(_ context.Context, ev pluginapi.HookEvent) error {
-	payload, err := pluginapi.DecodeSessionTruncatedPayload(ev)
-	if err != nil {
+	if _, err := pluginapi.DecodeSessionTruncatedPayload(ev); err != nil {
 		return err
 	}
 	sid := strings.TrimSpace(ev.SessionID)
 	if sid == "" {
 		return nil
 	}
-	ver, changed, err := s.store.TruncateAfter(sid, payload.CutoffMs)
-	if err != nil {
-		return err
-	}
-	if changed {
-		s.cancelPendingPush(sid)
-		s.pushTraceUpdateNow(sid, ver, "truncated")
-	}
+	s.mu.Lock()
+	delete(s.liveEvents, sid)
+	s.versions[sid]++
+	ver := s.versions[sid]
+	s.cancelPendingPushLocked(sid)
+	s.mu.Unlock()
+
+	s.pushTraceUpdateNow(sid, ver, "truncated")
 	return nil
 }
 
@@ -246,6 +256,9 @@ func (s *Service) handleUIUnmount(_ context.Context, body pluginapi.UIUnmountBod
 			delete(s.mountedSurfaces, surfID)
 		}
 	}
+	if len(s.mountedSurfaces) == 0 {
+		clear(s.liveEvents)
+	}
 	s.mu.Unlock()
 	return nil
 }
@@ -277,8 +290,6 @@ type snapshotRPCResult struct {
 	SessionID    string       `json:"sessionId"`
 	SessionTitle string       `json:"sessionTitle,omitempty"`
 	EngineID     string       `json:"engineId,omitempty"`
-	FromHistory  bool         `json:"fromHistory"`
-	DroppedCount int64        `json:"droppedCount"`
 	Version      uint64       `json:"version"`
 	Total        int          `json:"total"`
 	Offset       int          `json:"offset"`
@@ -302,14 +313,11 @@ func (s *Service) handleSnapshotRPC(ctx context.Context, req pluginapi.UIRPCRequ
 	if targetSID == "" {
 		targetSID = strings.TrimSpace(req.SessionID)
 	}
-
 	if targetSID == "" {
-		return marshalRPCResult(snapshotRPCResult{
-			Entries: []TraceEntry{},
-		})
+		return marshalRPCResult(snapshotRPCResult{Entries: []TraceEntry{}})
 	}
 
-	entries, engineID, droppedCount, version, fromHistory, err := s.loadEntriesForSession(ctx, host, targetSID)
+	entries, engineID, version, err := s.loadEntriesForSession(ctx, host, targetSID)
 	if err != nil {
 		return pluginapi.UIRPCResponse{}, err
 	}
@@ -329,8 +337,6 @@ func (s *Service) handleSnapshotRPC(ctx context.Context, req pluginapi.UIRPCRequ
 		SessionID:    targetSID,
 		SessionTitle: sessionTitle,
 		EngineID:     engineID,
-		FromHistory:  fromHistory,
-		DroppedCount: droppedCount,
 		Version:      version,
 		Total:        len(entries),
 		Offset:       args.Offset,
@@ -365,7 +371,7 @@ func (s *Service) handleExportRPC(ctx context.Context, req pluginapi.UIRPCReques
 	var entries []TraceEntry
 	if targetSID != "" {
 		var err error
-		entries, _, _, _, _, err = s.loadEntriesForSession(ctx, host, targetSID)
+		entries, _, _, err = s.loadEntriesForSession(ctx, host, targetSID)
 		if err != nil {
 			return pluginapi.UIRPCResponse{}, err
 		}
@@ -394,11 +400,10 @@ func (s *Service) handleExportRPC(ctx context.Context, req pluginapi.UIRPCReques
 	if host == nil {
 		return pluginapi.UIRPCResponse{}, pluginapi.NewError(pluginapi.CodeProcessExited, "host transport is not initialized")
 	}
-	locale := host.Locale()
 	prep, err := PrepareExport(ExportSaveOptions{
 		Format:       args.Format,
 		SessionTitle: sessionTitle,
-		Locale:       locale,
+		Locale:       host.Locale(),
 		GestureToken: token,
 		TempDir:      s.tempDir,
 		Entries:      entries,
@@ -502,22 +507,143 @@ func (s *Service) loadEntriesForSession(
 	ctx context.Context,
 	host *pluginsdk.Host,
 	sessionID string,
-) (entries []TraceEntry, engineID string, dropped int64, version uint64, fromHistory bool, err error) {
-	snap, found, serr := s.store.Events(sessionID)
-	if serr != nil {
-		return nil, "", 0, 0, false, serr
+) ([]TraceEntry, string, uint64, error) {
+	committed, engineID, err := listHostTelemetry(ctx, host, sessionID)
+	if err != nil {
+		return nil, "", 0, err
 	}
-	if found {
-		return BuildEntries(snap.Events), snap.EngineID, snap.DroppedCount, snap.Version, false, nil
+	s.mu.Lock()
+	live := append([]pluginapi.TelemetryEvent(nil), s.liveEvents[sessionID]...)
+	version := s.versions[sessionID]
+	s.mu.Unlock()
+
+	merged := mergeHostAndLiveEvents(committed, live)
+	if engineID == "" {
+		for _, ev := range merged {
+			if ev.EngineID != "" {
+				engineID = ev.EngineID
+				break
+			}
+		}
 	}
-	hist, herr := LoadHistoryEntries(ctx, host, sessionID)
-	if herr != nil {
-		return nil, "", 0, 0, false, herr
+	return BuildEntries(merged), engineID, version, nil
+}
+
+type hostTelemetryListReq struct {
+	SessionID string `json:"sessionId"`
+	Offset    int    `json:"offset,omitempty"`
+	Limit     int    `json:"limit,omitempty"`
+}
+
+type hostTelemetryListResp struct {
+	SessionID  string                     `json:"sessionId"`
+	EngineID   string                     `json:"engineId,omitempty"`
+	Total      int                        `json:"total"`
+	Offset     int                        `json:"offset"`
+	NextOffset int                        `json:"nextOffset"`
+	HasMore    bool                       `json:"hasMore"`
+	Entries    []pluginapi.TelemetryEvent `json:"entries"`
+}
+
+func listHostTelemetry(ctx context.Context, host *pluginsdk.Host, sessionID string) ([]pluginapi.TelemetryEvent, string, error) {
+	if host == nil || strings.TrimSpace(sessionID) == "" {
+		return nil, "", nil
 	}
-	if len(hist) > 0 {
-		return hist, "", 0, 0, true, nil
+	var (
+		all      []pluginapi.TelemetryEvent
+		engineID string
+		offset   int
+	)
+	for {
+		payload, err := json.Marshal(hostTelemetryListReq{
+			SessionID: sessionID,
+			Offset:    offset,
+			Limit:     hostTelemetryPageLimit,
+		})
+		if err != nil {
+			return nil, "", err
+		}
+		res, err := host.Capability(ctx, pluginapi.CapTelemetryObserve, "list", "", sessionID, payload)
+		if err != nil {
+			var perr *pluginapi.Error
+			if errors.As(err, &perr) && perr.Code == pluginapi.CodeNotFound {
+				return nil, "", nil
+			}
+			return nil, "", err
+		}
+		var page hostTelemetryListResp
+		if err := json.Unmarshal(res.Data, &page); err != nil {
+			return nil, "", pluginapi.NewError(pluginapi.CodeProtocolError, "invalid telemetry.observe list response")
+		}
+		if engineID == "" && strings.TrimSpace(page.EngineID) != "" {
+			engineID = strings.TrimSpace(page.EngineID)
+		}
+		all = append(all, page.Entries...)
+		if !page.HasMore || page.NextOffset <= offset {
+			break
+		}
+		offset = page.NextOffset
 	}
-	return []TraceEntry{}, "", 0, 0, false, nil
+	return all, engineID, nil
+}
+
+func isInFlightLiveSource(src pluginapi.TelemetrySource) bool {
+	switch src {
+	case pluginapi.TelemetrySourceToolCall,
+		pluginapi.TelemetrySourceToolResult,
+		pluginapi.TelemetrySourceThinking,
+		pluginapi.TelemetrySourceAssistant:
+		return true
+	default:
+		return false
+	}
+}
+
+func mergeHostAndLiveEvents(committed, live []pluginapi.TelemetryEvent) []pluginapi.TelemetryEvent {
+	if len(live) == 0 {
+		return committed
+	}
+	seenToolCall := make(map[string]bool)
+	seenToolResult := make(map[string]bool)
+	seenReqSource := make(map[string]bool)
+	var maxSeq int64
+	for _, ev := range committed {
+		if ev.Seq > maxSeq {
+			maxSeq = ev.Seq
+		}
+		if ev.Source == pluginapi.TelemetrySourceToolCall && ev.CallID != "" {
+			seenToolCall[ev.CallID] = true
+		} else if ev.Source == pluginapi.TelemetrySourceToolResult && ev.CallID != "" {
+			seenToolResult[ev.CallID] = true
+		} else if ev.RequestID != "" {
+			seenReqSource[string(ev.Source)+":"+ev.RequestID] = true
+		}
+	}
+	out := make([]pluginapi.TelemetryEvent, len(committed), len(committed)+len(live))
+	copy(out, committed)
+	for _, ev := range live {
+		if ev.Source == pluginapi.TelemetrySourceToolCall && ev.CallID != "" {
+			if seenToolCall[ev.CallID] {
+				continue
+			}
+			seenToolCall[ev.CallID] = true
+		} else if ev.Source == pluginapi.TelemetrySourceToolResult && ev.CallID != "" {
+			if seenToolResult[ev.CallID] {
+				continue
+			}
+			seenToolResult[ev.CallID] = true
+		} else if ev.RequestID != "" {
+			key := string(ev.Source) + ":" + ev.RequestID
+			if seenReqSource[key] {
+				continue
+			}
+			seenReqSource[key] = true
+		}
+		maxSeq++
+		ev.Seq = maxSeq
+		out = append(out, ev)
+	}
+	return out
 }
 
 func (s *Service) scheduleThrottledUpdate(sessionID string, version uint64) {
@@ -554,15 +680,13 @@ func (s *Service) flushPendingPush(sessionID string, target *pendingPush) {
 	s.pushTraceUpdateNow(sessionID, ver, "telemetry")
 }
 
-func (s *Service) cancelPendingPush(sessionID string) {
-	s.mu.Lock()
+func (s *Service) cancelPendingPushLocked(sessionID string) {
 	if cur, ok := s.pendingPushes[sessionID]; ok {
 		if cur.timer != nil {
 			cur.timer.Stop()
 		}
 		delete(s.pendingPushes, sessionID)
 	}
-	s.mu.Unlock()
 }
 
 func (s *Service) pushTraceUpdateNow(sessionID string, version uint64, reason string) {

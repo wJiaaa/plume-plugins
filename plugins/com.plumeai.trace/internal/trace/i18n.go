@@ -6,7 +6,7 @@ import "strings"
 // PluginID 等常量定义调用轨迹插件的身份标识、默认版本号与槽位 ID。
 const (
 	PluginID       = "com.plumeai.trace"
-	DefaultVersion = "0.1.1"
+	DefaultVersion = "0.2.0"
 	PanelSlotID    = "trace"
 )
 

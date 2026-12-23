@@ -101,8 +101,6 @@ export interface TraceSnapshot {
   sessionId: string
   sessionTitle?: string
   engineId?: string
-  fromHistory: boolean
-  droppedCount: number
   version: number
   total: number
   offset: number
@@ -193,8 +191,6 @@ export interface TraceCopy {
   hookSeparator: string
   startedTurn: string
   endedTurn: string
-  historyBadge: string
-  droppedNotice: (count: number) => string
   dismissError: string
   sources: Record<TraceSource, string>
   statuses: Record<TraceStatus, string>
@@ -271,8 +267,6 @@ const zhCopy: TraceCopy = {
   hookSeparator: "，",
   startedTurn: "开始运行",
   endedTurn: "运行结束",
-  historyBadge: "历史只读",
-  droppedNotice: (count) => `遥测事件流存在序号跳号，可能遗漏 ${count} 条记录。`,
   dismissError: "关闭提示",
   sources: {
     system: "系统提示词",
@@ -371,8 +365,6 @@ const enCopy: TraceCopy = {
   hookSeparator: ", ",
   startedTurn: "Turn started",
   endedTurn: "Turn ended",
-  historyBadge: "History",
-  droppedNotice: (count) => `Telemetry sequence gap detected (${count} events may have been dropped).`,
   dismissError: "Dismiss",
   sources: {
     system: "System Prompt",

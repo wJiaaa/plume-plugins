@@ -1,7 +1,7 @@
 {
   "manifestVersion": 2,
   "id": "com.plumeai.trace",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "displayName": "调用轨迹",
   "description": "按轮排查系统提示词、工具调用、模型请求与钩子记录，统一覆盖默认引擎与外置引擎",
   "category": "workflow",
@@ -20,17 +20,16 @@
     }
   },
   "activation": {
-    "mode": "onStartup",
-    "reason": "持续接收受控执行遥测事件并本地落盘，供调用轨迹面板随时排查"
+    "mode": "onDemand"
   },
   "capabilities": [
     {
       "name": "telemetry.observe",
-      "reason": "订阅宿主发出的受控脱敏执行遥测事件，本地留存供调用轨迹面板随时排查"
+      "reason": "按需读取宿主统一持久化的脱敏调用轨迹并接收面板打开期间的实时增量推送"
     },
     {
       "name": "sessions.read",
-      "reason": "读取会话标题并在无本地遥测文件时分页还原历史消息为只读调用轨迹"
+      "reason": "读取会话标题与关联执行引擎元数据供调用轨迹面板与导出标题展示"
     },
     {
       "name": "ui.publish",
@@ -81,8 +80,8 @@
     },
     {
       "path": "ui/TracePanel.tsx",
-      "sha256": "637a00262d42833605023f5d7578beb41842c6ee7edb5995e031fcb49fde2fc6",
-      "size": 26075
+      "sha256": "15fa37548152d1d1f30a6160b56742351d1654c4a3d691fc459ea4f148594080",
+      "size": 25271
     },
     {
       "path": "ui/TraceTimeline.tsx",
@@ -91,8 +90,8 @@
     },
     {
       "path": "ui/i18n.ts",
-      "sha256": "e7e9f63def1d2492b088e9877c20764ae22644ee13db6a79f61c0fdc1adf4e5d",
-      "size": 15464
+      "sha256": "b195947984e8e082b2473edd640d88d0c2d89f9525839af829e722056a74375b",
+      "size": 15087
     },
     {
       "path": "ui/theme.ts",

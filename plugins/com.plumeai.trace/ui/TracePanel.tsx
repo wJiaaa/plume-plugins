@@ -73,8 +73,6 @@ export default function TracePanel() {
   const [entries, setEntries] = createSignal<TraceEntry[]>([])
   const [activeSessionId, setActiveSessionId] = createSignal("")
   const [engineId, setEngineId] = createSignal("")
-  const [fromHistory, setFromHistory] = createSignal(false)
-  const [droppedCount, setDroppedCount] = createSignal(0)
   const [loading, setLoading] = createSignal(false)
   const [loadError, setLoadError] = createSignal("")
   const [exportError, setExportError] = createSignal("")
@@ -150,6 +148,7 @@ export default function TracePanel() {
     setSelectedId("")
     setScrollTargetId("")
     setTimeRange(null)
+    setCollapsedTurns({})
     setExportNotice("")
     setExportError("")
     setFilterOpen(false)
@@ -196,8 +195,6 @@ export default function TracePanel() {
       }
       setEntries(collected)
       setEngineId(String(lastSnap?.engineId || ""))
-      setFromHistory(Boolean(lastSnap?.fromHistory))
-      setDroppedCount(Number(lastSnap?.droppedCount || 0))
     } catch (e: any) {
       if (seq !== loadSeq) return
       setLoadError(String(e?.message ?? e))
@@ -640,12 +637,6 @@ export default function TracePanel() {
             {() => `${filteredEntries().length}/${entries().length}`}
           </Text>
 
-          <Show when={() => fromHistory()}>
-            <Text style={{ fontSize: 12, color: () => th().inkFaint, singleLine: true, noShrink: true }}>
-              {() => copy().historyBadge}
-            </Text>
-          </Show>
-
           <Show when={() => externalEngineTag() !== ""}>
             <Text style={{ fontSize: 12, color: () => th().inkMuted, singleLine: true, noShrink: true }}>
               {() => externalEngineTag()}
@@ -686,17 +677,6 @@ export default function TracePanel() {
             </Text>
           </Show>
         </Row>
-
-        {/* 丢帧告警横幅 */}
-        <Show when={() => droppedCount() > 0}>
-          <Box style={{ width: "fill", padding: [0, 10, 6, 10], noShrink: true }}>
-            <PlumeCallout
-              tone="warning"
-              icon="triangle-alert"
-              text={() => copy().droppedNotice(droppedCount())}
-            />
-          </Box>
-        </Show>
 
         {/* 加载/导出错误横幅 */}
         <Show when={() => activeError() !== ""}>

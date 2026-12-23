@@ -6,14 +6,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
-	"strings"
 	"unicode/utf8"
 
 	"github.com/wJiaaa/plume/pkg/pluginapi"
 )
-
-// MaxSnippetRunes 定义历史还原与大字段裁剪的默认最大字符数。
-const MaxSnippetRunes = 4096
 
 // TraceEntry 描述归一化后的单条调用轨迹条目（供前端展示与 JSON/Markdown 导出共用）。
 type TraceEntry struct {
@@ -307,14 +303,6 @@ func ClipRunes(s string, maxRunes int) string {
 		n++
 	}
 	return s
-}
-
-func firstLineSummary(text string, maxRunes int) string {
-	line := strings.TrimSpace(text)
-	if idx := strings.IndexAny(line, "\r\n"); idx >= 0 {
-		line = strings.TrimSpace(line[:idx])
-	}
-	return ClipRunes(line, maxRunes)
 }
 
 // paginateEntriesByBudget 在严格字节预算内切片返回条目，确保单次 trace.snapshot 响应永不超出 256 KiB 上限。
