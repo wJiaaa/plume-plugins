@@ -185,6 +185,10 @@ func validatePluginEntry(dir, expectedID string, strictI18n bool, report, warn f
 		report(where, fmt.Sprintf("manifest.json 校验失败：%v", err))
 		return
 	}
+	if _, err := pluginapi.Negotiate(pluginapi.HostAPIRange, m.API); err != nil {
+		report(where, fmt.Sprintf("manifest.api 与当前宿主协议范围 %d.%d..%d 不兼容：%v",
+			pluginapi.HostAPIRange.Major, pluginapi.HostAPIRange.MinMinor, pluginapi.HostAPIRange.MaxMinor, err))
+	}
 	for _, cap := range m.Capabilities {
 		if cap.Name == pluginapi.CapMCPExternalManage && !slices.Contains(m.Inject, pluginapi.MCPServiceName) {
 			report(where, fmt.Sprintf("manifest 声明能力 %q 时必须在 inject 中声明 %q", pluginapi.CapMCPExternalManage, pluginapi.MCPServiceName))

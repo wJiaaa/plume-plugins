@@ -15,6 +15,7 @@ import (
 type TraceEntry struct {
 	ID         string                          `json:"id"`
 	Seq        int64                           `json:"seq"`
+	RecordSeq  *int                            `json:"recordSeq,omitempty"`
 	Turn       int                             `json:"turn"`
 	TS         int64                           `json:"ts"`
 	EngineID   string                          `json:"engineId,omitempty"`
@@ -132,6 +133,7 @@ func BuildEntries(events []pluginapi.TelemetryEvent) []TraceEntry {
 		ent := TraceEntry{
 			ID:         id,
 			Seq:        seq,
+			RecordSeq:  cloneIntPtr(ev.RecordSeq),
 			Turn:       curTurn,
 			TS:         ev.At,
 			EngineID:   ev.EngineID,
@@ -265,6 +267,14 @@ func cloneHookTrace(in pluginapi.TelemetryHookTrace) pluginapi.TelemetryHookTrac
 		copy(out.Layers, in.Layers)
 	}
 	return out
+}
+
+func cloneIntPtr(in *int) *int {
+	if in == nil {
+		return nil
+	}
+	v := *in
+	return &v
 }
 
 func cloneUsage(in *pluginapi.TelemetryUsage) *pluginapi.TelemetryUsage {

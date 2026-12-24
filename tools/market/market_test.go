@@ -184,7 +184,7 @@ func TestValidateV22ManifestAndPkgModule(t *testing.T) {
   "version": "1.0.0",
   "displayName": "Engine v2.2",
   "description": "v2.2 engine test",
-  "api": {"major": 2, "minMinor": 0, "maxMinor": 2},
+  "api": {"major": 2, "minMinor": 12, "maxMinor": 12},
   "runtime": "native-bin",
   "artifacts": {
     "darwin-arm64": {"path": "bin/darwin-arm64/plugin", "sha256": "` + sha + `"}
@@ -315,6 +315,7 @@ func TestWriteBuildMetaUsesPerManifestAPIVersion(t *testing.T) {
 		{name: "v2.2", api: pluginapi.VersionRange{Major: 2, MinMinor: 0, MaxMinor: 2}, want: "2.2.0"},
 		{name: "v2.3", api: pluginapi.VersionRange{Major: 2, MinMinor: 3, MaxMinor: 3}, want: "2.3.0"},
 		{name: "v2.11", api: pluginapi.VersionRange{Major: 2, MinMinor: 11, MaxMinor: 11}, want: "2.11.0"},
+		{name: "v2.12", api: pluginapi.V2_12Range, want: "2.12.0"},
 		{name: "fallback", api: pluginapi.VersionRange{}, want: defaultSDKVersion},
 	}
 	for _, tc := range cases {
@@ -420,7 +421,7 @@ func TestValidateV23EngineManifest(t *testing.T) {
   "version": "0.1.0",
   "displayName": "Engine v2.3",
   "description": "v2.3 external engine test",
-  "api": {"major": 2, "minMinor": 3, "maxMinor": 3},
+  "api": {"major": 2, "minMinor": 12, "maxMinor": 12},
   "runtime": "native-bin",
   "artifacts": {
     "darwin-arm64": {"path": "bin/darwin-arm64/plugin", "sha256": "` + sha + `"}
@@ -522,7 +523,7 @@ func TestValidateTSXSecurityAndUIAssetsGuard(t *testing.T) {
   "version": "0.1.0",
   "displayName": "TSX Guard Demo",
   "description": "tsx security validation test",
-  "api": {"major": 2, "minMinor": 8, "maxMinor": 10},
+  "api": {"major": 2, "minMinor": 12, "maxMinor": 12},
   "runtime": "native-bin",
   "artifacts": {
     "darwin-arm64": {"path": "bin/darwin-arm64/plugin", "sha256": "` + sha + `", "size": 1}
@@ -711,4 +712,101 @@ func sha256HexBytes(b []byte) string {
 		panic(err)
 	}
 	return sha
+}
+
+func TestValidateV212CallbacksObserveDraftsAndVersionGate(t *testing.T) {
+	writeRepo := func(t *testing.T, manifestJSON string) string {
+		t.Helper()
+		root := t.TempDir()
+		catRaw := `{
+  "registryVersion": 2,
+  "name": "test-market",
+  "description": "test",
+  "owner": {"name": "test", "url": "https://example.com"},
+  "entries": [
+    {"id": "com.example.v212", "kind": "plugin", "source": "./plugins/com.example.v212"}
+  ]
+}`
+		if err := os.WriteFile(filepath.Join(root, "catalog.json"), []byte(catRaw), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		plugDir := filepath.Join(root, "plugins", "com.example.v212")
+		if err := os.MkdirAll(plugDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(plugDir, "manifest.json"), []byte(manifestJSON), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(plugDir, "README.md"), []byte("# v212\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(plugDir, "go.mod"), []byte("module example.com/v212\n\ngo 1.22.0\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return root
+	}
+
+	sha := strings.Repeat("d", 64)
+	validV212 := `{
+  "manifestVersion": 2,
+  "id": "com.example.v212",
+  "version": "0.1.0",
+  "displayName": "V212 Demo",
+  "description": "v2.12 callbacks and observeDrafts test",
+  "api": {"major": 2, "minMinor": 12, "maxMinor": 12},
+  "runtime": "native-bin",
+  "artifacts": {
+    "darwin-arm64": {"path": "bin/darwin-arm64/plugin", "sha256": "` + sha + `"}
+  },
+  "observe": "all",
+  "observeDrafts": true,
+  "capabilities": [
+    {"name": "session.observe.all"},
+    {"name": "sessions.read"},
+    {"name": "alarms.manage"}
+  ],
+  "callbacks": ["alarm.fired", "app.quitting"],
+  "events": ["turn.started", "turn.finished"],
+  "interceptors": [
+    {"hook": "tool.approve", "phase": "before"},
+    {"hook": "tool.approve", "phase": "prompt"}
+  ]
+}`
+	problems, _, count, err := validateRepository(writeRepo(t, validV212), false)
+	if err != nil {
+		t.Fatalf("validateRepository err: %v", err)
+	}
+	if len(problems) != 0 || count != 1 {
+		t.Fatalf("expected clean v2.12 manifest, got count=%d problems=%v", count, problems)
+	}
+
+	badCases := []struct {
+		name     string
+		manifest string
+	}{
+		{
+			name:     "reject_pre_v212_api",
+			manifest: strings.Replace(validV212, `"minMinor": 12, "maxMinor": 12`, `"minMinor": 11, "maxMinor": 11`, 1),
+		},
+		{
+			name:     "reject_retired_callback_in_events",
+			manifest: strings.Replace(validV212, `"events": ["turn.started", "turn.finished"]`, `"events": ["alarm.fired"]`, 1),
+		},
+		{
+			name:     "reject_missing_callback_capability",
+			manifest: strings.Replace(validV212, ",\n    {\"name\": \"alarms.manage\"}", "", 1),
+		},
+	}
+
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			ps, _, _, err := validateRepository(writeRepo(t, tc.manifest), false)
+			if err != nil {
+				t.Fatalf("validateRepository err: %v", err)
+			}
+			if len(ps) == 0 {
+				t.Fatalf("expected validation failure for %s", tc.name)
+			}
+		})
+	}
 }

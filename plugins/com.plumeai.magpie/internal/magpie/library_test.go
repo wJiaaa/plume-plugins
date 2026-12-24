@@ -82,6 +82,50 @@ func TestApplyInstructionsPatchInsertsBeforeConventions(t *testing.T) {
 	}
 }
 
+func TestApplyInstructionsPatchUsesDeltaOnTruncatedFallback(t *testing.T) {
+	truncPayload, _ := json.Marshal(modelContextPayload{
+		InputTruncated: true,
+		SectionsMeta: []sectionMeta{
+			{ID: "identity", Category: "identity"},
+			{ID: InstructionsSectionID, Category: "instructions"},
+		},
+	})
+
+	resp, err := ApplyInstructionsPatch(truncPayload, "Truncated Safe Rule")
+	if err != nil {
+		t.Fatalf("ApplyInstructionsPatch truncated failed: %v", err)
+	}
+	var rawMap map[string]json.RawMessage
+	if err := json.Unmarshal(resp.Patch, &rawMap); err != nil {
+		t.Fatalf("unmarshal raw patch: %v", err)
+	}
+	if _, hasFullSections := rawMap["sections"]; hasFullSections {
+		t.Fatalf("truncated fallback must NEVER emit top-level sections replacement: %s", string(resp.Patch))
+	}
+	var delta modelContextDeltaPatch
+	if err := json.Unmarshal(resp.Patch, &delta); err != nil {
+		t.Fatalf("unmarshal delta patch: %v", err)
+	}
+	if len(delta.RemoveSections) != 1 || delta.RemoveSections[0] != InstructionsSectionID ||
+		len(delta.AddSections) != 1 || delta.AddSections[0].ID != InstructionsSectionID ||
+		!strings.Contains(delta.AddSections[0].Text, "Truncated Safe Rule") {
+		t.Fatalf("unexpected truncated delta patch: %+v", delta)
+	}
+
+	// 空指令且 sectionsMeta 含有旧段时仅移除旧段、不覆盖宿主段。
+	clearResp, err := ApplyInstructionsPatch(truncPayload, "")
+	if err != nil {
+		t.Fatalf("ApplyInstructionsPatch truncated clear failed: %v", err)
+	}
+	var clearDelta modelContextDeltaPatch
+	if err := json.Unmarshal(clearResp.Patch, &clearDelta); err != nil {
+		t.Fatalf("unmarshal clear delta: %v", err)
+	}
+	if len(clearDelta.RemoveSections) != 1 || clearDelta.RemoveSections[0] != InstructionsSectionID || len(clearDelta.AddSections) != 0 {
+		t.Fatalf("unexpected truncated clear delta: %+v", clearDelta)
+	}
+}
+
 func TestReadMCPServersTypedParsingAndSanitizedFailures(t *testing.T) {
 	dir := t.TempDir()
 

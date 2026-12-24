@@ -818,11 +818,12 @@ func TestServerConcurrentCallsAndLifecycleRace(t *testing.T) {
 					return
 				}
 			}
-			if err := h.EmitSessionEvent(pluginapi.SessionEventBody{
-				Event:     string(pluginapi.EventSessionDeleted),
+			if err := h.EmitHook(pluginapi.HookEvent{
+				Name:      pluginapi.EventSessionDeleted,
+				EventID:   "ev-del-" + sid,
 				SessionID: sid,
 			}); err != nil {
-				t.Errorf("EmitSessionEvent failed: %v", err)
+				t.Errorf("EmitHook(session.deleted) failed: %v", err)
 			}
 		}(i)
 	}

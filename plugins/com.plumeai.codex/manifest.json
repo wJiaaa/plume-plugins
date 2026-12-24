@@ -1,13 +1,13 @@
 {
   "manifestVersion": 2,
   "id": "com.plumeai.codex",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "displayName": "Codex CLI",
   "description": "使用本机 OpenAI Codex CLI 原生 app-server 执行多步编程任务的外部引擎插件",
   "api": {
     "major": 2,
-    "minMinor": 11,
-    "maxMinor": 11
+    "minMinor": 12,
+    "maxMinor": 12
   },
   "runtime": "native-bin",
   "artifacts": {

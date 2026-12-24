@@ -6,7 +6,6 @@ export type TraceSource =
   | "assistant"
   | "tool-call"
   | "tool-result"
-  | "subagent"
   | "compaction"
   | "request"
   | "retry"
@@ -25,7 +24,6 @@ export const ALL_SOURCES: TraceSource[] = [
   "assistant",
   "tool-call",
   "tool-result",
-  "subagent",
   "compaction",
   "request",
   "retry",
@@ -75,6 +73,7 @@ export interface TraceRequestMeta {
 export interface TraceEntry {
   id: string
   seq: number
+  recordSeq?: number
   turn: number
   ts: number
   engineId?: string
@@ -276,7 +275,6 @@ const zhCopy: TraceCopy = {
     assistant: "模型回复",
     "tool-call": "工具调用",
     "tool-result": "工具结果",
-    subagent: "后台送达",
     compaction: "上下文压缩",
     request: "模型请求",
     retry: "失败重试",
@@ -374,7 +372,6 @@ const enCopy: TraceCopy = {
     assistant: "Assistant",
     "tool-call": "Tool Call",
     "tool-result": "Tool Result",
-    subagent: "Subagent",
     compaction: "Compaction",
     request: "Model Request",
     retry: "Retry",

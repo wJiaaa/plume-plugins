@@ -1,13 +1,13 @@
 {
   "manifestVersion": 2,
   "id": "com.plumeai.skin-studio",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "displayName": "换肤工坊",
   "description": "Plume 原生换肤与背景工坊：内置 12 套精选配色预设、GPU 实时窗口预览卡片、即时搜索与连续壁纸浓度滑杆、CSS/OKLCH 导入与 AI 协同设计，以及侧栏 120ms 双色快捷浮层。",
   "api": {
     "major": 2,
-    "minMinor": 11,
-    "maxMinor": 11
+    "minMinor": 12,
+    "maxMinor": 12
   },
   "runtime": "native-bin",
   "artifacts": {

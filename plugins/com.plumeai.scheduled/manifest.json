@@ -1,15 +1,15 @@
 {
   "manifestVersion": 2,
   "id": "com.plumeai.scheduled",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "displayName": "定时任务",
   "description": "定时自动发起新会话执行提示词，支持每日固定时刻与间隔分钟调度、启动补跑一次、失败提醒与原生 TSX 独立管理页。",
   "category": "workflow",
   "icon": "clock",
   "api": {
     "major": 2,
-    "minMinor": 11,
-    "maxMinor": 11
+    "minMinor": 12,
+    "maxMinor": 12
   },
   "runtime": "native-bin",
   "artifacts": {
@@ -56,9 +56,11 @@
       "reason": "更新活动栏未读失败角标、打开管理页或上次执行会话并弹出轻量提示"
     }
   ],
-  "events": [
+  "callbacks": [
     "alarm.fired",
-    "notification.clicked",
+    "notification.clicked"
+  ],
+  "events": [
     "turn.finished",
     "session.opened",
     "session.deleted"

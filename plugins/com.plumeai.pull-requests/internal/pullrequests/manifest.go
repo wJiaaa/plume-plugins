@@ -10,7 +10,7 @@ import (
 
 const (
 	// PluginVersion 为外部市场插件发行版本号。
-	PluginVersion = "0.1.1"
+	PluginVersion = "0.1.2"
 
 	pageSlotOrder      = 30
 	settingsSlotOrder  = 30
@@ -24,8 +24,8 @@ const (
 	startPaneKindPR = "pull_request"
 )
 
-// PluginAPIRange 声明插件要求的宿主 v2.11 协议契约（依赖宿主 v2.11 原生 <PlumeDiff> 绑定）。
-var PluginAPIRange = pluginapi.VersionRange{Major: 2, MinMinor: 11, MaxMinor: 11}
+// PluginAPIRange 声明插件要求的宿主 v2.12 协议契约。
+var PluginAPIRange = pluginapi.V2_12Range
 
 var platformMetas = map[Platform]PlatformMeta{
 	PlatformGitHub: {

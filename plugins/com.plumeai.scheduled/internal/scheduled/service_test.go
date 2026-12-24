@@ -276,19 +276,19 @@ func TestScheduledPluginTSXRPCAndLifecycle(t *testing.T) {
 	}
 	mu.Unlock()
 
-	// 3. 触发 alarm.fired：应创建归属会话、发送提示词并向已挂载 TSX 页面推送 scheduled.updated。
+	// 3. 触发 alarm.fired（host.callback）：应创建归属会话、发送提示词并向已挂载 TSX 页面推送 scheduled.updated。
 	firedBody, _ := json.Marshal(pluginapi.AlarmFiredPayload{
 		AlarmID:            alarmID,
 		ScheduledForUnixMs: baseNow.UnixMilli(),
 		FiredAtUnixMs:      baseNow.UnixMilli(),
 		Payload:            alarmPayload,
 	})
-	if err := h.DeliverHookEvent(pluginapi.HookEvent{
-		Name:    pluginapi.EventAlarmFired,
-		EventID: "ev-alarm-1",
+	if err := h.InvokeHostCallback(context.Background(), pluginapi.HostCallbackRequest{
+		Name:    pluginapi.CallbackAlarmFired,
+		EventID: "cb-alarm-1",
 		Payload: firedBody,
 	}); err != nil {
-		t.Fatalf("DeliverHookEvent(alarm.fired): %v", err)
+		t.Fatalf("InvokeHostCallback(alarm.fired): %v", err)
 	}
 	mu.Lock()
 	if len(sessions) != 1 {
@@ -301,12 +301,12 @@ func TestScheduledPluginTSXRPCAndLifecycle(t *testing.T) {
 	mu.Unlock()
 
 	// 4. 再次触发同一闹钟而上次会话仍在运行：单飞跳过，不新建第 2 条会话。
-	if err := h.DeliverHookEvent(pluginapi.HookEvent{
-		Name:    pluginapi.EventAlarmFired,
-		EventID: "ev-alarm-2",
+	if err := h.InvokeHostCallback(context.Background(), pluginapi.HostCallbackRequest{
+		Name:    pluginapi.CallbackAlarmFired,
+		EventID: "cb-alarm-2",
 		Payload: firedBody,
 	}); err != nil {
-		t.Fatalf("DeliverHookEvent overlap: %v", err)
+		t.Fatalf("InvokeHostCallback overlap: %v", err)
 	}
 	mu.Lock()
 	if len(sessions) != 1 {
@@ -315,8 +315,8 @@ func TestScheduledPluginTSXRPCAndLifecycle(t *testing.T) {
 	sessions[createdSID]["running"] = false
 	mu.Unlock()
 
-	// 5. 回合失败事件：应向 ui.notifications 发布未读失败通知。
-	if err := h.DeliverHookEvent(pluginapi.HookEvent{
+	// 5. 回合失败事件（hook.event 纯 notify）：应向 ui.notifications 发布未读失败通知。
+	if err := h.EmitHook(pluginapi.HookEvent{
 		Name:      pluginapi.EventTurnFinished,
 		EventID:   "ev-turn-1",
 		SessionID: createdSID,
@@ -324,7 +324,17 @@ func TestScheduledPluginTSXRPCAndLifecycle(t *testing.T) {
 		Outcome:   pluginapi.OutcomeFailed,
 		Error:     "rate limit exceeded",
 	}); err != nil {
-		t.Fatalf("DeliverHookEvent(turn.finished): %v", err)
+		t.Fatalf("EmitHook(turn.finished): %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		nCount := len(notifs)
+		mu.Unlock()
+		if nCount >= 1 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 	mu.Lock()
 	if len(notifs) != 1 {
@@ -361,12 +371,12 @@ func TestScheduledPluginTSXRPCAndLifecycle(t *testing.T) {
 	// 7. 模拟发送失败时回滚删掉空会话并重新产生失败通知。
 	sendShouldFail = true
 	mu.Unlock()
-	if err := h.DeliverHookEvent(pluginapi.HookEvent{
-		Name:    pluginapi.EventAlarmFired,
-		EventID: "ev-alarm-3",
+	if err := h.InvokeHostCallback(context.Background(), pluginapi.HostCallbackRequest{
+		Name:    pluginapi.CallbackAlarmFired,
+		EventID: "cb-alarm-3",
 		Payload: firedBody,
 	}); err != nil {
-		t.Fatalf("DeliverHookEvent(send failure): %v", err)
+		t.Fatalf("InvokeHostCallback(send failure): %v", err)
 	}
 	eventCount := 0
 	for _, pub := range h.PublishedUIs() {

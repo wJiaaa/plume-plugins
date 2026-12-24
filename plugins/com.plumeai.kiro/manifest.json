@@ -1,13 +1,13 @@
 {
   "manifestVersion": 2,
   "id": "com.plumeai.kiro",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "displayName": "Kiro CLI (ACP)",
   "description": "Trusted direct-execution ACP v2 engine plugin for Kiro CLI v3 with explicit autopilot safety, effortLevel control, and _kiro/session/compact.",
   "api": {
     "major": 2,
-    "minMinor": 11,
-    "maxMinor": 11
+    "minMinor": 12,
+    "maxMinor": 12
   },
   "runtime": "native-bin",
   "artifacts": {

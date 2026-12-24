@@ -257,8 +257,8 @@ func TestManifestStructureAndUIAssetsIntegrity(t *testing.T) {
 	if m.ManifestVersion != 2 || m.ID != PluginID || m.Version != PluginVersion {
 		t.Fatalf("manifest identity mismatch: got v%d %s@%s, want v2 %s@%s", m.ManifestVersion, m.ID, m.Version, PluginID, PluginVersion)
 	}
-	if m.API.Major != 2 || m.API.MinMinor != 11 || m.API.MaxMinor != 11 {
-		t.Fatalf("expected api 2.11..2.11, got %+v", m.API)
+	if m.API.Major != 2 || m.API.MinMinor != 12 || m.API.MaxMinor != 12 {
+		t.Fatalf("expected api 2.12..2.12, got %+v", m.API)
 	}
 
 	var foundFooter, foundTSXModal, foundToolLine bool

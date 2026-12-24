@@ -1,13 +1,13 @@
 {
   "manifestVersion": 2,
   "id": "com.plumeai.chatgpt",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "displayName": "ChatGPT 订阅",
   "description": "通过 ChatGPT 订阅账号 OAuth 授权接入 OpenAI Responses 模型通道",
   "api": {
     "major": 2,
-    "minMinor": 11,
-    "maxMinor": 11
+    "minMinor": 12,
+    "maxMinor": 12
   },
   "runtime": "native-bin",
   "providers": true,

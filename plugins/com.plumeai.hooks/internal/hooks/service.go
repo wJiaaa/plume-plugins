@@ -1,4 +1,4 @@
-// service.go 装配 com.plumeai.hooks 的 pluginsdk.Server、4 大同步拦截器、8 大生命周期事件、
+// service.go 装配 com.plumeai.hooks 的 pluginsdk.Server、4 大同步拦截器、6 大生命周期事件、2 大宿主定向回调、
 // OnShutdown 本地子进程回收、OnUIMount/Unmount 与会话级 composer_above / reply_action 槽位发布。
 package hooks
 
@@ -81,7 +81,7 @@ func NewService(opts ServiceOptions) (*Service, error) {
 		id.Version = DefaultVersion
 	}
 	if id.API == (pluginapi.VersionRange{}) {
-		id.API = pluginapi.VersionRange{Major: 2, MinMinor: 11, MaxMinor: 11}
+		id.API = pluginapi.V2_12Range
 	}
 
 	store := NewStore(opts.DataDir)
@@ -192,7 +192,7 @@ func (s *Service) registerHandlers() error {
 		return err
 	}
 
-	// 8 个生命周期事件处理器。
+	// 6 个会话级生命周期事件处理器（纯 notify）。
 	events := map[pluginapi.EventHook]pluginsdk.HookHandler{
 		pluginapi.EventSessionOpened:           s.handleSessionOpened,
 		pluginapi.EventSessionWorkspaceChanged: s.handleSessionWorkspaceChanged,
@@ -200,13 +200,19 @@ func (s *Service) registerHandlers() error {
 		pluginapi.EventSessionDeleted:          s.handleSessionDeleted,
 		pluginapi.EventSessionTruncated:        s.handleSessionTruncated,
 		pluginapi.EventTurnFinished:            s.handleTurnFinished,
-		pluginapi.EventTurnRecovered:           s.handleTurnRecovered,
-		pluginapi.EventAppQuitting:             s.handleAppQuitting,
 	}
 	for ev, fn := range events {
 		if err := s.srv.OnHook(string(ev), fn); err != nil {
 			return err
 		}
+	}
+
+	// 2 个宿主定向回调处理器（host.callback，纯 request）。
+	if err := s.srv.OnTurnRecovered(s.handleTurnRecovered); err != nil {
+		return err
+	}
+	if err := s.srv.OnAppQuitting(s.handleAppQuitting); err != nil {
+		return err
 	}
 	return nil
 }
@@ -620,19 +626,24 @@ func (s *Service) handleSessionWorkspaceChanged(ctx context.Context, ev pluginap
 }
 
 func (s *Service) handleSessionArchived(ctx context.Context, ev pluginapi.HookEvent) error {
-	return s.handleSessionClosedEvent(ctx, ev, SessionEndArchived)
+	p, err := pluginapi.DecodeSessionArchivedPayload(ev)
+	if err != nil || !p.Archived {
+		// 仅真正归档（archived=true）触发 SessionEndArchived 与状态清理；取消归档（archived=false）严禁误清会话状态。
+		return nil
+	}
+	return s.finalizeEndedSession(ctx, ev.SessionID, strings.TrimSpace(p.CWD), SessionEndArchived)
 }
 
 func (s *Service) handleSessionDeleted(ctx context.Context, ev pluginapi.HookEvent) error {
-	return s.handleSessionClosedEvent(ctx, ev, SessionEndDeleted)
+	return s.finalizeEndedSession(ctx, ev.SessionID, extractSessionPathCWD(ev), SessionEndDeleted)
 }
 
-func (s *Service) handleSessionClosedEvent(ctx context.Context, ev pluginapi.HookEvent, reason string) error {
-	sid := strings.TrimSpace(ev.SessionID)
+func (s *Service) finalizeEndedSession(ctx context.Context, sessionID, payloadCWD, reason string) error {
+	sid := strings.TrimSpace(sessionID)
 	if sid == "" {
 		return nil
 	}
-	cwd := firstNonEmpty(extractSessionPathCWD(ev), s.lookupSessionCWD(sid))
+	cwd := firstNonEmpty(strings.TrimSpace(payloadCWD), s.lookupSessionCWD(sid))
 	_, _ = s.engine.Dispatch(ctx, DispatchInput{
 		Event:        EventSessionEnd,
 		SessionID:    sid,
@@ -654,11 +665,9 @@ func (s *Service) handleSessionTruncated(ctx context.Context, ev pluginapi.HookE
 	if sid == "" {
 		return nil
 	}
-	var p struct {
-		CutoffMs int64 `json:"cutoffMs"`
-	}
-	if len(ev.Payload) > 0 {
-		_ = json.Unmarshal(ev.Payload, &p)
+	p, err := pluginapi.DecodeSessionTruncatedPayload(ev)
+	if err != nil {
+		return nil
 	}
 	s.engine.TruncateSession(sid, p.CutoffMs)
 	if host := s.currentHost(); host != nil {
@@ -694,27 +703,29 @@ func (s *Service) handleTurnFinished(ctx context.Context, ev pluginapi.HookEvent
 	return nil
 }
 
-func (s *Service) handleTurnRecovered(ctx context.Context, ev pluginapi.HookEvent) error {
-	sid := strings.TrimSpace(ev.SessionID)
-	if sid == "" || len(ev.Payload) == 0 {
-		return nil
-	}
-	p, err := pluginapi.DecodeTurnRecoveredPayload(ev)
-	if err != nil {
+func (s *Service) handleTurnRecovered(
+	ctx context.Context,
+	req pluginapi.HostCallbackRequest,
+	p pluginapi.TurnRecoveredPayload,
+	host *pluginsdk.Host,
+) error {
+	s.captureHost(host)
+	sid := strings.TrimSpace(req.SessionID)
+	if sid == "" {
 		return nil
 	}
 	reason := mapStopFailureReason(p.StopReason)
 	if reason == "" {
 		reason = StopFailureInterrupted
 	}
-	if !s.engine.ClaimStopFailure(sid, ev.TurnID) {
+	if !s.engine.ClaimStopFailure(sid, req.TurnID) {
 		return nil
 	}
 	cwd := firstNonEmpty(strings.TrimSpace(p.CWD), s.lookupSessionCWD(sid))
 	_, _ = s.engine.Dispatch(ctx, DispatchInput{
 		Event:          EventStopFailure,
 		SessionID:      sid,
-		TurnID:         ev.TurnID,
+		TurnID:         req.TurnID,
 		WorkspaceDir:   cwd,
 		PermissionMode: strings.TrimSpace(p.PermissionMode),
 		Reason:         reason,
@@ -722,7 +733,8 @@ func (s *Service) handleTurnRecovered(ctx context.Context, ev pluginapi.HookEven
 	return nil
 }
 
-func (s *Service) handleAppQuitting(ctx context.Context, _ pluginapi.HookEvent) error {
+func (s *Service) handleAppQuitting(ctx context.Context, host *pluginsdk.Host) error {
+	s.captureHost(host)
 	quitCtx, cancel := context.WithTimeout(ctx, SessionEndQuitTimeout)
 	defer cancel()
 

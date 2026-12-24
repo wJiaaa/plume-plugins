@@ -188,6 +188,54 @@ func TestExtensionStatusWidgetSessionScopedAndHookCleanup(t *testing.T) {
 		}
 		return clearedStatus && clearedWidget
 	})
+
+	// 另验证 session.closed 钩子（携带非空 SessionID）同样按 v2.12 规范清理该会话扩展槽位。
+	res2, _, err := h.RunEngineTurn(pluginapi.EngineTurnRequest{
+		EngineID:  EngineID,
+		SessionID: "sess-ext-2",
+		Text:      "hello again",
+		CWD:       t.TempDir(),
+	})
+	if err != nil || res2.StopReason != "done" {
+		t.Fatalf("second RunEngineTurn failed: res=%+v err=%v", res2, err)
+	}
+	wantStatusSurf2 := SessionSurfaceID("sess-ext-2", ExtStatusSlotID)
+	wantWidgetSurf2 := SessionSurfaceID("sess-ext-2", ExtWidgetSlotID)
+	waitUntil(t, 2*time.Second, "second session status and widget publishes", func() bool {
+		var sawStatus, sawWidget bool
+		for _, pub := range h.PublishedUIs() {
+			if pub.SurfaceID == wantStatusSurf2 {
+				sawStatus = true
+			}
+			if pub.SurfaceID == wantWidgetSurf2 {
+				sawWidget = true
+			}
+		}
+		return sawStatus && sawWidget
+	})
+	if err := h.EmitHook(pluginapi.HookEvent{
+		Name:      pluginapi.EventSessionClosed,
+		EventID:   "ev-close-1",
+		SessionID: "sess-ext-2",
+	}); err != nil {
+		t.Fatalf("EmitHook(session.closed): %v", err)
+	}
+	waitUntil(t, 2*time.Second, "disabled clear publish on session.closed", func() bool {
+		var clearedStatus, clearedWidget bool
+		for _, pub := range h.PublishedUIs() {
+			doc, err := uischema.DecodeDocument(pub.Document)
+			if err != nil {
+				continue
+			}
+			if pub.SurfaceID == wantStatusSurf2 && doc.Disabled && len(doc.Nodes) == 0 {
+				clearedStatus = true
+			}
+			if pub.SurfaceID == wantWidgetSurf2 && doc.Disabled && len(doc.Nodes) == 0 {
+				clearedWidget = true
+			}
+		}
+		return clearedStatus && clearedWidget
+	})
 }
 
 func makeActionPayload(t *testing.T, actionID string, values map[string]any) json.RawMessage {

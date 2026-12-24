@@ -1,15 +1,15 @@
 {
   "manifestVersion": 2,
   "id": "com.plumeai.hooks",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "displayName": "钩子",
   "description": "在会话与工具调用的 9 个生命周期节点执行自定义命令；项目级钩子按内容指纹逐条审核后才会生效。",
   "category": "workflow",
   "icon": "webhook",
   "api": {
     "major": 2,
-    "minMinor": 11,
-    "maxMinor": 11
+    "minMinor": 12,
+    "maxMinor": 12
   },
   "runtime": "native-bin",
   "artifacts": {
@@ -44,15 +44,17 @@
       "reason": "在运行记录详情中一键复制脱敏后的钩子执行命令"
     }
   ],
+  "callbacks": [
+    "turn.recovered",
+    "app.quitting"
+  ],
   "events": [
     "session.opened",
     "session.deleted",
     "session.archived",
     "session.workspace_changed",
     "session.truncated",
-    "turn.finished",
-    "turn.recovered",
-    "app.quitting"
+    "turn.finished"
   ],
   "interceptors": [
     {

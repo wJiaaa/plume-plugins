@@ -21,7 +21,7 @@ const (
 	// PluginID 是定时任务官方市场插件的规范标识。
 	PluginID = "com.plumeai.scheduled"
 	// DefaultVersion 是默认插件版本号。
-	DefaultVersion = "0.2.2"
+	DefaultVersion = "0.2.3"
 	// RailPageID 是定时任务独立管理页槽位 ID。
 	RailPageID = "scheduled"
 	// SettingsSlotID 是定时任务插件设置概览槽位 ID。

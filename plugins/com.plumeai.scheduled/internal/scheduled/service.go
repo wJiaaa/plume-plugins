@@ -70,7 +70,7 @@ func New(opts Options) (*Service, error) {
 		id.Version = DefaultVersion
 	}
 	if id.API == (pluginapi.VersionRange{}) {
-		id.API = pluginapi.VersionRange{Major: 2, MinMinor: 11, MaxMinor: 11}
+		id.API = pluginapi.V2_12Range
 	}
 	nowFn := opts.Clock
 	if nowFn == nil {

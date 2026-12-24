@@ -20,7 +20,7 @@ const (
 	// PluginID 是换肤工坊外部插件的反向域名唯一标识。
 	PluginID = "com.plumeai.skin-studio"
 	// PluginVersion 是本插件的语义版本，必须与 manifest.json 严格一致。
-	PluginVersion = "0.2.1"
+	PluginVersion = "0.2.2"
 	// ToolName 是暴露给 Agent 的换肤工具名。
 	ToolName = "skin_studio_theme"
 	// CommandName 是注册的斜杠命令名（/skin）。
@@ -48,7 +48,7 @@ type Plugin struct {
 	lastState     pluginapi.AppearanceStateResponse
 }
 
-// New 构造并注册换肤工坊 v2.5 原生插件服务端。
+// New 构造并注册换肤工坊 v2.12 原生插件服务端。
 func New(opts Options) (*Plugin, error) {
 	p := &Plugin{
 		lib: NewLibrary(opts.Clock),
@@ -56,7 +56,7 @@ func New(opts Options) (*Plugin, error) {
 	srv := pluginsdk.New(pluginapi.Identity{
 		ID:      PluginID,
 		Version: PluginVersion,
-		API:     pluginapi.VersionRange{Major: 2, MinMinor: 11, MaxMinor: 11},
+		API:     pluginapi.V2_12Range,
 	})
 	if err := srv.OnUIMount(p.handleUIMount); err != nil {
 		return nil, err

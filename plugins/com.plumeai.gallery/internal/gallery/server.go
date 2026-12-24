@@ -40,7 +40,7 @@ type galleryService struct {
 	unmountedSeq map[string]uint64
 }
 
-// NewServer 构造 com.plumeai.gallery 外置通用画廊插件服务端及其 v2.11 契约清单。
+// NewServer 构造 com.plumeai.gallery 外置通用画廊插件服务端及其 v2.12 契约清单。
 func NewServer(id pluginapi.Identity) (*pluginsdk.Server, pluginapi.Manifest) {
 	normID := normalizeIdentity(id)
 	manifest := BuildManifest(normID)

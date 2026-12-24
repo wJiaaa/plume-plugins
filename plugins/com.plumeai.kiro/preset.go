@@ -19,7 +19,7 @@ import (
 
 const (
 	PluginID       = "com.plumeai.kiro"
-	PluginVersion  = "0.1.3"
+	PluginVersion  = "0.1.4"
 	EngineID       = "kiro"
 	SettingsSlotID = "kiro-settings"
 )
@@ -322,7 +322,7 @@ func BuildConfig(opts acpruntime.Options) acpruntime.Config {
 		Identity: pluginapi.Identity{
 			ID:      PluginID,
 			Version: PluginVersion,
-			API:     pluginapi.VersionRange{Major: 2, MinMinor: 11, MaxMinor: 11},
+			API:     pluginapi.V2_12Range,
 		},
 		ToolConcurrency:    acpruntime.DefaultToolConcurrency,
 		SettingsSlotID:     SettingsSlotID,

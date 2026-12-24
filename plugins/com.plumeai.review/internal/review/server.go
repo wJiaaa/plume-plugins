@@ -77,7 +77,6 @@ func newServerWithService(id pluginapi.Identity) (*pluginsdk.Server, pluginapi.M
 	_ = srv.OnCommand(reviewCommandName, svc.handleReviewCommand)
 	_ = srv.OnHook(string(pluginapi.EventSessionDeleted), svc.handleHookEvent)
 	_ = srv.OnHook(string(pluginapi.EventSessionArchived), svc.handleHookEvent)
-	_ = srv.OnSessionEvent(svc.handleSessionEvent)
 	_ = srv.OnUIMount(svc.handleUIMount)
 	_ = srv.OnUIUnmount(svc.handleUIUnmount)
 	_ = srv.OnUIAction(svc.handleUIAction)
@@ -312,33 +311,19 @@ func (s *reviewService) handleHookEvent(ctx context.Context, ev pluginapi.HookEv
 	if err := s.waitReady(ctx); err != nil {
 		return err
 	}
-	return s.handleLifecycleCleanup(ctx, string(ev.Name), ev.SessionID, ev.Payload)
-}
-
-func (s *reviewService) handleSessionEvent(ctx context.Context, ev pluginapi.SessionEventBody) error {
-	if err := s.waitReady(ctx); err != nil {
-		return err
-	}
-	return s.handleLifecycleCleanup(ctx, ev.Event, ev.SessionID, ev.Payload)
-}
-
-func (s *reviewService) handleLifecycleCleanup(ctx context.Context, eventName, sessionID string, payload json.RawMessage) error {
-	sid := strings.TrimSpace(sessionID)
+	sid := strings.TrimSpace(ev.SessionID)
 	if sid == "" {
 		return nil
 	}
-	switch eventName {
-	case string(pluginapi.EventSessionDeleted):
+	switch ev.Name {
+	case pluginapi.EventSessionDeleted:
 		s.clearSessionState(ctx, sid)
-	case string(pluginapi.EventSessionArchived):
-		var p struct {
-			Archived *bool `json:"archived,omitempty"`
+	case pluginapi.EventSessionArchived:
+		p, err := pluginapi.DecodeSessionArchivedPayload(ev)
+		if err != nil {
+			return err
 		}
-		if len(bytes.TrimSpace(payload)) > 0 {
-			// 载荷解析失败时保持 p.Archived == nil，按保守语义视为归档并清理缓存，避免遗留僵尸条目。
-			_ = json.Unmarshal(payload, &p)
-		}
-		if p.Archived == nil || *p.Archived {
+		if p.Archived {
 			s.clearSessionState(ctx, sid)
 		}
 	}

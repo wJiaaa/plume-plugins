@@ -67,12 +67,13 @@ func TestServerHostSingleSourceSnapshotLiveMergeAndExport(t *testing.T) {
 	}
 	t.Cleanup(svc.Close)
 
+	zeroSeq := 0
 	var (
 		hostMu        sync.Mutex
 		hostBySession = map[string][]pluginapi.TelemetryEvent{
 			"s-active": {
 				{
-					Seq: 1, SessionID: "s-active", EngineID: "plume.default-harness",
+					Seq: 1, RecordSeq: &zeroSeq, SessionID: "s-active", EngineID: "plume.default-harness",
 					At: 1700000001000, Turn: 1, Source: pluginapi.TelemetrySourceUser, Status: pluginapi.TelemetryStatusDone,
 					Summary: "run tests", Input: "go test ./...",
 				},
@@ -189,15 +190,18 @@ func TestServerHostSingleSourceSnapshotLiveMergeAndExport(t *testing.T) {
 	if snap.Total != 3 || snap.EngineID != "plume.default-harness" || snap.SessionTitle != "Active Session" {
 		t.Fatalf("unexpected initial snapshot: %+v", snap)
 	}
+	if snap.Entries[0].RecordSeq == nil || *snap.Entries[0].RecordSeq != 0 {
+		t.Fatalf("expected RecordSeq=0 preserved on TraceEntry, got %+v", snap.Entries[0].RecordSeq)
+	}
 	if len(snap.Entries[2].Hooks) != 1 || snap.Entries[2].Hooks[0].Hook != "tool.execute" {
 		t.Fatalf("expected hook attached to tool-call, got %+v", snap.Entries[2])
 	}
 
-	// 2. 收到尚未落盘的在途 live tool-result 事件后，节流推送刷新并在快照中实时合并（零重复）。
+	// 2. 收到尚未落盘的 v2.12 瘦身 live tool-result（清空 Input/Output）后，节流推送刷新并在快照中实时合并（不覆盖已落盘 Input/Output）。
 	liveResEv := pluginapi.TelemetryEvent{
 		Seq: 10, SessionID: "s-active", EngineID: "plume.default-harness",
 		At: 1700000001450, Turn: 1, Source: pluginapi.TelemetrySourceToolResult, Status: pluginapi.TelemetryStatusDone,
-		Summary: "bash ok", ToolName: "bash", CallID: "call-1", Output: "PASS",
+		Summary: "bash ok", ToolName: "bash", CallID: "call-1",
 		StartedAt: 1700000001200, FinishedAt: 1700000001450, DurationMs: 250,
 	}
 	if err := h.EmitHook(pluginapi.HookEvent{
@@ -220,13 +224,15 @@ func TestServerHostSingleSourceSnapshotLiveMergeAndExport(t *testing.T) {
 	}
 	var snap2 snapshotRPCResult
 	_ = json.Unmarshal(res2.Result, &snap2)
-	if snap2.Total != 4 || snap2.Entries[2].Status != pluginapi.TelemetryStatusDone || snap2.Entries[2].DurationMs != 250 {
-		t.Fatalf("expected live tool-result merged into tool-call, got %+v", snap2.Entries)
+	if snap2.Total != 4 || snap2.Entries[2].Status != pluginapi.TelemetryStatusDone || snap2.Entries[2].DurationMs != 250 || snap2.Entries[2].Input != `{"command":"go test"}` {
+		t.Fatalf("expected slimmed live tool-result merged without wiping committed Input, got %+v", snap2.Entries)
 	}
 
-	// 3. 回合终态 lifecycle 到达时清空在途缓存，以宿主 sessions.db 真相为准。
+	// 3. 回合终态 lifecycle 到达时清空在途缓存，以宿主 sessions.db 完整落盘真相（含完整 Output）为准。
+	committedResEv := liveResEv
+	committedResEv.Output = "PASS"
 	hostMu.Lock()
-	hostBySession["s-active"] = append(hostBySession["s-active"], liveResEv)
+	hostBySession["s-active"] = append(hostBySession["s-active"], committedResEv)
 	hostMu.Unlock()
 	if err := h.EmitHook(pluginapi.HookEvent{
 		Name:      pluginapi.EventTelemetry,
@@ -312,5 +318,27 @@ func TestServerHostSingleSourceSnapshotLiveMergeAndExport(t *testing.T) {
 	// 6. 卸载全部面板后清空在途缓存。
 	if err := h.UnmountUI(pluginapi.UIUnmountBody{SurfaceID: "trace-surf", MountSeq: 1}); err != nil {
 		t.Fatalf("UnmountUI: %v", err)
+	}
+}
+
+func TestManifestV212AndNoSubagentSourceInUI(t *testing.T) {
+	pluginDir := filepath.Join("..", "..")
+	raw, err := os.ReadFile(filepath.Join(pluginDir, "manifest.json"))
+	if err != nil {
+		t.Fatalf("read manifest.json: %v", err)
+	}
+	m, err := pluginapi.ParseManifest(raw)
+	if err != nil {
+		t.Fatalf("ParseManifest: %v", err)
+	}
+	if m.ID != PluginID || m.Version != DefaultVersion || m.API != pluginapi.V2_12Range {
+		t.Fatalf("unexpected manifest identity: id=%q ver=%q api=%+v", m.ID, m.Version, m.API)
+	}
+	uiRaw, err := os.ReadFile(filepath.Join(pluginDir, "ui", "i18n.ts"))
+	if err != nil {
+		t.Fatalf("read ui/i18n.ts: %v", err)
+	}
+	if strings.Contains(string(uiRaw), "subagent") || strings.Contains(string(uiRaw), "Subagent") {
+		t.Fatalf("ui/i18n.ts must not retain retired subagent telemetry source")
 	}
 }

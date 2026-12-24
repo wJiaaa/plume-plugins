@@ -240,20 +240,40 @@ func TestServiceLSPToolsRenameCommitInterceptorAndProbeRPC(t *testing.T) {
 		t.Fatalf("expected active Go server PID in lsp.probe, got %+v", probed.Servers)
 	}
 
-	// 6. session.deleted hook detaches and shuts down active LSP servers.
+	// 5b. session.archived(archived=false，且 cwd 已剥离) 必须保留温热 LSP 服务，绝不误杀。
+	unarchPayload, _ := json.Marshal(pluginapi.SessionArchivedPayload{Archived: false, CWD: ""})
 	if err := h.EmitHook(pluginapi.HookEvent{
-		Name:      pluginapi.EventSessionDeleted,
-		EventID:   "ev-del-1",
+		Name:      pluginapi.EventSessionArchived,
+		EventID:   "ev-unarch-1",
 		SessionID: "sess-lsp",
+		Payload:   unarchPayload,
 	}); err != nil {
-		t.Fatalf("EmitHook session.deleted failed: %v", err)
+		t.Fatalf("EmitHook session.archived(false) failed: %v", err)
+	}
+	if err := h.Ping(context.Background()); err != nil {
+		t.Fatalf("Ping barrier after unarchive failed: %v", err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if active := svc.LSP().ActiveServers(); len(active) == 0 {
+		t.Fatalf("session.archived(false) must keep warm LSP server alive")
+	}
+
+	// 6. session.archived(archived=true) 解绑并关闭活跃 LSP 服务。
+	archPayload, _ := json.Marshal(pluginapi.SessionArchivedPayload{Archived: true})
+	if err := h.EmitHook(pluginapi.HookEvent{
+		Name:      pluginapi.EventSessionArchived,
+		EventID:   "ev-arch-1",
+		SessionID: "sess-lsp",
+		Payload:   archPayload,
+	}); err != nil {
+		t.Fatalf("EmitHook session.archived(true) failed: %v", err)
 	}
 	deadline := time.Now().Add(3 * time.Second)
 	for len(svc.LSP().ActiveServers()) > 0 && time.Now().Before(deadline) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	if active := svc.LSP().ActiveServers(); len(active) != 0 {
-		t.Fatalf("expected LSP servers cleaned after session.deleted, got %+v", active)
+		t.Fatalf("expected LSP servers cleaned after session.archived(true), got %+v", active)
 	}
 }
 
@@ -349,7 +369,7 @@ func TestServiceOnShutdownClosesActiveLSPBeforeOK(t *testing.T) {
 		}
 	}
 
-	// 1. Hello handshake negotiates v2.11.
+	// 1. Hello handshake negotiates v2.12.
 	writeReq("h:1", pluginapi.OpHello, 2000, pluginapi.HelloRequest{
 		PluginID:       PluginID,
 		PluginVersion:  DefaultVersion,
@@ -362,8 +382,8 @@ func TestServiceOnShutdownClosesActiveLSPBeforeOK(t *testing.T) {
 		t.Fatalf("hello failed: frame=%+v err=%v", helloFrame, err)
 	}
 	hr, err := pluginapi.DecodeHelloResponse(helloFrame.Body)
-	if err != nil || hr.Selected.Major != 2 || hr.Selected.Minor != 11 {
-		t.Fatalf("expected v2.11 negotiated, got %+v err=%v", hr, err)
+	if err != nil || hr.Selected.Major != 2 || hr.Selected.Minor != 12 {
+		t.Fatalf("expected v2.12 negotiated, got %+v err=%v", hr, err)
 	}
 
 	// 2. Invoke lsp read tool to start a live language server child process.

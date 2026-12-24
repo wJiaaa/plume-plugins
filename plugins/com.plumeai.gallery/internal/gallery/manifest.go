@@ -1,4 +1,4 @@
-// manifest.go 定义 com.plumeai.gallery 的身份、v2.11 协议区间、通用能力集合与清单构造逻辑。
+// manifest.go 定义 com.plumeai.gallery 的身份、v2.12 协议区间、通用能力集合与清单构造逻辑。
 package gallery
 
 import (
@@ -11,7 +11,7 @@ const (
 	// PluginID 为外置通用画廊插件的全局唯一标识符。
 	PluginID = "com.plumeai.gallery"
 	// PluginVersion 为当前发行版本号，必须与 manifest.json 中 version 保持一致。
-	PluginVersion = "0.1.1"
+	PluginVersion = "0.1.2"
 	// PageSlotID 为画廊独立页面槽位标识。
 	PageSlotID = "gallery"
 	// PageEntryPath 为画廊 TSX 页面入口路径。
@@ -22,8 +22,8 @@ const (
 	PageSlotOrder = 25
 )
 
-// PluginAPIRange 声明插件要求的 Plume v2.11 协议区间。
-var PluginAPIRange = pluginapi.VersionRange{Major: 2, MinMinor: 11, MaxMinor: 11}
+// PluginAPIRange 声明插件要求的 Plume v2.12 协议区间。
+var PluginAPIRange = pluginapi.V2_12Range
 
 func normalizeIdentity(id pluginapi.Identity) pluginapi.Identity {
 	if strings.TrimSpace(id.ID) == "" {

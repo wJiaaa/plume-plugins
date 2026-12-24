@@ -93,7 +93,7 @@ func New(opts Options) (*Plugin, error) {
 	srv := pluginsdk.New(pluginapi.Identity{
 		ID:      PluginID,
 		Version: PluginVersion,
-		API:     pluginapi.VersionRange{Major: 2, MinMinor: 11, MaxMinor: 11},
+		API:     pluginapi.V2_12Range,
 	})
 	p := &Plugin{
 		server:          srv,
@@ -116,7 +116,7 @@ func (p *Plugin) registerHandlers() error {
 	if err := p.server.OnStarted(p.handleStarted); err != nil {
 		return err
 	}
-	if err := p.server.OnShortcutTriggered(p.handleShortcutTriggered); err != nil {
+	if err := p.server.OnShortcut(p.handleShortcutTriggered); err != nil {
 		return err
 	}
 	if err := p.server.OnUIMount(p.handleUIMount); err != nil {

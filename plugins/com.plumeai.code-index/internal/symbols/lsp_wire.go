@@ -181,9 +181,17 @@ func extractTargetPathFromInput(raw json.RawMessage) string {
 }
 
 func (s *Service) handleSessionDetachEvent(_ context.Context, ev pluginapi.HookEvent) error {
-	if s.lspMgr != nil && strings.TrimSpace(ev.SessionID) != "" {
-		s.lspMgr.DetachSession(ev.SessionID)
+	if s.lspMgr == nil || strings.TrimSpace(ev.SessionID) == "" {
+		return nil
 	}
+	if ev.Name == pluginapi.EventSessionArchived {
+		p, err := pluginapi.DecodeSessionArchivedPayload(ev)
+		if err != nil || !p.Archived {
+			// 取消归档（archived=false）保留温热 LSP 进程池，仅真正归档才解绑会话。
+			return nil
+		}
+	}
+	s.lspMgr.DetachSession(ev.SessionID)
 	return nil
 }
 

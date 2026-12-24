@@ -35,6 +35,18 @@ func okCap(v any) (pluginapi.CapabilityResult, error) {
 	return pluginapi.CapabilityResult{Data: raw}, nil
 }
 
+func invokeShortcutCallback(h *plugintest.Harness, eventID string, ev pluginapi.ShortcutTriggeredEvent) error {
+	raw, err := json.Marshal(ev)
+	if err != nil {
+		return err
+	}
+	return h.InvokeHostCallback(context.Background(), pluginapi.HostCallbackRequest{
+		Name:    pluginapi.CallbackShortcutTriggered,
+		EventID: eventID,
+		Payload: raw,
+	})
+}
+
 func TestSettingsNormalizationAndFormatting(t *testing.T) {
 	t.Parallel()
 
@@ -230,10 +242,10 @@ func TestPluginEndToEndCaptureAndTSXSettingsRPCFlow(t *testing.T) {
 	})
 
 	// 3. 全局热键触发 -> copy 分发至剪贴板 + 自动保存目录 + 自动插入输入框 + 桌面浮卡。
-	if err := h.EmitShortcutTriggered(pluginapi.ShortcutTriggeredEvent{
+	if err := invokeShortcutCallback(h, "cb-hk-copy", pluginapi.ShortcutTriggeredEvent{
 		ID: ShortcutID, Accelerator: DefaultShortcut, GestureToken: "hk:1",
 	}); err != nil {
-		t.Fatalf("EmitShortcutTriggered: %v", err)
+		t.Fatalf("InvokeHostCallback(shortcut.triggered): %v", err)
 	}
 	waitUntil(t, 2*time.Second, "copy delivery", func() bool {
 		mu.Lock()
@@ -259,8 +271,8 @@ func TestPluginEndToEndCaptureAndTSXSettingsRPCFlow(t *testing.T) {
 	mu.Lock()
 	nextCapture = pluginsdk.ScreenCaptureResult{Action: "save", MediaRef: "media://_screencap/dl.png"}
 	mu.Unlock()
-	if err := h.EmitShortcutTriggered(pluginapi.ShortcutTriggeredEvent{ID: ShortcutID}); err != nil {
-		t.Fatalf("EmitShortcutTriggered save: %v", err)
+	if err := invokeShortcutCallback(h, "cb-hk-save", pluginapi.ShortcutTriggeredEvent{ID: ShortcutID}); err != nil {
+		t.Fatalf("InvokeHostCallback(shortcut.triggered save): %v", err)
 	}
 	waitUntil(t, 2*time.Second, "save export", func() bool {
 		mu.Lock()
@@ -271,8 +283,8 @@ func TestPluginEndToEndCaptureAndTSXSettingsRPCFlow(t *testing.T) {
 	mu.Lock()
 	nextCapture = pluginsdk.ScreenCaptureResult{Action: "color", ColorHex: "#1A2B3C"}
 	mu.Unlock()
-	if err := h.EmitShortcutTriggered(pluginapi.ShortcutTriggeredEvent{ID: ShortcutID}); err != nil {
-		t.Fatalf("EmitShortcutTriggered color: %v", err)
+	if err := invokeShortcutCallback(h, "cb-hk-color", pluginapi.ShortcutTriggeredEvent{ID: ShortcutID}); err != nil {
+		t.Fatalf("InvokeHostCallback(shortcut.triggered color): %v", err)
 	}
 	waitUntil(t, 2*time.Second, "color clipboard", func() bool {
 		mu.Lock()
@@ -286,8 +298,8 @@ func TestPluginEndToEndCaptureAndTSXSettingsRPCFlow(t *testing.T) {
 		Bounds: &pluginsdk.ScreenRect{X: 12, Y: 34, W: 400, H: 300},
 	}
 	mu.Unlock()
-	if err := h.EmitShortcutTriggered(pluginapi.ShortcutTriggeredEvent{ID: ShortcutID}); err != nil {
-		t.Fatalf("EmitShortcutTriggered pin: %v", err)
+	if err := invokeShortcutCallback(h, "cb-hk-pin", pluginapi.ShortcutTriggeredEvent{ID: ShortcutID}); err != nil {
+		t.Fatalf("InvokeHostCallback(shortcut.triggered pin): %v", err)
 	}
 	waitUntil(t, 2*time.Second, "pin open", func() bool {
 		mu.Lock()
@@ -388,7 +400,7 @@ func TestShortcutConflictDedupAndPermissionDeniedGuide(t *testing.T) {
 	})
 
 	// 无录屏权限时触发截屏应调用 permission_guide 而非启动 interactive。
-	if err := h.EmitShortcutTriggered(pluginapi.ShortcutTriggeredEvent{ID: ShortcutID}); err != nil {
+	if err := invokeShortcutCallback(h, "cb-hk-denied", pluginapi.ShortcutTriggeredEvent{ID: ShortcutID}); err != nil {
 		t.Fatal(err)
 	}
 	waitUntil(t, 2*time.Second, "permission guide invoked", func() bool {

@@ -35,7 +35,7 @@ func TestManifestMatchesCompiledIdentityAndCapabilities(t *testing.T) {
 	if m.ID != PluginID || m.Version != PluginVersion {
 		t.Fatalf("identity mismatch: manifest=(%s,%s) code=(%s,%s)", m.ID, m.Version, PluginID, PluginVersion)
 	}
-	wantAPI := pluginapi.VersionRange{Major: 2, MinMinor: 11, MaxMinor: 11}
+	wantAPI := pluginapi.V2_12Range
 	if m.API != wantAPI {
 		t.Fatalf("api range mismatch: manifest=%+v want=%+v", m.API, wantAPI)
 	}

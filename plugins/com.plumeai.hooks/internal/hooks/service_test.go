@@ -25,6 +25,18 @@ func mustRawJSON(t *testing.T, v any) json.RawMessage {
 	return raw
 }
 
+func waitCondition(t *testing.T, timeout time.Duration, desc string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", desc)
+}
+
 func TestServiceInterceptorsAndLifecycleEvents(t *testing.T) {
 	dataDir := t.TempDir()
 	wsOld := t.TempDir()
@@ -240,9 +252,10 @@ func TestServiceInterceptorsAndLifecycleEvents(t *testing.T) {
 		t.Fatalf("non-natural step.end must be ignored, got %+v (err=%v)", seNotNat, err)
 	}
 
-	// 7. turn.finished + turn.recovered 对同一 (sessionId, turnId) 的 StopFailure 幂等去重。
-	if err := h.DeliverHookEvent(pluginapi.HookEvent{
+	// 7. turn.finished（hook.event）+ turn.recovered（host.callback）对同一 (sessionId, turnId) 的 StopFailure 幂等去重。
+	if err := h.EmitHook(pluginapi.HookEvent{
 		Name:      pluginapi.EventTurnFinished,
+		EventID:   "ev-fin-crash",
 		SessionID: "s-main",
 		TurnID:    "t-crash",
 		Outcome:   pluginapi.OutcomeFailed,
@@ -250,8 +263,19 @@ func TestServiceInterceptorsAndLifecycleEvents(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("turn.finished: %v", err)
 	}
-	if err := h.DeliverHookEvent(pluginapi.HookEvent{
-		Name:      pluginapi.EventTurnRecovered,
+	waitCondition(t, 2*time.Second, "turn.finished StopFailure dispatched", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, ev := range seenEvents {
+			if ev == EventStopFailure {
+				return true
+			}
+		}
+		return false
+	})
+	if err := h.InvokeHostCallback(context.Background(), pluginapi.HostCallbackRequest{
+		Name:      pluginapi.CallbackTurnRecovered,
+		EventID:   "cb-rec-crash",
 		SessionID: "s-main",
 		TurnID:    "t-crash",
 		Payload:   mustRawJSON(t, pluginapi.TurnRecoveredPayload{StopReason: StopFailureInterrupted, CWD: wsOld}),
@@ -259,21 +283,64 @@ func TestServiceInterceptorsAndLifecycleEvents(t *testing.T) {
 		t.Fatalf("turn.recovered: %v", err)
 	}
 
-	// 8. session.workspace_changed -> 对旧目录派发 SessionEnd("moved") 并重置 SessionStart。
-	if err := h.DeliverHookEvent(pluginapi.HookEvent{
+	// 8. session.archived(archived=false，且 cwd 已剥离) 严禁触发 SessionEnd(archived) 或清理会话状态。
+	if err := h.EmitHook(pluginapi.HookEvent{
+		Name:      pluginapi.EventSessionArchived,
+		EventID:   "ev-unarch-main",
+		SessionID: "s-main",
+		Payload:   mustRawJSON(t, pluginapi.SessionArchivedPayload{Archived: false, CWD: ""}),
+	}); err != nil {
+		t.Fatalf("session.archived(false): %v", err)
+	}
+	if err := h.EmitHook(pluginapi.HookEvent{
 		Name:      pluginapi.EventSessionWorkspaceChanged,
+		EventID:   "ev-ws-moved",
 		SessionID: "s-main",
 		Payload:   mustRawJSON(t, pluginapi.SessionWorkspaceChangedPayload{PreviousCWD: wsOld, CWD: wsNew}),
 	}); err != nil {
 		t.Fatalf("session.workspace_changed: %v", err)
 	}
-	if svc.Engine().IsSessionStarted("s-main") {
-		t.Fatalf("session.workspace_changed must reset SessionStart state")
+	waitCondition(t, 2*time.Second, "session.workspace_changed processed", func() bool {
+		return !svc.Engine().IsSessionStarted("s-main") && svc.lookupSessionCWD("s-main") == wsNew
+	})
+
+	mu.Lock()
+	for _, r := range seenReason {
+		if r == SessionEndArchived {
+			mu.Unlock()
+			t.Fatalf("archived=false must not fire SessionEnd(archived), got reasons=%v", seenReason)
+		}
+	}
+	mu.Unlock()
+
+	// 8b. session.archived(archived=true) 才触发 SessionEnd(archived) 并清理独立归档会话。
+	svc.rememberSessionCWD("s-arch-target", wsNew)
+	if err := h.EmitHook(pluginapi.HookEvent{
+		Name:      pluginapi.EventSessionArchived,
+		EventID:   "ev-arch-true",
+		SessionID: "s-arch-target",
+		Payload:   mustRawJSON(t, pluginapi.SessionArchivedPayload{Archived: true}),
+	}); err != nil {
+		t.Fatalf("session.archived(true): %v", err)
+	}
+	waitCondition(t, 2*time.Second, "session.archived(true) fires SessionEnd(archived)", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, r := range seenReason {
+			if r == SessionEndArchived {
+				return true
+			}
+		}
+		return false
+	})
+	if gotCWD := svc.lookupSessionCWD("s-arch-target"); gotCWD != "" {
+		t.Fatalf("archived=true must forget session CWD, got %q", gotCWD)
 	}
 
-	// 9. app.quitting -> 对已知会话派发 SessionEnd("quit")。
-	if err := h.DeliverHookEvent(pluginapi.HookEvent{
-		Name: pluginapi.EventAppQuitting,
+	// 9. app.quitting（host.callback）-> 对已知会话派发 SessionEnd("quit")。
+	if err := h.InvokeHostCallback(context.Background(), pluginapi.HostCallbackRequest{
+		Name:    pluginapi.CallbackAppQuitting,
+		EventID: "cb-quit-1",
 	}); err != nil {
 		t.Fatalf("app.quitting: %v", err)
 	}
@@ -290,7 +357,7 @@ func TestServiceInterceptorsAndLifecycleEvents(t *testing.T) {
 	if stopFailCount != 1 {
 		t.Fatalf("expected StopFailure deduplicated to 1 run, got %d", stopFailCount)
 	}
-	hasMoved, hasQuit := false, false
+	hasMoved, hasQuit, hasArchived := false, false, false
 	for _, r := range reasons {
 		if r == SessionEndMoved {
 			hasMoved = true
@@ -298,9 +365,12 @@ func TestServiceInterceptorsAndLifecycleEvents(t *testing.T) {
 		if r == SessionEndQuit {
 			hasQuit = true
 		}
+		if r == SessionEndArchived {
+			hasArchived = true
+		}
 	}
-	if !hasMoved || !hasQuit {
-		t.Fatalf("expected SessionEnd reasons moved & quit, got %v", reasons)
+	if !hasMoved || !hasQuit || !hasArchived {
+		t.Fatalf("expected SessionEnd reasons moved, archived & quit, got %v", reasons)
 	}
 }
 

@@ -34,12 +34,24 @@ type promptSection struct {
 	Files    json.RawMessage `json:"files,omitempty"`
 }
 
+type sectionMeta struct {
+	ID       string `json:"id"`
+	Category string `json:"category,omitempty"`
+}
+
 type modelContextPayload struct {
-	Sections []promptSection `json:"sections,omitempty"`
+	Sections       []promptSection `json:"sections,omitempty"`
+	SectionsMeta   []sectionMeta   `json:"sectionsMeta,omitempty"`
+	InputTruncated bool            `json:"inputTruncated,omitempty"`
 }
 
 type modelContextPatch struct {
 	Sections []promptSection `json:"sections"`
+}
+
+type modelContextDeltaPatch struct {
+	AddSections    []promptSection `json:"addSections,omitempty"`
+	RemoveSections []string        `json:"removeSections,omitempty"`
 }
 
 // ReadInstructions 实时读取 <dataDir>/AGENTS.md 并去除 BOM 与首尾空白；缺失时返回空串且不报错。
@@ -75,12 +87,52 @@ func ReadInstructions(dataDir string) (text string, truncated bool, err error) {
 
 // ApplyInstructionsPatch 将全局指令作为独立段落插入到第一段项目约定（category=="conventions"）之前，
 // 确保项目约定始终排在后面并拥有更高优先级；若无项目约定则追加在末尾。
+// 当宿主发送 v2.12 超限截断回退载荷（inputTruncated=true 且不含完整 sections）时，改用增量 removeSections/addSections 补丁，
+// 严禁回传顶层 sections 覆盖清空宿主系统提示词段。
 func ApplyInstructionsPatch(payload json.RawMessage, instructions string) (pluginapi.HookInterceptResponse, error) {
 	var in modelContextPayload
 	if len(bytes.TrimSpace(payload)) > 0 {
 		if err := json.Unmarshal(payload, &in); err != nil {
 			return pluginapi.HookInterceptResponse{Action: "continue"}, nil
 		}
+	}
+
+	trimmed := strings.TrimSpace(instructions)
+	if in.InputTruncated && len(in.Sections) == 0 {
+		hasExisting := false
+		for _, meta := range in.SectionsMeta {
+			if meta.ID == InstructionsSectionID {
+				hasExisting = true
+				break
+			}
+		}
+		if trimmed == "" {
+			if !hasExisting {
+				return pluginapi.HookInterceptResponse{Action: "continue"}, nil
+			}
+			patchRaw, err := json.Marshal(modelContextDeltaPatch{
+				RemoveSections: []string{InstructionsSectionID},
+			})
+			if err != nil {
+				return pluginapi.HookInterceptResponse{}, err
+			}
+			return pluginapi.HookInterceptResponse{Action: "continue", Patch: patchRaw}, nil
+		}
+		section := promptSection{
+			ID:       InstructionsSectionID,
+			Category: "instructions",
+			Text: "<global_user_instructions>\n" +
+				"User's global instructions shared from their Magpie library, across all projects and chats:\n" +
+				trimmed + "\n</global_user_instructions>",
+		}
+		patchRaw, err := json.Marshal(modelContextDeltaPatch{
+			RemoveSections: []string{InstructionsSectionID},
+			AddSections:    []promptSection{section},
+		})
+		if err != nil {
+			return pluginapi.HookInterceptResponse{}, err
+		}
+		return pluginapi.HookInterceptResponse{Action: "continue", Patch: patchRaw}, nil
 	}
 
 	filtered := make([]promptSection, 0, len(in.Sections)+1)
@@ -93,7 +145,6 @@ func ApplyInstructionsPatch(payload json.RawMessage, instructions string) (plugi
 		filtered = append(filtered, sec)
 	}
 
-	trimmed := strings.TrimSpace(instructions)
 	if trimmed == "" {
 		if !removed {
 			return pluginapi.HookInterceptResponse{Action: "continue"}, nil
