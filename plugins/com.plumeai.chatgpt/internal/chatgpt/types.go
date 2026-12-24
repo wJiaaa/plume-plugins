@@ -14,7 +14,7 @@ const (
 	// PluginID 是本插件在 Plume 插件市场中的唯一标识。
 	PluginID = "com.plumeai.chatgpt"
 	// PluginVersion 必须与 manifest.json 中的 version 保持一致。
-	PluginVersion = "0.1.4"
+	PluginVersion = "0.1.5"
 	// NativeSettingsSlotID 是 manifest.json 声明的原生设置槽位 ID。
 	NativeSettingsSlotID = "chatgpt-settings"
 

@@ -1,15 +1,15 @@
 {
   "manifestVersion": 2,
   "id": "com.plumeai.trace",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "displayName": "调用轨迹",
   "description": "按轮排查系统提示词、工具调用、模型请求与钩子记录，统一覆盖默认引擎与外置引擎",
   "category": "workflow",
   "icon": "history",
   "api": {
     "major": 2,
-    "minMinor": 12,
-    "maxMinor": 12
+    "minMinor": 13,
+    "maxMinor": 13
   },
   "runtime": "native-bin",
   "artifacts": {

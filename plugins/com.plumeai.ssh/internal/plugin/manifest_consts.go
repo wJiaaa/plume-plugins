@@ -17,7 +17,7 @@ const (
 	// PluginID 为官方市场 SSH 插件标识。
 	PluginID = "com.plumeai.ssh"
 	// PluginVersion 与 manifest.json 严格一致。
-	PluginVersion = "0.1.3"
+	PluginVersion = "0.1.4"
 	// RailPageID 为独立管理页槽位 ID。
 	RailPageID = "ssh"
 	// SidebarSlotID 为独立页侧栏槽位 ID。
@@ -47,12 +47,12 @@ const (
 	maxCollapsedGroups = 200
 )
 
-// PluginIdentity 返回编译期固化的插件身份（API 2.12）。
+// PluginIdentity 返回编译期固化的插件身份（API 2.13）。
 func PluginIdentity() pluginapi.Identity {
 	return pluginapi.Identity{
 		ID:      PluginID,
 		Version: PluginVersion,
-		API:     pluginapi.V2_12Range,
+		API:     pluginapi.V2_13Range,
 	}
 }
 

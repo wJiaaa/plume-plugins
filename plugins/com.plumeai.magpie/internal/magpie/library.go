@@ -19,40 +19,14 @@ import (
 )
 
 const (
-	// MaxInstructionsBytes 限制全局指令单次注入上限（100 KiB），超长按 UTF-8 边界截断。
-	MaxInstructionsBytes = 100 * 1024
-	// InstructionsSectionID 是通过 model.context 注入的系统提示词段落 ID。
-	InstructionsSectionID = "magpieInstructions"
+	// MaxInstructionsBytes 限制全局指令单次注入上限（31 KiB），超长按 UTF-8 边界截断；
+	// 宿主对单个外部插件的上下文总预算为 32 KiB，余量留给包裹标签。
+	MaxInstructionsBytes = 31 * 1024
+	// InstructionsSectionID 是通过 model.context 注入的首个上下文段键名，后续分段依次为 instructions.2、instructions.3……
+	InstructionsSectionID = "instructions"
 	// maxExternalMCPServers 与宿主 plume.mcp/sync 单插件上限保持一致。
 	maxExternalMCPServers = 64
 )
-
-type promptSection struct {
-	ID       string          `json:"id"`
-	Category string          `json:"category,omitempty"`
-	Text     string          `json:"text"`
-	Files    json.RawMessage `json:"files,omitempty"`
-}
-
-type sectionMeta struct {
-	ID       string `json:"id"`
-	Category string `json:"category,omitempty"`
-}
-
-type modelContextPayload struct {
-	Sections       []promptSection `json:"sections,omitempty"`
-	SectionsMeta   []sectionMeta   `json:"sectionsMeta,omitempty"`
-	InputTruncated bool            `json:"inputTruncated,omitempty"`
-}
-
-type modelContextPatch struct {
-	Sections []promptSection `json:"sections"`
-}
-
-type modelContextDeltaPatch struct {
-	AddSections    []promptSection `json:"addSections,omitempty"`
-	RemoveSections []string        `json:"removeSections,omitempty"`
-}
 
 // ReadInstructions 实时读取 <dataDir>/AGENTS.md 并去除 BOM 与首尾空白；缺失时返回空串且不报错。
 func ReadInstructions(dataDir string) (text string, truncated bool, err error) {
@@ -85,102 +59,80 @@ func ReadInstructions(dataDir string) (text string, truncated bool, err error) {
 	return text, truncated, nil
 }
 
-// ApplyInstructionsPatch 将全局指令作为独立段落插入到第一段项目约定（category=="conventions"）之前，
-// 确保项目约定始终排在后面并拥有更高优先级；若无项目约定则追加在末尾。
-// 当宿主发送 v2.12 超限截断回退载荷（inputTruncated=true 且不含完整 sections）时，改用增量 removeSections/addSections 补丁，
-// 严禁回传顶层 sections 覆盖清空宿主系统提示词段。
+// ApplyInstructionsPatch 将全局指令写入本插件自有的 epoch 级上下文段，并移除上次遗留的多余分段。
+// 单段正文上限 8 KiB，超出时优先在换行处切分；无指令且无旧段时返回空补丁。
 func ApplyInstructionsPatch(payload json.RawMessage, instructions string) (pluginapi.HookInterceptResponse, error) {
-	var in modelContextPayload
+	resp := pluginapi.HookInterceptResponse{Action: "continue"}
+	var view pluginapi.ModelContextView
 	if len(bytes.TrimSpace(payload)) > 0 {
-		if err := json.Unmarshal(payload, &in); err != nil {
-			return pluginapi.HookInterceptResponse{Action: "continue"}, nil
+		if err := json.Unmarshal(payload, &view); err != nil {
+			return resp, nil
 		}
 	}
 
-	trimmed := strings.TrimSpace(instructions)
-	if in.InputTruncated && len(in.Sections) == 0 {
-		hasExisting := false
-		for _, meta := range in.SectionsMeta {
-			if meta.ID == InstructionsSectionID {
-				hasExisting = true
-				break
-			}
-		}
-		if trimmed == "" {
-			if !hasExisting {
-				return pluginapi.HookInterceptResponse{Action: "continue"}, nil
-			}
-			patchRaw, err := json.Marshal(modelContextDeltaPatch{
-				RemoveSections: []string{InstructionsSectionID},
-			})
-			if err != nil {
-				return pluginapi.HookInterceptResponse{}, err
-			}
-			return pluginapi.HookInterceptResponse{Action: "continue", Patch: patchRaw}, nil
-		}
-		section := promptSection{
-			ID:       InstructionsSectionID,
-			Category: "instructions",
-			Text: "<global_user_instructions>\n" +
-				"User's global instructions shared from their Magpie library, across all projects and chats:\n" +
-				trimmed + "\n</global_user_instructions>",
-		}
-		patchRaw, err := json.Marshal(modelContextDeltaPatch{
-			RemoveSections: []string{InstructionsSectionID},
-			AddSections:    []promptSection{section},
-		})
-		if err != nil {
-			return pluginapi.HookInterceptResponse{}, err
-		}
-		return pluginapi.HookInterceptResponse{Action: "continue", Patch: patchRaw}, nil
-	}
-
-	filtered := make([]promptSection, 0, len(in.Sections)+1)
-	removed := false
-	for _, sec := range in.Sections {
-		if sec.ID == InstructionsSectionID {
-			removed = true
-			continue
-		}
-		filtered = append(filtered, sec)
-	}
-
-	if trimmed == "" {
-		if !removed {
-			return pluginapi.HookInterceptResponse{Action: "continue"}, nil
-		}
-		patchRaw, err := json.Marshal(modelContextPatch{Sections: filtered})
-		if err != nil {
-			return pluginapi.HookInterceptResponse{}, err
-		}
-		return pluginapi.HookInterceptResponse{Action: "continue", Patch: patchRaw}, nil
-	}
-
-	section := promptSection{
-		ID:       InstructionsSectionID,
-		Category: "instructions",
-		Text: "<global_user_instructions>\n" +
+	var patch pluginapi.ModelContextPatch
+	keep := make(map[string]bool)
+	if text := cleanInstructions(instructions); text != "" {
+		text = "<global_user_instructions>\n" +
 			"User's global instructions shared from their Magpie library, across all projects and chats:\n" +
-			trimmed + "\n</global_user_instructions>",
-	}
-
-	insertAt := len(filtered)
-	for i, sec := range filtered {
-		if sec.Category == "conventions" {
-			insertAt = i
-			break
+			text + "\n</global_user_instructions>"
+		for i, chunk := range splitContextText(text, pluginapi.MaxContextContributionBytes) {
+			key := InstructionsSectionID
+			if i > 0 {
+				key = fmt.Sprintf("%s.%d", InstructionsSectionID, i+1)
+			}
+			keep[key] = true
+			patch.Upsert = append(patch.Upsert, pluginapi.ContextContribution{
+				Key: key, Lifetime: pluginapi.ContextLifetimeEpoch, Text: chunk,
+			})
 		}
 	}
-	updated := make([]promptSection, 0, len(filtered)+1)
-	updated = append(updated, filtered[:insertAt]...)
-	updated = append(updated, section)
-	updated = append(updated, filtered[insertAt:]...)
-
-	patchRaw, err := json.Marshal(modelContextPatch{Sections: updated})
-	if err != nil {
-		return pluginapi.HookInterceptResponse{}, err
+	for _, sec := range view.OwnSections {
+		if !keep[sec.Key] {
+			patch.Remove = append(patch.Remove, sec.Key)
+		}
 	}
-	return pluginapi.HookInterceptResponse{Action: "continue", Patch: patchRaw}, nil
+	if len(patch.Upsert) == 0 && len(patch.Remove) == 0 {
+		return resp, nil
+	}
+	if err := patch.Validate(); err != nil {
+		return resp, err
+	}
+	raw, err := json.Marshal(patch)
+	if err != nil {
+		return resp, err
+	}
+	resp.Patch = raw
+	return resp, nil
+}
+
+// cleanInstructions 去除宿主不接受的控制字符与非法 UTF-8 字节，避免个别脏字符使整段指令失效。
+func cleanInstructions(text string) string {
+	return strings.TrimSpace(strings.Map(func(r rune) rune {
+		if (r < 0x20 && r != '\n' && r != '\r' && r != '\t') || r == 0x7f {
+			return -1
+		}
+		return r
+	}, strings.ToValidUTF8(text, "")))
+}
+
+// splitContextText 将文本切成不超过 limit 字节的若干段，优先在换行处断开，并丢弃纯空白段。
+func splitContextText(text string, limit int) []string {
+	var out []string
+	for text != "" {
+		chunk := text
+		if len(text) > limit {
+			chunk = string(trimUTF8Prefix([]byte(text[:limit])))
+			if cut := strings.LastIndexByte(chunk, '\n'); cut > 0 {
+				chunk = chunk[:cut+1]
+			}
+		}
+		text = text[len(chunk):]
+		if strings.TrimSpace(chunk) != "" {
+			out = append(out, chunk)
+		}
+	}
+	return out
 }
 
 // ReadMCPServers 读取并解析 <dataDir>/mcp.json（Claude mcpServers 格式）为强类型 MCPServerSpec 切片。

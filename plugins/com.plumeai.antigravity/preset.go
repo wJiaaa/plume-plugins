@@ -16,7 +16,7 @@ import (
 
 const (
 	PluginID       = "com.plumeai.antigravity"
-	PluginVersion  = "0.1.4"
+	PluginVersion  = "0.1.5"
 	EngineID       = antigravity.EngineID
 	SettingsSlotID = "antigravity-settings"
 )
@@ -68,7 +68,7 @@ func BuildConfig(opts acpruntime.Options, qopts QuotaOptions) acpruntime.Config 
 		Identity: pluginapi.Identity{
 			ID:      PluginID,
 			Version: PluginVersion,
-			API:     pluginapi.V2_12Range,
+			API:     pluginapi.V2_13Range,
 		},
 		ToolConcurrency:    acpruntime.DefaultToolConcurrency,
 		SettingsSlotID:     SettingsSlotID,

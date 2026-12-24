@@ -189,7 +189,7 @@ func TestExtensionStatusWidgetSessionScopedAndHookCleanup(t *testing.T) {
 		return clearedStatus && clearedWidget
 	})
 
-	// 另验证 session.closed 钩子（携带非空 SessionID）同样按 v2.12 规范清理该会话扩展槽位。
+	// 另验证 session.closed 钩子（携带非空 SessionID）同样按 v2.13 规范清理该会话扩展槽位。
 	res2, _, err := h.RunEngineTurn(pluginapi.EngineTurnRequest{
 		EngineID:  EngineID,
 		SessionID: "sess-ext-2",

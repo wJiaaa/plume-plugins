@@ -1,15 +1,15 @@
 {
   "manifestVersion": 2,
   "id": "com.plumeai.pull-requests",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "displayName": "拉取请求",
   "description": "连接 GitHub、GitLab、Gitee 与 Gitea（含自建企业实例）查看并审查拉取请求，提供只读 Agent 工具与原生差异工作台。",
   "category": "workflow",
   "icon": "git-pull-request",
   "api": {
     "major": 2,
-    "minMinor": 12,
-    "maxMinor": 12
+    "minMinor": 13,
+    "maxMinor": 13
   },
   "runtime": "native-bin",
   "artifacts": {

@@ -8,7 +8,7 @@ const (
 	// PluginID 是本插件在 Plume 插件市场中的唯一标识符。
 	PluginID = "com.plumeai.hooks"
 	// DefaultVersion 必须与 manifest.json 中的 version 保持一致。
-	DefaultVersion = "0.1.1"
+	DefaultVersion = "0.1.2"
 )
 
 // Scope 标识钩子定义来源（用户级全局生效，项目级按当前工作树内容指纹逐条审核信任）。

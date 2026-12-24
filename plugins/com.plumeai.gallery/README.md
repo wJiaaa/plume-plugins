@@ -1,8 +1,8 @@
 # 画廊 / Gallery（`com.plumeai.gallery`）
 
-Plume v2.12 官方市场通用媒体画廊插件，基于宿主中立媒体资产与血缘底座（`media.rw`），汇集全站生成的图片、批注图与截屏，提供原生 GPU 渲染的按日等高相册、衍生谱系树、全屏缩放灯箱与原地批注改图工作台。
+Plume v2.13 官方市场通用媒体画廊插件，基于宿主中立媒体资产与血缘底座（`media.rw`），汇集全站生成的图片、批注图与截屏，提供原生 GPU 渲染的按日等高相册、衍生谱系树、全屏缩放灯箱与原地批注改图工作台。
 
-A universal media gallery plugin for Plume v2.12 built on the host's neutral `media.rw` asset and lineage foundation. It brings together generated images, annotated pictures, and screenshots in a native GPU-rendered gallery with justified day-grouped rows, derivative lineage trees, a full-screen zoom/pan lightbox, and in-place annotation and iterative editing.
+A universal media gallery plugin for Plume v2.13 built on the host's neutral `media.rw` asset and lineage foundation. It brings together generated images, annotated pictures, and screenshots in a native GPU-rendered gallery with justified day-grouped rows, derivative lineage trees, a full-screen zoom/pan lightbox, and in-place annotation and iterative editing.
 
 ## 核心特性 / Features
 

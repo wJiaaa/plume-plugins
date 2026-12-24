@@ -136,27 +136,17 @@ func TestPluginEndToEndProtocolFlow(t *testing.T) {
 		t.Fatalf("FetchProviderToken = (%+v, %v), want magpie-live-secret", tokResp, err)
 	}
 
-	// 3. model.context 拦截器实时读取 AGENTS.md 并插在 conventions 段之前。
-	mcPayload, _ := json.Marshal(modelContextPayload{
-		Sections: []promptSection{
-			{ID: "sys", Category: "identity", Text: "sys"},
-			{ID: "repo", Category: "conventions", Text: "repo rules"},
-		},
-	})
+	// 3. model.context 拦截器实时读取 AGENTS.md 并写入自有上下文段。
 	mcResp, err := fh.Intercept(pluginapi.HookInterceptRequest{
 		Hook:    pluginapi.InterceptModelContext,
 		Phase:   pluginapi.PhaseBefore,
-		Payload: mcPayload,
+		Payload: json.RawMessage(`{"sessionId":"s1"}`),
 	})
 	if err != nil {
 		t.Fatalf("Intercept model.context: %v", err)
 	}
-	var patch modelContextPatch
-	if err := json.Unmarshal(mcResp.Patch, &patch); err != nil {
-		t.Fatalf("unmarshal model.context patch: %v", err)
-	}
-	if len(patch.Sections) != 3 || patch.Sections[1].ID != InstructionsSectionID {
-		t.Fatalf("unexpected model.context sections: %+v", patch.Sections)
+	if patch := decodeContextPatch(t, mcResp.Patch); len(patch.Upsert) != 1 || patch.Upsert[0].Key != InstructionsSectionID {
+		t.Fatalf("unexpected model.context patch: %+v", patch)
 	}
 
 	// 4. native_settings 挂载后发布合法 uischema 文档，点击复制按钮写入剪贴板。

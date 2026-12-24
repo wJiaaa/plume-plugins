@@ -1,11 +1,14 @@
 package magpie
 
 import (
+	"bytes"
 	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/wJiaaa/plume/pkg/pluginapi"
 )
 
 func TestReadInstructionsBOMAndTruncation(t *testing.T) {
@@ -33,96 +36,66 @@ func TestReadInstructionsBOMAndTruncation(t *testing.T) {
 	}
 }
 
-func TestApplyInstructionsPatchInsertsBeforeConventions(t *testing.T) {
-	inPayload, _ := json.Marshal(modelContextPayload{
-		Sections: []promptSection{
-			{ID: "identity", Category: "identity", Text: "ID"},
-			{ID: "project", Category: "conventions", Text: "Project Rules"},
-		},
-	})
+func decodeContextPatch(t *testing.T, raw json.RawMessage) pluginapi.ModelContextPatch {
+	t.Helper()
+	var patch pluginapi.ModelContextPatch
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&patch); err != nil {
+		t.Fatalf("decode patch %s: %v", raw, err)
+	}
+	if err := patch.Validate(); err != nil {
+		t.Fatalf("invalid patch: %v", err)
+	}
+	return patch
+}
 
-	resp, err := ApplyInstructionsPatch(inPayload, "Global Magpie Rule")
+func TestApplyInstructionsPatchUpsertsOwnSection(t *testing.T) {
+	resp, err := ApplyInstructionsPatch(json.RawMessage(`{"sessionId":"s1"}`), "Global \x00Magpie Rule")
 	if err != nil {
 		t.Fatalf("ApplyInstructionsPatch failed: %v", err)
 	}
-	var patch modelContextPatch
-	if err := json.Unmarshal(resp.Patch, &patch); err != nil {
-		t.Fatalf("unmarshal patch: %v", err)
+	patch := decodeContextPatch(t, resp.Patch)
+	if len(patch.Upsert) != 1 || len(patch.Remove) != 0 {
+		t.Fatalf("unexpected patch: %+v", patch)
 	}
-	if len(patch.Sections) != 3 {
-		t.Fatalf("sections len = %d, want 3", len(patch.Sections))
-	}
-	if patch.Sections[0].ID != "identity" || patch.Sections[1].ID != InstructionsSectionID || patch.Sections[2].ID != "project" {
-		t.Fatalf("unexpected section order: %+v", patch.Sections)
-	}
-	if patch.Sections[1].Category != "instructions" || !strings.Contains(patch.Sections[1].Text, "Global Magpie Rule") {
-		t.Fatalf("unexpected magpie section: %+v", patch.Sections[1])
+	got := patch.Upsert[0]
+	if got.Key != InstructionsSectionID || got.Lifetime != pluginapi.ContextLifetimeEpoch || !strings.Contains(got.Text, "Global Magpie Rule") {
+		t.Fatalf("unexpected contribution: %+v", got)
 	}
 
 	// 无指令且无旧段时应返回空补丁（no-op）。
-	noop, err := ApplyInstructionsPatch(inPayload, "")
+	noop, err := ApplyInstructionsPatch(json.RawMessage(`{}`), "")
 	if err != nil || len(noop.Patch) != 0 {
 		t.Fatalf("expected empty patch on empty instructions, got patch=%s err=%v", string(noop.Patch), err)
 	}
-
-	// 无项目约定时应追加到末尾。
-	noConvPayload, _ := json.Marshal(modelContextPayload{
-		Sections: []promptSection{{ID: "identity", Category: "identity", Text: "ID"}},
-	})
-	tailResp, err := ApplyInstructionsPatch(noConvPayload, "Rule")
-	if err != nil {
-		t.Fatalf("ApplyInstructionsPatch tail: %v", err)
-	}
-	var tailPatch modelContextPatch
-	if err := json.Unmarshal(tailResp.Patch, &tailPatch); err != nil {
-		t.Fatalf("unmarshal tail patch: %v", err)
-	}
-	if len(tailPatch.Sections) != 2 || tailPatch.Sections[1].ID != InstructionsSectionID {
-		t.Fatalf("expected section appended at tail: %+v", tailPatch.Sections)
-	}
 }
 
-func TestApplyInstructionsPatchUsesDeltaOnTruncatedFallback(t *testing.T) {
-	truncPayload, _ := json.Marshal(modelContextPayload{
-		InputTruncated: true,
-		SectionsMeta: []sectionMeta{
-			{ID: "identity", Category: "identity"},
-			{ID: InstructionsSectionID, Category: "instructions"},
-		},
-	})
-
-	resp, err := ApplyInstructionsPatch(truncPayload, "Truncated Safe Rule")
+func TestApplyInstructionsPatchSplitsLongTextAndRemovesStaleSections(t *testing.T) {
+	long := strings.TrimSpace(strings.Repeat("第一条规则：保持简洁。\n", MaxInstructionsBytes/34))
+	resp, err := ApplyInstructionsPatch(json.RawMessage(`{"ownSections":[{"key":"instructions","bytes":1},{"key":"instructions.9","bytes":1}]}`), long)
 	if err != nil {
-		t.Fatalf("ApplyInstructionsPatch truncated failed: %v", err)
+		t.Fatalf("ApplyInstructionsPatch long: %v", err)
 	}
-	var rawMap map[string]json.RawMessage
-	if err := json.Unmarshal(resp.Patch, &rawMap); err != nil {
-		t.Fatalf("unmarshal raw patch: %v", err)
+	patch := decodeContextPatch(t, resp.Patch)
+	var joined strings.Builder
+	for _, c := range patch.Upsert {
+		joined.WriteString(c.Text)
 	}
-	if _, hasFullSections := rawMap["sections"]; hasFullSections {
-		t.Fatalf("truncated fallback must NEVER emit top-level sections replacement: %s", string(resp.Patch))
+	if len(patch.Upsert) < 4 || !strings.Contains(joined.String(), long) || joined.Len() > 32*1024 {
+		t.Fatalf("split lost content or exceeded budget: chunks=%d bytes=%d", len(patch.Upsert), joined.Len())
 	}
-	var delta modelContextDeltaPatch
-	if err := json.Unmarshal(resp.Patch, &delta); err != nil {
-		t.Fatalf("unmarshal delta patch: %v", err)
-	}
-	if len(delta.RemoveSections) != 1 || delta.RemoveSections[0] != InstructionsSectionID ||
-		len(delta.AddSections) != 1 || delta.AddSections[0].ID != InstructionsSectionID ||
-		!strings.Contains(delta.AddSections[0].Text, "Truncated Safe Rule") {
-		t.Fatalf("unexpected truncated delta patch: %+v", delta)
+	if len(patch.Remove) != 1 || patch.Remove[0] != "instructions.9" {
+		t.Fatalf("expected stale section removed, got %+v", patch.Remove)
 	}
 
-	// 空指令且 sectionsMeta 含有旧段时仅移除旧段、不覆盖宿主段。
-	clearResp, err := ApplyInstructionsPatch(truncPayload, "")
+	// 指令清空后移除全部旧段。
+	cleared, err := ApplyInstructionsPatch(json.RawMessage(`{"ownSections":[{"key":"instructions","bytes":1}]}`), "")
 	if err != nil {
-		t.Fatalf("ApplyInstructionsPatch truncated clear failed: %v", err)
+		t.Fatalf("ApplyInstructionsPatch clear: %v", err)
 	}
-	var clearDelta modelContextDeltaPatch
-	if err := json.Unmarshal(clearResp.Patch, &clearDelta); err != nil {
-		t.Fatalf("unmarshal clear delta: %v", err)
-	}
-	if len(clearDelta.RemoveSections) != 1 || clearDelta.RemoveSections[0] != InstructionsSectionID || len(clearDelta.AddSections) != 0 {
-		t.Fatalf("unexpected truncated clear delta: %+v", clearDelta)
+	if got := decodeContextPatch(t, cleared.Patch); len(got.Upsert) != 0 || len(got.Remove) != 1 || got.Remove[0] != InstructionsSectionID {
+		t.Fatalf("unexpected clear patch: %+v", got)
 	}
 }
 

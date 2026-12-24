@@ -20,21 +20,10 @@ import (
 const (
 	defaultSessionsHostLimit = 50
 	maxToolJSONBytes         = 220 * 1024
-	promptSectionRoleID      = "ssh:ops-assistant-role"
-	promptSectionSessionsID  = "ssh:live-sessions"
+	promptSectionRoleID      = "ops-assistant-role"
+	promptSectionSessionsID  = "live-sessions"
 	unknownNoRetryWarning    = "Outcome is UNKNOWN (remote command may still be running or partially applied). NEVER automatically retry; confirm with the operator and inspect remote state first."
 )
-
-type promptSection struct {
-	ID       string `json:"id"`
-	Category string `json:"category,omitempty"`
-	Text     string `json:"text"`
-}
-
-type modelContextPatch struct {
-	RemoveSections []string        `json:"removeSections,omitempty"`
-	AddSections    []promptSection `json:"addSections,omitempty"`
-}
 
 type sshRunOutput struct {
 	ConnectionID    string `json:"connectionId"`
@@ -450,10 +439,10 @@ func (s *Service) handleModelContextIntercept(ctx context.Context, req pluginapi
 		return pluginapi.HookInterceptResponse{}, nil
 	}
 	sessions := s.core.ListSessions()
-	add := []promptSection{
+	patch := pluginapi.ModelContextPatch{Upsert: []pluginapi.ContextContribution{
 		{
-			ID:       promptSectionRoleID,
-			Category: "ssh",
+			Key:      promptSectionRoleID,
+			Lifetime: pluginapi.ContextLifetimeEpoch,
 			Text: "You are Plume's SSH Operations Assistant focused strictly on remote SSH hosts. " +
 				"Never try local shell commands; ALWAYS call `ssh_sessions` first to inspect active sessions, saved hosts, and sanitized ~/.ssh/config entries. " +
 				"Use `ssh_connect` to connect by host_id, name, or config_alias. " +
@@ -461,7 +450,7 @@ func (s *Service) handleModelContextIntercept(ctx context.Context, req pluginapi
 				"Every `ssh_run` invocation requires explicit human approval and the operator may edit the command before execution. " +
 				"If `ssh_run` returns `unknown: true`, NEVER automatically retry.",
 		},
-	}
+	}}
 	if len(sessions) > 0 {
 		var b strings.Builder
 		b.WriteString("Active SSH sessions (sanitized, no passwords):\n")
@@ -469,16 +458,15 @@ func (s *Service) handleModelContextIntercept(ctx context.Context, req pluginapi
 			fmt.Fprintf(&b, "- session_id=%s host_id=%s host=%s (%s@%s) connected=%v\n",
 				ss.ConnectionID, ss.HostID, ss.HostName, ss.User, ss.Addr, ss.Connected)
 		}
-		add = append(add, promptSection{
-			ID:       promptSectionSessionsID,
-			Category: "ssh",
-			Text:     strings.TrimSpace(b.String()),
+		patch.Upsert = append(patch.Upsert, pluginapi.ContextContribution{
+			Key:      promptSectionSessionsID,
+			Lifetime: pluginapi.ContextLifetimeEpoch,
+			Text:     truncateUTF8Bytes(strings.TrimSpace(b.String()), pluginapi.MaxContextContributionBytes),
 		})
+	} else {
+		patch.Remove = []string{promptSectionSessionsID}
 	}
-	raw, err := json.Marshal(modelContextPatch{
-		RemoveSections: []string{promptSectionRoleID, promptSectionSessionsID},
-		AddSections:    add,
-	})
+	raw, err := json.Marshal(patch)
 	if err != nil {
 		return pluginapi.HookInterceptResponse{}, pluginapi.NewError(pluginapi.CodeHandlerError, err.Error())
 	}

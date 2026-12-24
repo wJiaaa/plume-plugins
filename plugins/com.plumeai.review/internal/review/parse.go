@@ -15,7 +15,7 @@ const (
 	// PluginID 是代码审阅官方市场插件的发行标识。
 	PluginID = "com.plumeai.review"
 	// PluginVersion 是当前发行版本号，必须与 manifest.json 的 version 字段严格一致。
-	PluginVersion = "0.1.1"
+	PluginVersion = "0.1.2"
 	// BriefToolName 是沉淀审阅意图简报的本地工具名。
 	BriefToolName = "review_brief"
 	// QualifiedBriefToolName 是宿主工具注册表中的全限定工具名。
@@ -24,8 +24,8 @@ const (
 	DelegateToolKind = "delegate"
 )
 
-// PluginAPIRange 声明插件要求的 Plume 插件契约版本区间（v2.12）。
-var PluginAPIRange = pluginapi.V2_12Range
+// PluginAPIRange 声明插件要求的 Plume 插件契约版本区间（v2.13）。
+var PluginAPIRange = pluginapi.V2_13Range
 
 // Effort 表示代码审阅的投入力度档位。
 type Effort string

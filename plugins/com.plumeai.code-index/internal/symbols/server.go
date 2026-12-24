@@ -51,7 +51,7 @@ func NewService(opts ServiceOptions) (*Service, error) {
 		id.Version = DefaultVersion
 	}
 	if id.API == (pluginapi.VersionRange{}) {
-		id.API = pluginapi.V2_12Range
+		id.API = pluginapi.V2_13Range
 	}
 
 	ixOpts := opts.IndexerOptions

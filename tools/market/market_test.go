@@ -184,7 +184,7 @@ func TestValidateV22ManifestAndPkgModule(t *testing.T) {
   "version": "1.0.0",
   "displayName": "Engine v2.2",
   "description": "v2.2 engine test",
-  "api": {"major": 2, "minMinor": 12, "maxMinor": 12},
+  "api": {"major": 2, "minMinor": 13, "maxMinor": 13},
   "runtime": "native-bin",
   "artifacts": {
     "darwin-arm64": {"path": "bin/darwin-arm64/plugin", "sha256": "` + sha + `"}
@@ -315,7 +315,7 @@ func TestWriteBuildMetaUsesPerManifestAPIVersion(t *testing.T) {
 		{name: "v2.2", api: pluginapi.VersionRange{Major: 2, MinMinor: 0, MaxMinor: 2}, want: "2.2.0"},
 		{name: "v2.3", api: pluginapi.VersionRange{Major: 2, MinMinor: 3, MaxMinor: 3}, want: "2.3.0"},
 		{name: "v2.11", api: pluginapi.VersionRange{Major: 2, MinMinor: 11, MaxMinor: 11}, want: "2.11.0"},
-		{name: "v2.12", api: pluginapi.V2_12Range, want: "2.12.0"},
+		{name: "v2.13", api: pluginapi.V2_13Range, want: "2.13.0"},
 		{name: "fallback", api: pluginapi.VersionRange{}, want: defaultSDKVersion},
 	}
 	for _, tc := range cases {
@@ -421,7 +421,7 @@ func TestValidateV23EngineManifest(t *testing.T) {
   "version": "0.1.0",
   "displayName": "Engine v2.3",
   "description": "v2.3 external engine test",
-  "api": {"major": 2, "minMinor": 12, "maxMinor": 12},
+  "api": {"major": 2, "minMinor": 13, "maxMinor": 13},
   "runtime": "native-bin",
   "artifacts": {
     "darwin-arm64": {"path": "bin/darwin-arm64/plugin", "sha256": "` + sha + `"}
@@ -523,7 +523,7 @@ func TestValidateTSXSecurityAndUIAssetsGuard(t *testing.T) {
   "version": "0.1.0",
   "displayName": "TSX Guard Demo",
   "description": "tsx security validation test",
-  "api": {"major": 2, "minMinor": 12, "maxMinor": 12},
+  "api": {"major": 2, "minMinor": 13, "maxMinor": 13},
   "runtime": "native-bin",
   "artifacts": {
     "darwin-arm64": {"path": "bin/darwin-arm64/plugin", "sha256": "` + sha + `", "size": 1}
@@ -747,13 +747,13 @@ func TestValidateV212CallbacksObserveDraftsAndVersionGate(t *testing.T) {
 	}
 
 	sha := strings.Repeat("d", 64)
-	validV212 := `{
+	validV213 := `{
   "manifestVersion": 2,
   "id": "com.example.v212",
   "version": "0.1.0",
   "displayName": "V212 Demo",
-  "description": "v2.12 callbacks and observeDrafts test",
-  "api": {"major": 2, "minMinor": 12, "maxMinor": 12},
+  "description": "v2.13 callbacks and observeDrafts test",
+  "api": {"major": 2, "minMinor": 13, "maxMinor": 13},
   "runtime": "native-bin",
   "artifacts": {
     "darwin-arm64": {"path": "bin/darwin-arm64/plugin", "sha256": "` + sha + `"}
@@ -772,12 +772,12 @@ func TestValidateV212CallbacksObserveDraftsAndVersionGate(t *testing.T) {
     {"hook": "tool.approve", "phase": "prompt"}
   ]
 }`
-	problems, _, count, err := validateRepository(writeRepo(t, validV212), false)
+	problems, _, count, err := validateRepository(writeRepo(t, validV213), false)
 	if err != nil {
 		t.Fatalf("validateRepository err: %v", err)
 	}
 	if len(problems) != 0 || count != 1 {
-		t.Fatalf("expected clean v2.12 manifest, got count=%d problems=%v", count, problems)
+		t.Fatalf("expected clean v2.13 manifest, got count=%d problems=%v", count, problems)
 	}
 
 	badCases := []struct {
@@ -786,15 +786,15 @@ func TestValidateV212CallbacksObserveDraftsAndVersionGate(t *testing.T) {
 	}{
 		{
 			name:     "reject_pre_v212_api",
-			manifest: strings.Replace(validV212, `"minMinor": 12, "maxMinor": 12`, `"minMinor": 11, "maxMinor": 11`, 1),
+			manifest: strings.Replace(validV213, `"minMinor": 13, "maxMinor": 13`, `"minMinor": 12, "maxMinor": 12`, 1),
 		},
 		{
 			name:     "reject_retired_callback_in_events",
-			manifest: strings.Replace(validV212, `"events": ["turn.started", "turn.finished"]`, `"events": ["alarm.fired"]`, 1),
+			manifest: strings.Replace(validV213, `"events": ["turn.started", "turn.finished"]`, `"events": ["alarm.fired"]`, 1),
 		},
 		{
 			name:     "reject_missing_callback_capability",
-			manifest: strings.Replace(validV212, ",\n    {\"name\": \"alarms.manage\"}", "", 1),
+			manifest: strings.Replace(validV213, ",\n    {\"name\": \"alarms.manage\"}", "", 1),
 		},
 	}
 

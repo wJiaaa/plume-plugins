@@ -197,7 +197,7 @@ func TestServerHostSingleSourceSnapshotLiveMergeAndExport(t *testing.T) {
 		t.Fatalf("expected hook attached to tool-call, got %+v", snap.Entries[2])
 	}
 
-	// 2. 收到尚未落盘的 v2.12 瘦身 live tool-result（清空 Input/Output）后，节流推送刷新并在快照中实时合并（不覆盖已落盘 Input/Output）。
+	// 2. 收到尚未落盘的 v2.13 瘦身 live tool-result（清空 Input/Output）后，节流推送刷新并在快照中实时合并（不覆盖已落盘 Input/Output）。
 	liveResEv := pluginapi.TelemetryEvent{
 		Seq: 10, SessionID: "s-active", EngineID: "plume.default-harness",
 		At: 1700000001450, Turn: 1, Source: pluginapi.TelemetrySourceToolResult, Status: pluginapi.TelemetryStatusDone,
@@ -331,7 +331,7 @@ func TestManifestV212AndNoSubagentSourceInUI(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseManifest: %v", err)
 	}
-	if m.ID != PluginID || m.Version != DefaultVersion || m.API != pluginapi.V2_12Range {
+	if m.ID != PluginID || m.Version != DefaultVersion || m.API != pluginapi.V2_13Range {
 		t.Fatalf("unexpected manifest identity: id=%q ver=%q api=%+v", m.ID, m.Version, m.API)
 	}
 	uiRaw, err := os.ReadFile(filepath.Join(pluginDir, "ui", "i18n.ts"))

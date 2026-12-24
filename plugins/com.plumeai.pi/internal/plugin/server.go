@@ -24,7 +24,7 @@ const (
 	// PluginID 是本插件的唯一反向域名标识（与 manifest.json 与目录名严格一致）。
 	PluginID = "com.plumeai.pi"
 	// PluginVersion 是本插件的编译期 SemVer 版本（与 manifest.json 保持一致）。
-	PluginVersion = "0.1.3"
+	PluginVersion = "0.1.4"
 	// EngineID 是 manifest.json 中声明的外部引擎 ID。
 	EngineID = engine.EngineID
 )
@@ -182,7 +182,7 @@ func New(opts Options) (*Plugin, error) {
 	srv := pluginsdk.New(pluginapi.Identity{
 		ID:      PluginID,
 		Version: PluginVersion,
-		API:     pluginapi.V2_12Range,
+		API:     pluginapi.V2_13Range,
 	})
 	if err := srv.Engine(EngineID, pluginsdk.EngineHandler{
 		ListModels: p.handleListModels,

@@ -1,15 +1,15 @@
 {
   "manifestVersion": 2,
   "id": "com.plumeai.daily-quote",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "displayName": "每日一句",
   "description": "在新对话欢迎页、右侧灵感面板与设置页展示原生每日语录（mygo-tsx 试点），支持键盘切句、收藏夹与自定义语录。",
   "category": "appearance",
   "icon": "sparkles",
   "api": {
     "major": 2,
-    "minMinor": 12,
-    "maxMinor": 12
+    "minMinor": 13,
+    "maxMinor": 13
   },
   "runtime": "native-bin",
   "artifacts": {

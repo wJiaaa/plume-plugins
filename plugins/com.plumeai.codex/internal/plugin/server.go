@@ -21,15 +21,15 @@ const (
 	// PluginID 是本插件的唯一反向域名标识。
 	PluginID = "com.plumeai.codex"
 	// PluginVersion 是本插件编译期语义版本（与 manifest.json 保持一致）。
-	PluginVersion = "0.1.3"
+	PluginVersion = "0.1.4"
 	// EngineID 是 manifest.json 中声明的外部引擎 ID。
 	EngineID = "codex"
 	// defaultHostRequestTimeout 为共享 app-server 的默认单次 RPC 超时，防止零超时永久挂起。
 	defaultHostRequestTimeout = 30 * time.Second
 )
 
-// PluginAPIRange 是本插件声明的 Plume v2.12 协议版本范围（与 manifest.json 保持一致）。
-var PluginAPIRange = pluginapi.V2_12Range
+// PluginAPIRange 是本插件声明的 Plume v2.13 协议版本范围（与 manifest.json 保持一致）。
+var PluginAPIRange = pluginapi.V2_13Range
 
 // Options 配置 Plugin 实例（测试可注入自定义二进制解析器、进程启动器或空闲超时）。
 type Options struct {

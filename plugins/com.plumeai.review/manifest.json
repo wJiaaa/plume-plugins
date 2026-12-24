@@ -1,15 +1,15 @@
 {
   "manifestVersion": 2,
   "id": "com.plumeai.review",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "displayName": "代码审阅",
   "description": "通过 /review 编排多路审阅子智能体检查本地改动、PR 与指定文件，沉淀审阅简报并汇总决策。",
   "category": "workflow",
   "icon": "file-search",
   "api": {
     "major": 2,
-    "minMinor": 12,
-    "maxMinor": 12
+    "minMinor": 13,
+    "maxMinor": 13
   },
   "runtime": "native-bin",
   "artifacts": {
