@@ -459,7 +459,7 @@ export function GalleryDetail(props: {
         key="gallery-detail-scroll"
         topInset={4}
         bottomInset={4}
-        style={{ width: "fill", height: "fill" }}
+        style={{ width: "fill", grow: 1, minHeight: 0 }}
       >
         <Column
           key="gallery-detail-panel-content"
@@ -518,8 +518,6 @@ export function GalleryDetail(props: {
   return (
     <Box
       key="gallery-detail"
-      onClick={() => {}}
-      onScroll={() => true}
       style={{
         position: "absolute",
         top: 0,

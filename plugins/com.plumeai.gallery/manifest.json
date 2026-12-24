@@ -1,7 +1,7 @@
 {
   "manifestVersion": 2,
   "id": "com.plumeai.gallery",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "displayName": "画廊",
   "description": "浏览全站生成的图片、批注图与截屏，支持按日排版、多词搜索、衍生谱系树、全屏缩放灯箱与原地批注改图。",
   "category": "workspace",
@@ -77,13 +77,13 @@
   "uiAssets": [
     {
       "path": "ui/GalleryAlbum.tsx",
-      "sha256": "c57c28980d9c108f8c4790f9311bcf311b07f8638eb7cb8c4de1b0459c390102",
-      "size": 19356
+      "sha256": "b4d19d7778b7be47fe42af36f4e9cb6c1954eaa69ed76a62eaa7fead0f076fd0",
+      "size": 19456
     },
     {
       "path": "ui/GalleryDetail.tsx",
-      "sha256": "0ec98238c96e3774fcf6364c4bca068f64c38cc9c042a5a5133ea03f6b6cfe86",
-      "size": 17699
+      "sha256": "1296c38361a392232d5fd39de68523e1e9590909f517b7090096fc5e9f73a030",
+      "size": 17653
     },
     {
       "path": "ui/GalleryEditBar.tsx",
@@ -102,8 +102,8 @@
     },
     {
       "path": "ui/GalleryPage.tsx",
-      "sha256": "966b3ccb8072114d24b60f98d8aa0c4c2dd224edd2612090c476b00ad9922250",
-      "size": 23027
+      "sha256": "071264fbfc3a87fe64355f4802b2a6fb1870b37b9df0ae4d6f06e2930189f4e3",
+      "size": 23072
     },
     {
       "path": "ui/i18n.ts",

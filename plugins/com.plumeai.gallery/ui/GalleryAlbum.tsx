@@ -218,6 +218,7 @@ function GalleryTile(props: {
 export function GalleryAlbum(props: {
   narrow: () => boolean
   availWidth: () => number
+  inactive: () => boolean
   allItems: () => GalleryItem[]
   visibleItems: () => GalleryItem[]
   daySections: () => Array<{ sec: DaySection; rows: PlacedRow[] }>
@@ -250,12 +251,14 @@ export function GalleryAlbum(props: {
     <Column
       key="gallery-album"
       ref={(el: any) => props.onAlbumRef(el)}
+      disabled={() => props.inactive()}
       style={{
         position: "absolute",
         top: 0,
         left: 0,
         right: 0,
         bottom: 0,
+        disabled: { opacity: 1 },
       }}
     >
       <PlumeScrollView

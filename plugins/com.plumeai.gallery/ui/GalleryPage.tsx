@@ -553,6 +553,7 @@ export default function GalleryPage() {
       <GalleryAlbum
         narrow={narrow}
         availWidth={availWidth}
+        inactive={() => Boolean(openItem())}
         allItems={allItems}
         visibleItems={visibleItems}
         daySections={daySections}

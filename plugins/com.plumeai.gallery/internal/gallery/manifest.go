@@ -11,7 +11,7 @@ const (
 	// PluginID 为外置通用画廊插件的全局唯一标识符。
 	PluginID = "com.plumeai.gallery"
 	// PluginVersion 为当前发行版本号，必须与 manifest.json 中 version 保持一致。
-	PluginVersion = "0.1.2"
+	PluginVersion = "0.1.3"
 	// PageSlotID 为画廊独立页面槽位标识。
 	PageSlotID = "gallery"
 	// PageEntryPath 为画廊 TSX 页面入口路径。

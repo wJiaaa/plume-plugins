@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/wJiaaa/plume/pkg/pluginapi"
@@ -582,5 +583,66 @@ func TestPanelWidthPersistence(t *testing.T) {
 		Args:      badArgs,
 	}); err == nil {
 		t.Fatalf("expected out-of-range panel width to be rejected")
+	}
+}
+
+func checkGalleryLayerIsolationSource(pageSrc, albumSrc, detailSrc string) string {
+	if !strings.Contains(pageSrc, "inactive={() => Boolean(openItem())}") {
+		return "GalleryPage.tsx must pass reactive inactive state to GalleryAlbum while detail is open"
+	}
+	if !strings.Contains(albumSrc, "disabled={() => props.inactive()}") {
+		return "GalleryAlbum.tsx must disable background album subtree while covered by GalleryDetail"
+	}
+	detailKeyIdx := strings.Index(detailSrc, `key="gallery-detail"`)
+	if detailKeyIdx < 0 {
+		return "GalleryDetail.tsx missing gallery-detail root container"
+	}
+	endTagIdx := strings.Index(detailSrc[detailKeyIdx:], ">")
+	if endTagIdx < 0 {
+		return "GalleryDetail.tsx malformed gallery-detail opening tag"
+	}
+	openingTag := detailSrc[detailKeyIdx : detailKeyIdx+endTagIdx]
+	if strings.Contains(openingTag, "onScroll") {
+		return "gallery-detail root Box must not intercept Pass-1 onScroll and starve inner PlumeScrollView"
+	}
+	if strings.Contains(openingTag, "onClick") {
+		return "gallery-detail root Box must not attach dummy onClick now that occluded album is disabled"
+	}
+	return ""
+}
+
+func TestGalleryDetailLayerIsolationAndScrollContract(t *testing.T) {
+	// 成对负例自检：证实外层误挂 onScroll 或底层漏掉 disabled 时断言必然失败，绝非恒真检查。
+	if reason := checkGalleryLayerIsolationSource(
+		`<GalleryAlbum />`,
+		`<Column key="gallery-album">`,
+		`<Box key="gallery-detail" onScroll={() => true}>`,
+	); reason == "" {
+		t.Fatal("expected missing inactive prop to fail contract check")
+	}
+	if reason := checkGalleryLayerIsolationSource(
+		`<GalleryAlbum inactive={() => Boolean(openItem())} />`,
+		`<Column key="gallery-album" disabled={() => props.inactive()}>`,
+		`<Box key="gallery-detail" onScroll={() => true}>`,
+	); !strings.Contains(reason, "onScroll") {
+		t.Fatalf("expected Pass-1 onScroll trap on gallery-detail to fail, got %q", reason)
+	}
+
+	uiDir := filepath.Join("..", "..", "ui")
+	pageRaw, err := os.ReadFile(filepath.Join(uiDir, "GalleryPage.tsx"))
+	if err != nil {
+		t.Fatalf("read GalleryPage.tsx: %v", err)
+	}
+	albumRaw, err := os.ReadFile(filepath.Join(uiDir, "GalleryAlbum.tsx"))
+	if err != nil {
+		t.Fatalf("read GalleryAlbum.tsx: %v", err)
+	}
+	detailRaw, err := os.ReadFile(filepath.Join(uiDir, "GalleryDetail.tsx"))
+	if err != nil {
+		t.Fatalf("read GalleryDetail.tsx: %v", err)
+	}
+
+	if reason := checkGalleryLayerIsolationSource(string(pageRaw), string(albumRaw), string(detailRaw)); reason != "" {
+		t.Fatalf("gallery UI layer isolation contract violated: %s", reason)
 	}
 }
