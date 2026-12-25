@@ -10,8 +10,6 @@ const (
 
 	msgSteerTurnNotFound           = "未找到进行中的回合"
 	msgSteerUnsupported            = "当前 ACP 引擎不支持回合内并发引导，将排队在下一轮发送"
-	msgSteerPermChanged            = "权限模式已变更，请等待本轮结束或取消后重试"
-	msgSteerReadOnlyChanged        = "只读模式已变更，请等待本轮结束或取消后重试"
 	msgSteerEmpty                  = "引导指令为空"
 	msgSteerTurnClosed             = "当前回合已结束或取消"
 	msgSteerTurnNotReady           = "回合尚未就绪"

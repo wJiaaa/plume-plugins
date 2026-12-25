@@ -210,15 +210,6 @@ func (p *Plugin) steerTurn(ctx context.Context, req pluginapi.EngineTurnSteerReq
 		return pluginapi.EngineTurnSteerResponse{Accepted: false, Message: msgSteerTurnNotFound}, nil
 	}
 
-	if req.PermissionMode != "" {
-		wantMode := strings.TrimSpace(req.PermissionMode)
-		if rec.permissionMode != "" && !strings.EqualFold(wantMode, rec.permissionMode) {
-			return pluginapi.EngineTurnSteerResponse{Accepted: false, Message: msgSteerPermChanged}, nil
-		}
-	}
-	if req.ReadOnly != nil && *req.ReadOnly != rec.readOnly {
-		return pluginapi.EngineTurnSteerResponse{Accepted: false, Message: msgSteerReadOnlyChanged}, nil
-	}
 	steerText := strings.TrimSpace(req.Text)
 	if p.cfg.Hooks.PreprocessPrompt != nil {
 		steerText = p.cfg.Hooks.PreprocessPrompt(steerText, true)

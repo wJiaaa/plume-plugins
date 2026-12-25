@@ -67,18 +67,18 @@ func TestBridgeElicitationFormURLB4AndSubagent(t *testing.T) {
 	subCtx := WithRouteContext(context.Background(), RouteContext{SubagentID: "c1", SubagentLabel: "Release Bot"})
 	actor := &fakeTurnActor{
 		askQueue: []pluginsdk.AskHumanResult{
-			{Answered: true, Answer: "None"},
-			{Answered: true, Answers: []string{"api", "ui"}},
-			{Answered: true, Answer: "true"},
-			{Answered: true, Answer: "also docs"},
+			{Outcome: pluginsdk.AskHumanOutcomeAnswered, Answers: []pluginsdk.AskHumanAnswer{{QuestionID: "q1", Selected: []int{0}}}},
+			{Outcome: pluginsdk.AskHumanOutcomeAnswered, Answers: []pluginsdk.AskHumanAnswer{{QuestionID: "q1", Selected: []int{0, 1}}}},
+			{Outcome: pluginsdk.AskHumanOutcomeAnswered, Answers: []pluginsdk.AskHumanAnswer{{QuestionID: "q1", Selected: []int{0}}}},
+			{Outcome: pluginsdk.AskHumanOutcomeAnswered, Answers: []pluginsdk.AskHumanAnswer{{QuestionID: "q1", CustomText: "also docs"}}},
 		},
 	}
 	res := BridgeElicitation(subCtx, actor, formReq)
 	if res.Action != "accept" || res.Content["q1"] != "" || res.Content["q3"] != true || res.Content["q2_other"] != "also docs" {
 		t.Fatalf("unexpected form elicitation result: %+v", res)
 	}
-	if !strings.HasPrefix(actor.askReqs[0].Question, "[Subagent: Release Bot]") {
-		t.Fatalf("expected subagent prefix on question, got %q", actor.askReqs[0].Question)
+	if len(actor.askReqs) == 0 || len(actor.askReqs[0].Questions) == 0 || !strings.HasPrefix(actor.askReqs[0].Questions[0].Question, "[Subagent: Release Bot]") {
+		t.Fatalf("expected subagent prefix on question, got %+v", actor.askReqs)
 	}
 
 	// 2. B4 前置校验：必填 integer 填入非数字无法产出合法值时必须 decline 而非发送非法 accept。
@@ -91,29 +91,32 @@ func TestBridgeElicitationFormURLB4AndSubagent(t *testing.T) {
 			},
 		},
 	}
-	badActor := &fakeTurnActor{askQueue: []pluginsdk.AskHumanResult{{Answered: true, Answer: "not-a-number"}}}
+	badActor := &fakeTurnActor{askQueue: []pluginsdk.AskHumanResult{{
+		Outcome: pluginsdk.AskHumanOutcomeAnswered,
+		Answers: []pluginsdk.AskHumanAnswer{{QuestionID: "q1", CustomText: "not-a-number"}},
+	}}}
 	if badRes := BridgeElicitation(context.Background(), badActor, badIntReq); badRes.Action != "decline" {
 		t.Fatalf("expected decline for invalid required integer, got %+v", badRes)
 	}
 
-	// 2b. AskHumanResult.Expired 超时必须返回 cancel，绝不可误落为 decline。
-	expFormActor := &fakeTurnActor{askQueue: []pluginsdk.AskHumanResult{{Expired: true}}}
+	// 2b. AskHumanOutcomeExpired 超时必须返回 cancel，绝不可误落为 decline。
+	expFormActor := &fakeTurnActor{askQueue: []pluginsdk.AskHumanResult{{Outcome: pluginsdk.AskHumanOutcomeExpired}}}
 	if expRes := BridgeElicitation(context.Background(), expFormActor, badIntReq); expRes.Action != "cancel" {
 		t.Fatalf("expected cancel for expired form elicitation, got %+v", expRes)
 	}
-	expFreeActor := &fakeTurnActor{askQueue: []pluginsdk.AskHumanResult{{Expired: true, Declined: true}}}
+	expFreeActor := &fakeTurnActor{askQueue: []pluginsdk.AskHumanResult{{Outcome: pluginsdk.AskHumanOutcomeExpired}}}
 	if expRes := BridgeElicitation(context.Background(), expFreeActor, ElicitationRequest{
 		Mode: ElicitationModeForm, Message: "Need confirmation",
 	}); expRes.Action != "cancel" {
 		t.Fatalf("expected cancel for expired freeform elicitation, got %+v", expRes)
 	}
-	expURLActor := &fakeTurnActor{askQueue: []pluginsdk.AskHumanResult{{Expired: true, Declined: true}}}
+	expURLActor := &fakeTurnActor{askQueue: []pluginsdk.AskHumanResult{{Outcome: pluginsdk.AskHumanOutcomeExpired}}}
 	if expRes := BridgeElicitation(context.Background(), expURLActor, ElicitationRequest{
 		Mode: ElicitationModeURL, URL: "https://auth.example.test/verify", Message: "Verify",
 	}); expRes.Action != "cancel" {
 		t.Fatalf("expected cancel for expired URL elicitation, got %+v", expRes)
 	}
-	expChooserActor := &fakeTurnActor{askQueue: []pluginsdk.AskHumanResult{{Expired: true}}}
+	expChooserActor := &fakeTurnActor{askQueue: []pluginsdk.AskHumanResult{{Outcome: pluginsdk.AskHumanOutcomeExpired}}}
 	expChooserOut := BridgePermission(context.Background(), expChooserActor, PermissionRequest{
 		SessionID: "s-exp",
 		Options: []PermissionOption{
@@ -126,7 +129,7 @@ func TestBridgeElicitationFormURLB4AndSubagent(t *testing.T) {
 	}
 
 	// 3. URL 模式：HTTPS 渲染可点击 ActionURL，非 HTTPS 降级纯文字且不填 ActionURL。
-	httpsActor := &fakeTurnActor{askQueue: []pluginsdk.AskHumanResult{{Answered: true}}}
+	httpsActor := &fakeTurnActor{askQueue: []pluginsdk.AskHumanResult{{Outcome: pluginsdk.AskHumanOutcomeAnswered}}}
 	urlRes := BridgeElicitation(subCtx, httpsActor, ElicitationRequest{
 		Mode:          ElicitationModeURL,
 		ElicitationID: "el-1",
@@ -134,18 +137,18 @@ func TestBridgeElicitationFormURLB4AndSubagent(t *testing.T) {
 		Message:       "Complete verification",
 	})
 	if urlRes.Action != "accept" || len(httpsActor.askReqs) != 1 || httpsActor.askReqs[0].ActionURL != "https://auth.example.test/verify" ||
-		!strings.HasPrefix(httpsActor.askReqs[0].Question, "[Subagent: Release Bot]") {
+		len(httpsActor.askReqs[0].Questions) == 0 || !strings.HasPrefix(httpsActor.askReqs[0].Questions[0].Question, "[Subagent: Release Bot]") {
 		t.Fatalf("unexpected HTTPS URL elicitation: res=%+v reqs=%+v", urlRes, httpsActor.askReqs)
 	}
 
-	httpActor := &fakeTurnActor{askQueue: []pluginsdk.AskHumanResult{{Answered: true}}}
+	httpActor := &fakeTurnActor{askQueue: []pluginsdk.AskHumanResult{{Outcome: pluginsdk.AskHumanOutcomeAnswered}}}
 	_ = BridgeElicitation(context.Background(), httpActor, ElicitationRequest{
 		Mode:          ElicitationModeURL,
 		ElicitationID: "el-2",
 		URL:           "http://user:secret@insecure.example.test/login",
 		Message:       "Sign in",
 	})
-	if len(httpActor.askReqs) != 1 || httpActor.askReqs[0].ActionURL != "" || strings.Contains(httpActor.askReqs[0].Question, "secret") {
+	if len(httpActor.askReqs) != 1 || httpActor.askReqs[0].ActionURL != "" || len(httpActor.askReqs[0].Questions) == 0 || strings.Contains(httpActor.askReqs[0].Questions[0].Question, "secret") {
 		t.Fatalf("non-HTTPS URL must degrade without clickable ActionURL or credentials: %+v", httpActor.askReqs)
 	}
 

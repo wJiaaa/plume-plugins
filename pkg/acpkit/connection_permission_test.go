@@ -48,11 +48,14 @@ func (a *fakeTurnActor) lastApproveReq() *pluginsdk.ApproveRequest {
 }
 
 func (a *fakeTurnActor) AskHuman(_ context.Context, req pluginsdk.AskHumanRequest) (pluginsdk.AskHumanResult, error) {
+	if err := pluginapi.ValidateAskHumanRequest(req); err != nil {
+		return pluginsdk.AskHumanResult{}, err
+	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.askReqs = append(a.askReqs, req)
 	if a.askIdx >= len(a.askQueue) {
-		return pluginsdk.AskHumanResult{Declined: true}, nil
+		return pluginsdk.AskHumanResult{Outcome: pluginsdk.AskHumanOutcomeDismissed}, nil
 	}
 	res := a.askQueue[a.askIdx]
 	a.askIdx++
@@ -480,7 +483,10 @@ func TestApprovalBridgeVerbatimMCPSubagentDiffAndExclusiveAlwaysAllow(t *testing
 	}
 
 	// 5. Chooser 与 interaction_* 强制走 AskHuman，绝不走 Approve。
-	chooserActor := &fakeTurnActor{askQueue: []pluginsdk.AskHumanResult{{Answered: true, Answer: "Plan B"}}}
+	chooserActor := &fakeTurnActor{askQueue: []pluginsdk.AskHumanResult{{
+		Outcome: pluginsdk.AskHumanOutcomeAnswered,
+		Answers: []pluginsdk.AskHumanAnswer{{QuestionID: "q1", Selected: []int{1}}},
+	}}}
 	chooserOut := BridgePermission(context.Background(), chooserActor, PermissionRequest{
 		ToolCall: &ToolCall{ToolCallID: "interaction_001", Title: "Choose approach"},
 		Options: []PermissionOption{

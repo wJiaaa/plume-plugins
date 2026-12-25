@@ -185,10 +185,10 @@ func TestReplayV2ElicitationFormAndURL(t *testing.T) {
 	}
 	formActor := &fakeTurnActor{
 		askQueue: []pluginsdk.AskHumanResult{
-			{Answered: true, Answer: "v0.3.0"},
-			{Answered: true, Answer: "3"},
-			{Answered: true, Answer: "true"},
-			{Answered: true, Answer: "Stable"},
+			{Outcome: pluginsdk.AskHumanOutcomeAnswered, Answers: []pluginsdk.AskHumanAnswer{{QuestionID: "q1", CustomText: "v0.3.0"}}},
+			{Outcome: pluginsdk.AskHumanOutcomeAnswered, Answers: []pluginsdk.AskHumanAnswer{{QuestionID: "q1", CustomText: "3"}}},
+			{Outcome: pluginsdk.AskHumanOutcomeAnswered, Answers: []pluginsdk.AskHumanAnswer{{QuestionID: "q1", Selected: []int{0}}}},
+			{Outcome: pluginsdk.AskHumanOutcomeAnswered, Answers: []pluginsdk.AskHumanAnswer{{QuestionID: "q1", Selected: []int{1}}}},
 		},
 	}
 	var conn *Connection

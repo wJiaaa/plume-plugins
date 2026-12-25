@@ -338,7 +338,7 @@ type ResolveModeOptions struct {
 	DefaultModeID          string
 	PreferredDefaultModeID string // 建连/恢复时记录的对端真实非 Plan 默认模式（退出 Plan 时优先切回）
 	NativeAutoModeID       string // 可选：方言指定的原生 auto 模式 ID（默认匹配 "auto" / "#auto"）
-	PermissionMode         string // Plume 权限档位："ask" / "auto" / "full"
+	PermissionMode         string // Plume 权限档位："ask" / "auto" / "bypass"
 	ReadOnly               bool
 }
 

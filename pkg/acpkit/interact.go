@@ -101,19 +101,17 @@ func bridgePermissionChooser(ctx context.Context, actor TurnActor, req Permissio
 	_, subLabel, hasSub := subagentRouteLabel(ctx, req.Meta)
 	question = prefixSubagentText(question, subLabel, hasSub)
 
-	res, err := actor.AskHuman(ctx, pluginsdk.AskHumanRequest{
-		Question:      question,
-		Options:       labels,
-		SelectionMode: "single",
-		AllowSkip:     true,
+	askReq := enginekit.BuildSingleAskHumanRequest(enginekit.SingleAskHumanSpec{
+		Question:  question,
+		Options:   labels,
+		AllowSkip: true,
 	})
-	if err != nil || !res.Answered || res.Declined || res.Skipped || res.Expired {
+	res, err := actor.AskHuman(ctx, askReq)
+	parsed := enginekit.ParseSingleAskHumanResult(askReq, res)
+	if err != nil || !parsed.Answered || parsed.Dismissed || parsed.Skipped || parsed.Expired {
 		return PermissionOutcome{Outcome: "cancelled"}
 	}
-	ans := strings.TrimSpace(res.Answer)
-	if ans == "" && len(res.Answers) > 0 {
-		ans = strings.TrimSpace(res.Answers[0])
-	}
+	ans := parsed.First
 	if optID, ok := byLabel[ans]; ok {
 		return ValidateSelectedOption(req.Options, optID)
 	}
@@ -479,21 +477,23 @@ func BridgeElicitation(ctx context.Context, actor TurnActor, req ElicitationRequ
 		if msg == "" {
 			return ElicitationResult{Action: "cancel"}
 		}
-		res, err := actor.AskHuman(ctx, pluginsdk.AskHumanRequest{
+		askReq := enginekit.BuildSingleAskHumanRequest(enginekit.SingleAskHumanSpec{
 			Question:         prefixSubagentText(msg, subLabel, hasSub),
 			AllowCustomInput: true,
 			AllowSkip:        true,
 		})
-		if err != nil || (ctx != nil && ctx.Err() != nil) || res.Expired {
+		res, err := actor.AskHuman(ctx, askReq)
+		parsed := enginekit.ParseSingleAskHumanResult(askReq, res)
+		if err != nil || (ctx != nil && ctx.Err() != nil) || parsed.Expired {
 			return ElicitationResult{Action: "cancel"}
 		}
-		if res.Declined {
+		if parsed.Dismissed {
 			return ElicitationResult{Action: "decline"}
 		}
-		if !res.Answered || res.Skipped {
+		if !parsed.Answered || parsed.Skipped {
 			return ElicitationResult{Action: "cancel"}
 		}
-		return ElicitationResult{Action: "accept", Content: map[string]any{"answer": strings.TrimSpace(res.Answer)}}
+		return ElicitationResult{Action: "accept", Content: map[string]any{"answer": parsed.First}}
 	}
 
 	answers := make(map[string]ElicitationAnswer, len(questions))
@@ -501,34 +501,28 @@ func BridgeElicitation(ctx context.Context, actor TurnActor, req ElicitationRequ
 		if ctx != nil && ctx.Err() != nil {
 			return ElicitationResult{Action: "cancel"}
 		}
-		selMode := ""
-		if len(q.Options) > 0 {
-			if q.MultiSelect {
-				selMode = "multi"
-			} else {
-				selMode = "single"
-			}
-		}
-		res, err := actor.AskHuman(ctx, pluginsdk.AskHumanRequest{
+		askReq := enginekit.BuildSingleAskHumanRequest(enginekit.SingleAskHumanSpec{
 			Question:         prefixSubagentText(q.Prompt, subLabel, hasSub),
 			Options:          q.Options,
-			SelectionMode:    selMode,
+			MultiSelect:      q.MultiSelect,
 			AllowCustomInput: q.AllowOther,
 			AllowSkip:        !q.Required,
 		})
-		if err != nil || (ctx != nil && ctx.Err() != nil) || res.Expired {
+		res, err := actor.AskHuman(ctx, askReq)
+		parsed := enginekit.ParseSingleAskHumanResult(askReq, res)
+		if err != nil || (ctx != nil && ctx.Err() != nil) || parsed.Expired {
 			return ElicitationResult{Action: "cancel"}
 		}
-		if res.Skipped {
+		if parsed.Skipped {
 			if !q.Required {
 				continue
 			}
 			return ElicitationResult{Action: "decline"}
 		}
-		if res.Declined || !res.Answered {
+		if parsed.Dismissed || !parsed.Answered {
 			return ElicitationResult{Action: "decline"}
 		}
-		ans, valid := decodeElicitationQuestionAnswer(q, res)
+		ans, valid := decodeElicitationQuestionAnswer(q, parsed)
 		if !valid {
 			return ElicitationResult{Action: "decline"}
 		}
@@ -546,31 +540,33 @@ func BridgeElicitation(ctx context.Context, actor TurnActor, req ElicitationRequ
 
 func bridgeURLElicitation(ctx context.Context, actor TurnActor, req ElicitationRequest, subLabel string, hasSub bool) ElicitationResult {
 	prompt := BuildURLElicitationPrompt(req, "")
-	res, err := actor.AskHuman(ctx, pluginsdk.AskHumanRequest{
+	askReq := enginekit.BuildSingleAskHumanRequest(enginekit.SingleAskHumanSpec{
 		Question:    prefixSubagentText(prompt.Question, subLabel, hasSub),
 		ActionURL:   prompt.ActionURL,
 		ActionLabel: prompt.ActionLabel,
 		AllowSkip:   true,
 	})
-	if err != nil || (ctx != nil && ctx.Err() != nil) || res.Expired {
+	res, err := actor.AskHuman(ctx, askReq)
+	parsed := enginekit.ParseSingleAskHumanResult(askReq, res)
+	if err != nil || (ctx != nil && ctx.Err() != nil) || parsed.Expired {
 		return ElicitationResult{Action: "cancel"}
 	}
-	if res.Declined {
+	if parsed.Dismissed {
 		return ElicitationResult{Action: "decline"}
 	}
-	if !res.Answered || res.Skipped {
+	if !parsed.Answered || parsed.Skipped {
 		return ElicitationResult{Action: "cancel"}
 	}
 	return ElicitationResult{Action: "accept"}
 }
 
-func decodeElicitationQuestionAnswer(q ElicitationQuestion, res pluginsdk.AskHumanResult) (*ElicitationAnswer, bool) {
+func decodeElicitationQuestionAnswer(q ElicitationQuestion, parsed enginekit.AskHumanParsedResult) (*ElicitationAnswer, bool) {
 	if q.MultiSelect {
 		var ans ElicitationAnswer
-		if len(res.Answers) > 0 {
-			ans = splitMultiSelectAnswers(q, res.Answers)
+		if len(parsed.Values) > 1 {
+			ans = splitMultiSelectAnswers(q, parsed.Values)
 		} else {
-			val := strings.TrimSpace(res.Answer)
+			val := parsed.First
 			if val == "" && !q.Required {
 				return nil, true
 			}
@@ -590,10 +586,7 @@ func decodeElicitationQuestionAnswer(q ElicitationQuestion, res pluginsdk.AskHum
 		return &ans, true
 	}
 
-	val := strings.TrimSpace(res.Answer)
-	if val == "" && len(res.Answers) > 0 {
-		val = strings.TrimSpace(res.Answers[0])
-	}
+	val := parsed.First
 	if val == "" && !q.Required {
 		return nil, true
 	}
