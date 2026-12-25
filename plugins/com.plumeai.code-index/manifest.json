@@ -1,7 +1,7 @@
 {
   "manifestVersion": 2,
   "id": "com.plumeai.code-index",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "displayName": "索引库",
   "description": "20 语言纯磁盘工作区符号索引 + 5 语言 LSP 语义导航、跨文件重命名与写后实时错误诊断",
   "category": "workspace",

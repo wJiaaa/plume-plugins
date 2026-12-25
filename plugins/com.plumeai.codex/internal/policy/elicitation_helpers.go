@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/wJiaaa/plume-plugins/pkg/enginekit"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.codex/internal/protocol"
 	"github.com/wJiaaa/plume/pkg/pluginsdk"
 )
@@ -100,12 +101,13 @@ func (r *ServerRequestRouter) handleMcpToolCallApproval(
 	return map[string]any{"action": "decline", "content": nil, "_meta": nil}
 }
 
-func parseURLElicitationDecision(res pluginsdk.AskHumanResult) string {
+func parseURLElicitationDecision(req pluginsdk.AskHumanRequest, res pluginsdk.AskHumanResult) string {
 	// URL 模式下超时、关闭或取消卡片必须返回 cancel，避免 Codex 浏览器插件将 decline 存为全线程站点拉黑。
-	if res.Expired || res.Declined || !res.Answered {
+	parsed := enginekit.ParseSingleAskHumanResult(req, res)
+	if parsed.Expired || parsed.Dismissed || parsed.Skipped || !parsed.Answered {
 		return "cancel"
 	}
-	ans := strings.ToLower(strings.TrimSpace(res.Answer))
+	ans := strings.ToLower(parsed.First)
 	switch ans {
 	case "", "取消", "取消（仅本次）", "cancel":
 		return "cancel"

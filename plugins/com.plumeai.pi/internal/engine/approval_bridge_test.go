@@ -99,7 +99,7 @@ func TestBuildBridgeApproveRequestMappingAndFailClosedPaths(t *testing.T) {
 func TestGenericHumanInputExpiredReturnsCancelled(t *testing.T) {
 	run := &fakeTurnRun{
 		stores:         map[string]*memKV{},
-		askHumanResult: &pluginsdk.AskHumanResult{Expired: true},
+		askHumanResult: &pluginsdk.AskHumanResult{Outcome: pluginsdk.AskHumanOutcomeExpired},
 	}
 	router := NewExtensionUIRouter(ExtensionUIRouterOptions{
 		Run: run,

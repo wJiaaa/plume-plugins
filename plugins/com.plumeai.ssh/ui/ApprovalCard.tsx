@@ -33,7 +33,8 @@ export default function ApprovalCard() {
   const requestId = String(ctx.requestId || "")
   const payload = (ctx.payload || {}) as Record<string, any>
   const meta = (payload.meta || {}) as ApprovalMeta
-  const initialCmd = String(meta.proposedCommand || payload.question || "")
+  const questions = Array.isArray(payload.questions) ? payload.questions : []
+  const initialCmd = String(meta.proposedCommand || questions[0]?.question || "")
   const fingerprint = String(meta.fingerprint || "")
 
   const [command, setCommand] = createSignal(initialCmd)
@@ -69,7 +70,10 @@ export default function ApprovalCard() {
     setBusy(true)
     setErrMsg("")
     try {
-      await PlumeHost.resolveRequest(requestId, "answer", { answer: finalCmd })
+      await PlumeHost.resolveRequest(requestId, "answer", {
+        outcome: "answered",
+        answers: [{ questionId: "q1", customText: finalCmd }],
+      })
     } catch (e: any) {
       setErrMsg(String(e?.message ?? e))
       setBusy(false)
@@ -81,7 +85,9 @@ export default function ApprovalCard() {
     setBusy(true)
     setErrMsg("")
     try {
-      await PlumeHost.resolveRequest(requestId, "decline", { declined: true })
+      await PlumeHost.resolveRequest(requestId, "decline", {
+        outcome: "dismissed",
+      })
     } catch (e: any) {
       setErrMsg(String(e?.message ?? e))
       setBusy(false)

@@ -17,7 +17,7 @@ const (
 	// PluginID 为官方市场 SSH 插件标识。
 	PluginID = "com.plumeai.ssh"
 	// PluginVersion 与 manifest.json 严格一致。
-	PluginVersion = "0.1.4"
+	PluginVersion = "0.1.5"
 	// RailPageID 为独立管理页槽位 ID。
 	RailPageID = "ssh"
 	// SidebarSlotID 为独立页侧栏槽位 ID。

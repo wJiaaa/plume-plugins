@@ -7,8 +7,8 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/wJiaaa/plume-plugins/pkg/enginekit"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.codex/internal/protocol"
-	"github.com/wJiaaa/plume/pkg/pluginsdk"
 )
 
 func (r *ServerRequestRouter) handleToolRequestUserInput(ctx context.Context, params map[string]any, rc ServerRequestContext) map[string]any {
@@ -82,27 +82,21 @@ func (r *ServerRequestRouter) handleToolRequestUserInput(ctx context.Context, pa
 			lines = append(lines, "注意：此项为敏感信息，请勿外泄或粘贴到公开位置。")
 		}
 
-		res, err := rc.Actor.AskHuman(ctx, pluginsdk.AskHumanRequest{
+		askReq := enginekit.BuildSingleAskHumanRequest(enginekit.SingleAskHumanSpec{
+			Header:           header,
 			Question:         strings.Join(lines, "\n"),
 			Options:          optLabels,
 			AllowCustomInput: len(optLabels) == 0 || isOther,
-			Multiline:        len(optLabels) == 0 && !isSecret,
 		})
+		res, err := rc.Actor.AskHuman(ctx, askReq)
 		if err != nil || ctx.Err() != nil {
 			return empty
 		}
-		if res.Declined || res.Skipped || !res.Answered {
+		parsed := enginekit.ParseSingleAskHumanResult(askReq, res)
+		if parsed.Dismissed || parsed.Skipped || parsed.Expired || !parsed.Answered {
 			answers[id] = map[string]any{"answers": []string{}}
-		} else if len(res.Answers) > 0 {
-			cleaned := make([]string, 0, len(res.Answers))
-			for _, a := range res.Answers {
-				if a != "" {
-					cleaned = append(cleaned, a)
-				}
-			}
-			answers[id] = map[string]any{"answers": cleaned}
-		} else if res.Answer != "" {
-			answers[id] = map[string]any{"answers": []string{res.Answer}}
+		} else if len(parsed.Values) > 0 {
+			answers[id] = map[string]any{"answers": parsed.Values}
 		} else {
 			answers[id] = map[string]any{"answers": []string{}}
 		}
@@ -219,20 +213,20 @@ func (r *ServerRequestRouter) handleMcpURLElicitation(ctx context.Context, serve
 	}
 	lines = append(lines, "请在浏览器完成授权后选择结果。（注：「取消」仅跳过本次不保存记录；「永久拒绝」会被 Codex 记为当前线程拒绝该站点）")
 
-	askReq := pluginsdk.AskHumanRequest{
-		Question:  strings.Join(lines, "\n"),
-		Options:   []string{"已完成授权", "取消（仅本次）", "永久拒绝该站点"},
-		Multiline: false,
+	spec := enginekit.SingleAskHumanSpec{
+		Question: strings.Join(lines, "\n"),
+		Options:  []string{"已完成授权", "取消（仅本次）", "永久拒绝该站点"},
 	}
 	if isSafeHTTPSURL(urlStr) {
-		askReq.ActionURL = urlStr
-		askReq.ActionLabel = "打开授权链接"
+		spec.ActionURL = urlStr
+		spec.ActionLabel = "打开授权链接"
 	}
+	askReq := enginekit.BuildSingleAskHumanRequest(spec)
 	res, err := rc.Actor.AskHuman(ctx, askReq)
 	if err != nil || ctx.Err() != nil {
 		return cancelResp
 	}
-	return map[string]any{"action": parseURLElicitationDecision(res), "content": nil, "_meta": nil}
+	return map[string]any{"action": parseURLElicitationDecision(askReq, res), "content": nil, "_meta": nil}
 }
 
 func promptFormField(
@@ -278,32 +272,30 @@ func promptFormField(
 		lines = append(lines, fmt.Sprintf("默认值：%v", defVal))
 	}
 
-	res, err := rc.Actor.AskHuman(ctx, pluginsdk.AskHumanRequest{
+	askReq := enginekit.BuildSingleAskHumanRequest(enginekit.SingleAskHumanSpec{
 		Question:         strings.Join(lines, "\n"),
 		Options:          options,
 		AllowCustomInput: len(options) == 0,
 		AllowSkip:        !isReq,
-		Multiline:        false,
 	})
-	if err != nil || ctx.Err() != nil || res.Expired {
+	res, err := rc.Actor.AskHuman(ctx, askReq)
+	parsed := enginekit.ParseSingleAskHumanResult(askReq, res)
+	if err != nil || ctx.Err() != nil || parsed.Expired {
 		return nil, false, "cancel", false
 	}
-	if res.Declined {
+	if parsed.Dismissed {
 		return nil, false, "decline", false
 	}
-	if res.Skipped {
+	if parsed.Skipped {
 		if !isReq {
 			return nil, true, "", true
 		}
 		return nil, false, "cancel", false
 	}
-	if !res.Answered {
+	if !parsed.Answered {
 		return nil, false, "cancel", false
 	}
-	rawAns := res.Answer
-	if rawAns == "" && len(res.Answers) > 0 {
-		rawAns = res.Answers[0]
-	}
+	rawAns := parsed.First
 	if len(allowedOpts) > 0 {
 		if strings.TrimSpace(rawAns) == "" {
 			if hasDef && defVal != nil {

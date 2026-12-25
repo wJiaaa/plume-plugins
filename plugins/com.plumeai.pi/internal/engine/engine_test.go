@@ -190,11 +190,10 @@ func TestEndToEndDiscoveryTurnSteerCompactRevertFork(t *testing.T) {
 	var steerResp pluginapi.EngineTurnSteerResponse
 	for time.Now().Before(deadline) {
 		steerResp = coord.SteerTurn(context.Background(), pluginapi.EngineTurnSteerRequest{
-			TurnID:         "t-2",
-			SessionID:      "sess-1",
-			EngineID:       EngineID,
-			Text:           "focus on tests",
-			PermissionMode: "auto",
+			TurnID:    "t-2",
+			SessionID: "sess-1",
+			EngineID:  EngineID,
+			Text:      "focus on tests",
 		})
 		if steerResp.Accepted {
 			break

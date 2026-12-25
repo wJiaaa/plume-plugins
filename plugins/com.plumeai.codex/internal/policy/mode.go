@@ -41,7 +41,7 @@ type TurnPolicy struct {
 	TurnSandboxPolicy    map[string]any
 	CollaborationMode    map[string]any
 	ApprovalsReviewer    string
-	EffectiveMode        string // "read_only" | "ask" | "auto" | "full"
+	EffectiveMode        string // "read_only" | "ask" | "auto" | "bypass"
 }
 
 // ResolveTurnPolicy 将 Plume 权限档位映射为 Codex 原生沙箱与审批策略。
@@ -94,8 +94,8 @@ func ResolveTurnPolicy(in TurnPolicyInput) TurnPolicy {
 		}
 	}
 
-	if mode == "full" {
-		// full 档位保留 Codex 原生 dangerFullAccess 沙箱，但始终保持 on-request 审批回调，
+	if mode == "bypass" {
+		// bypass 档位保留 Codex 原生 dangerFullAccess 沙箱，但始终保持 on-request 审批回调，
 		// 确保高危与凭据红线操作仍经 Plume 宿主统一裁决而不静默绕过。
 		return TurnPolicy{
 			ThreadApprovalPolicy: "on-request",
@@ -104,7 +104,7 @@ func ResolveTurnPolicy(in TurnPolicyInput) TurnPolicy {
 			TurnSandboxPolicy:    map[string]any{"type": "dangerFullAccess"},
 			CollaborationMode:    defaultCollab,
 			ApprovalsReviewer:    DefaultApprovalsReviewer,
-			EffectiveMode:        "full",
+			EffectiveMode:        "bypass",
 		}
 	}
 

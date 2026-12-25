@@ -1,7 +1,7 @@
 {
   "manifestVersion": 2,
   "id": "com.plumeai.hooks",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "displayName": "钩子",
   "description": "在会话与工具调用的 9 个生命周期节点执行自定义命令；项目级钩子按内容指纹逐条审核后才会生效。",
   "category": "workflow",

@@ -200,8 +200,14 @@ func (r *fakeTurnRun) Emit(_ context.Context, ev pluginapi.EngineTurnEvent) erro
 func (r *fakeTurnRun) Approve(context.Context, pluginsdk.ApproveRequest) (pluginsdk.ApproveResult, error) {
 	return pluginsdk.ApproveResult{Decision: pluginsdk.ApproveDecisionAllowOnce}, nil
 }
-func (r *fakeTurnRun) AskHuman(context.Context, pluginsdk.AskHumanRequest) (pluginsdk.AskHumanResult, error) {
-	return pluginsdk.AskHumanResult{Answered: true, Answer: "ok"}, nil
+func (r *fakeTurnRun) AskHuman(_ context.Context, req pluginsdk.AskHumanRequest) (pluginsdk.AskHumanResult, error) {
+	if err := pluginapi.ValidateAskHumanRequest(req); err != nil {
+		return pluginsdk.AskHumanResult{}, err
+	}
+	return pluginsdk.AskHumanResult{
+		Outcome: pluginsdk.AskHumanOutcomeAnswered,
+		Answers: []pluginsdk.AskHumanAnswer{{QuestionID: "q1", CustomText: "ok"}},
+	}, nil
 }
 func (r *fakeTurnRun) SessionStore() KVStore { return r.store }
 

@@ -1,4 +1,4 @@
-github.com/wJiaaa/plume/pkg v0.0.0-20261224132310-2cdbf79c5c86 h1:U43j4yuheIVAVCxM5SRuYu6cnXuOGx7AJ+qg+EjfBxk=
-github.com/wJiaaa/plume/pkg v0.0.0-20261224132310-2cdbf79c5c86/go.mod h1:kVW9ORq+SolKKowNpZilwFqRhS9UuBLNZSGtw4OJ8FM=
+github.com/wJiaaa/plume/pkg v0.0.0-20261225015034-ede4fd0cba85 h1:AvSoqUMSldpoCWMJPKigJbkpKWIL1hfbRYiSZ8Nogq0=
+github.com/wJiaaa/plume/pkg v0.0.0-20261225015034-ede4fd0cba85/go.mod h1:kVW9ORq+SolKKowNpZilwFqRhS9UuBLNZSGtw4OJ8FM=
 golang.org/x/sys v0.50.0 h1:dkKZEFTEKaLr1sjhs0WiKqoi8Jj5nHbS3Njmx1UoMJs=
 golang.org/x/sys v0.50.0/go.mod h1:hNLxWAXmnKAxqDtdwIYC4bM9oQPEecfsnNMuSxOs3og=

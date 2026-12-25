@@ -378,11 +378,3 @@ func (c *SessionCoordinator) markThreadPoisoned(ctx context.Context, store KVSto
 		c.logger.Warn("Failed to persist poisoned codex thread state", "threadId", threadID, "error", err.Error())
 	}
 }
-
-func normalizeSteerPermissionMode(mode string) string {
-	norm := strings.ToLower(strings.TrimSpace(mode))
-	if norm == "" {
-		return "auto"
-	}
-	return norm
-}

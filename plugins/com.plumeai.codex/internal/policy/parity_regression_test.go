@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.codex/internal/protocol"
+	"github.com/wJiaaa/plume/pkg/pluginapi"
 	"github.com/wJiaaa/plume/pkg/pluginsdk"
 )
 
@@ -19,6 +20,9 @@ func (a *parityStubActor) Approve(_ context.Context, _ pluginsdk.ApproveRequest)
 }
 
 func (a *parityStubActor) AskHuman(_ context.Context, req pluginsdk.AskHumanRequest) (pluginsdk.AskHumanResult, error) {
+	if err := pluginapi.ValidateAskHumanRequest(req); err != nil {
+		return pluginsdk.AskHumanResult{}, err
+	}
 	a.lastAsk = req
 	return a.askRes, nil
 }
@@ -26,8 +30,8 @@ func (a *parityStubActor) AskHuman(_ context.Context, req pluginsdk.AskHumanRequ
 func TestMcpURLElicitationCancelVsDeclineSemantics(t *testing.T) {
 	router := NewServerRequestRouter()
 
-	// 点卡片关闭/取消（Declined=true）必须返回 cancel，防止 Codex 浏览器插件将 decline 存为永久站点拒绝。
-	actorDeclined := &parityStubActor{askRes: pluginsdk.AskHumanResult{Answered: false, Declined: true}}
+	// 点卡片关闭/取消（Dismissed）必须返回 cancel，防止 Codex 浏览器插件将 decline 存为永久站点拒绝。
+	actorDeclined := &parityStubActor{askRes: pluginsdk.AskHumanResult{Outcome: pluginsdk.AskHumanOutcomeDismissed}}
 	res, err := router.HandleRequest(context.Background(), protocol.MethodMcpServerElicitationRequest, map[string]any{
 		"mode":       "url",
 		"serverName": "browser",
@@ -42,7 +46,10 @@ func TestMcpURLElicitationCancelVsDeclineSemantics(t *testing.T) {
 	}
 
 	// 仅显式选择「永久拒绝该站点」才返回 decline。
-	actorExplicitDeny := &parityStubActor{askRes: pluginsdk.AskHumanResult{Answered: true, Answer: "永久拒绝该站点"}}
+	actorExplicitDeny := &parityStubActor{askRes: pluginsdk.AskHumanResult{
+		Outcome: pluginsdk.AskHumanOutcomeAnswered,
+		Answers: []pluginsdk.AskHumanAnswer{{QuestionID: "q1", Selected: []int{2}}},
+	}}
 	res2, err := router.HandleRequest(context.Background(), protocol.MethodMcpServerElicitationRequest, map[string]any{
 		"mode":       "url",
 		"serverName": "browser",
@@ -57,7 +64,10 @@ func TestMcpURLElicitationCancelVsDeclineSemantics(t *testing.T) {
 	}
 
 	// 选「已完成授权」返回 accept。
-	actorAccept := &parityStubActor{askRes: pluginsdk.AskHumanResult{Answered: true, Answer: "已完成授权"}}
+	actorAccept := &parityStubActor{askRes: pluginsdk.AskHumanResult{
+		Outcome: pluginsdk.AskHumanOutcomeAnswered,
+		Answers: []pluginsdk.AskHumanAnswer{{QuestionID: "q1", Selected: []int{0}}},
+	}}
 	res3, err := router.HandleRequest(context.Background(), protocol.MethodMcpServerElicitationRequest, map[string]any{
 		"mode":       "url",
 		"serverName": "browser",

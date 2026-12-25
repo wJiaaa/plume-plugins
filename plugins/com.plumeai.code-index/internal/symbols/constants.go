@@ -10,7 +10,7 @@ const (
 	// PluginID 是本插件在官方市场与宿主清单中的唯一反向域名标识。
 	PluginID = "com.plumeai.code-index"
 	// DefaultVersion 与 manifest.json 保持一致，供 hello 握手与市场校验门禁核验。
-	DefaultVersion = "0.1.2"
+	DefaultVersion = "0.1.3"
 	// SettingsSlotID 是设置页 TSX 槽位标识。
 	SettingsSlotID = "settings"
 	// ToolName 暴露给 Agent 的只读符号检索工具名称。

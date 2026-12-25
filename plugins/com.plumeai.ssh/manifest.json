@@ -1,7 +1,7 @@
 {
   "manifestVersion": 2,
   "id": "com.plumeai.ssh",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "displayName": "SSH 运维台",
   "description": "加密 SSH 主机库、原生流式终端、SFTP 文件传输、资源监控与强制人工审批运维助手。",
   "category": "workspace",
@@ -224,8 +224,8 @@
   "uiAssets": [
     {
       "path": "ui/ApprovalCard.tsx",
-      "sha256": "c61431178e1df8d1038f18926191c5e39f39a4be802a8bdaf5406ead6073ee98",
-      "size": 5561
+      "sha256": "60c14a4f22f7b12dbe9068d09999feffa4092398f7e62dce361f916281303c24",
+      "size": 5747
     },
     {
       "path": "ui/ConnectingStage.tsx",

@@ -313,14 +313,6 @@ func (c *SessionCoordinator) SteerTurn(ctx context.Context, req pluginapi.Engine
 		entry.mu.Unlock()
 		return pluginapi.EngineTurnSteerResponse{Accepted: false, Message: "active codex turn is being cancelled"}
 	}
-	if strings.TrimSpace(req.PermissionMode) != "" && normalizeSteerPermissionMode(req.PermissionMode) != normalizeSteerPermissionMode(entry.permissionMode) {
-		entry.mu.Unlock()
-		return pluginapi.EngineTurnSteerResponse{Accepted: false, Message: "permission mode changed; cannot steer active turn"}
-	}
-	if req.ReadOnly != nil && *req.ReadOnly != entry.readOnly {
-		entry.mu.Unlock()
-		return pluginapi.EngineTurnSteerResponse{Accepted: false, Message: "read-only mode changed; cannot steer active turn"}
-	}
 	expectedID := entry.codexTurnID
 	codexVer := entry.codexVersion
 	readyCh := entry.readyCh

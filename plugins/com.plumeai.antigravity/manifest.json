@@ -1,7 +1,7 @@
 {
   "manifestVersion": 2,
   "id": "com.plumeai.antigravity",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "displayName": "Antigravity (ACP)",
   "description": "Trusted direct-execution ACP v2 engine plugin for Antigravity CLI (agy) with native tools, Plan/Auto modes, steer, fork, subagents, SSE stall recovery, and quota telemetry.",
   "api": {

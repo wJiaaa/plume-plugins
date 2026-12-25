@@ -315,22 +315,30 @@ func (s *Service) handleRunTool(ctx context.Context, run pluginsdk.ToolRun) (plu
 	defer s.trackPendingApproval(context.Background(), target, notifID, snap.HostName, run.Call.SessionID, -1)
 
 	cb := copyForLocale(s.currentLocale(target))
-	reqPayload, err := json.Marshal(map[string]any{
-		"kind":             "question",
-		"title":            cb.approvalTitle,
-		"question":         fmt.Sprintf("%s (%s@%s): %s", snap.HostName, snap.User, snap.Addr, proposedCmd),
-		"allowCustomInput": true,
-		"meta": map[string]any{
-			"kind":            "ssh_command_approval",
-			"connectionId":    snap.ConnectionID,
-			"hostId":          snap.HostID,
-			"hostName":        snap.HostName,
-			"user":            snap.User,
-			"addr":            snap.Addr,
-			"fingerprint":     snap.Fingerprint,
-			"proposedCommand": proposedCmd,
-			"timeoutSec":      timeoutSec,
-		},
+	metaRaw, err := json.Marshal(map[string]any{
+		"kind":            "ssh_command_approval",
+		"connectionId":    snap.ConnectionID,
+		"hostId":          snap.HostID,
+		"hostName":        snap.HostName,
+		"user":            snap.User,
+		"addr":            snap.Addr,
+		"fingerprint":     snap.Fingerprint,
+		"proposedCommand": proposedCmd,
+		"timeoutSec":      timeoutSec,
+	})
+	if err != nil {
+		return pluginapi.ToolResult{Content: err.Error(), IsError: true}, nil
+	}
+	reqPayload, err := json.Marshal(pluginapi.AskHumanRequest{
+		Kind:  "question",
+		Title: cb.approvalTitle,
+		Questions: []pluginapi.AskHumanQuestion{{
+			ID:               "q1",
+			Question:         fmt.Sprintf("%s (%s@%s): %s", snap.HostName, snap.User, snap.Addr, proposedCmd),
+			Kind:             pluginapi.AskHumanKindText,
+			AllowCustomInput: true,
+		}},
+		Meta: metaRaw,
 	})
 	if err != nil {
 		return pluginapi.ToolResult{Content: err.Error(), IsError: true}, nil
@@ -339,18 +347,13 @@ func (s *Service) handleRunTool(ctx context.Context, run pluginsdk.ToolRun) (plu
 	if err != nil {
 		return pluginapi.ToolResult{Content: "ssh_run approval failed: " + err.Error(), IsError: true}, nil
 	}
-	var hResp struct {
-		Answered bool   `json:"answered"`
-		Answer   string `json:"answer"`
-		Declined bool   `json:"declined"`
-		Expired  bool   `json:"expired"`
-	}
+	var hResp pluginapi.AskHumanResult
 	if err := json.Unmarshal(res.Data, &hResp); err != nil {
 		return pluginapi.ToolResult{Content: "invalid approval response", IsError: true}, nil
 	}
-	if !hResp.Answered || hResp.Declined || hResp.Expired {
+	if hResp.Outcome != pluginapi.AskHumanOutcomeAnswered {
 		reason := "denied by operator"
-		if hResp.Expired {
+		if hResp.Outcome == pluginapi.AskHumanOutcomeExpired {
 			reason = "approval expired"
 		}
 		return formatRunToolResult(sshRunOutput{
@@ -358,7 +361,10 @@ func (s *Service) handleRunTool(ctx context.Context, run pluginsdk.ToolRun) (plu
 			User: snap.User, Addr: snap.Addr, ProposedCommand: proposedCmd, Denied: true, DenyReason: reason,
 		}), nil
 	}
-	executedCmd := strings.TrimSpace(hResp.Answer)
+	executedCmd := ""
+	if len(hResp.Answers) > 0 {
+		executedCmd = strings.TrimSpace(hResp.Answers[0].CustomText)
+	}
 	if executedCmd == "" {
 		executedCmd = proposedCmd
 	}

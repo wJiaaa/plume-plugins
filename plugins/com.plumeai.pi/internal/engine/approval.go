@@ -293,25 +293,28 @@ func (r *ExtensionUIRouter) handleGenericHumanInput(ctx context.Context, req pro
 	if question == "" {
 		question = strings.TrimSpace(req.Message)
 	}
-	ask := pluginsdk.AskHumanRequest{
+	spec := enginekit.SingleAskHumanSpec{
 		Question:    question,
 		Placeholder: strings.TrimSpace(req.Placeholder),
-		Multiline:   req.Method == protocol.UIMethodEditor,
 	}
 	if req.Method == protocol.UIMethodSelect && len(req.Options) > 0 {
-		ask.Options = append([]string(nil), req.Options...)
+		spec.Options = append([]string(nil), req.Options...)
+	} else {
+		spec.AllowCustomInput = true
 	}
 	if req.Method == protocol.UIMethodEditor && req.Prefill != "" {
-		ask.Placeholder = req.Prefill
+		spec.Placeholder = req.Prefill
 	}
+	ask := enginekit.BuildSingleAskHumanRequest(spec)
 	res, err := r.run.AskHuman(ctx, ask)
-	if err != nil || res.Declined || res.Skipped || res.Expired {
+	parsed := enginekit.ParseSingleAskHumanResult(ask, res)
+	if err != nil || !parsed.Answered || parsed.Dismissed || parsed.Skipped || parsed.Expired {
 		return protocol.NewCancelUIResponse(req.ID)
 	}
-	if req.Method == protocol.UIMethodSelect && strings.TrimSpace(res.Answer) == "" {
+	if req.Method == protocol.UIMethodSelect && parsed.First == "" {
 		return protocol.NewCancelUIResponse(req.ID)
 	}
-	return protocol.NewValueUIResponse(req.ID, res.Answer)
+	return protocol.NewValueUIResponse(req.ID, parsed.First)
 }
 
 func extractCandidatePaths(input map[string]any) ([]string, bool) {

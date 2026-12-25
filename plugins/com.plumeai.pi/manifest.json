@@ -1,7 +1,7 @@
 {
   "manifestVersion": 2,
   "id": "com.plumeai.pi",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "displayName": "Pi Coding Agent",
   "description": "使用本机 Pi Coding Agent 原生 RPC 协议与内置桥接扩展执行多供应商编码任务的外部引擎插件",
   "api": {

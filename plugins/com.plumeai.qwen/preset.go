@@ -15,12 +15,11 @@ import (
 	"github.com/wJiaaa/plume-plugins/pkg/acpruntime"
 	"github.com/wJiaaa/plume-plugins/pkg/enginekit"
 	"github.com/wJiaaa/plume/pkg/pluginapi"
-	"github.com/wJiaaa/plume/pkg/pluginsdk"
 )
 
 const (
 	PluginID                 = "com.plumeai.qwen"
-	PluginVersion            = "0.1.5"
+	PluginVersion            = "0.1.6"
 	EngineID                 = "qwen"
 	SettingsSlotID           = "qwen-settings"
 	QwenListModelsMinVersion = "1.0.0"
@@ -151,33 +150,19 @@ func HandleQwenUserQuestion(
 
 	answers := make(map[string]any, len(questions))
 	for _, q := range questions {
-		askReq := pluginsdk.AskHumanRequest{
+		askReq := enginekit.BuildSingleAskHumanRequest(enginekit.SingleAskHumanSpec{
 			Question:         q.Prompt,
 			Options:          q.Options,
+			MultiSelect:      q.MultiSelect,
 			AllowCustomInput: true,
 			AllowSkip:        false,
-		}
-		if q.MultiSelect && len(q.Options) > 0 {
-			askReq.SelectionMode = "multi"
-		}
+		})
 		res, err := actor.AskHuman(ctx, askReq)
-		if err != nil || !res.Answered || res.Declined || res.Skipped || res.Expired {
+		parsed := enginekit.ParseSingleAskHumanResult(askReq, res)
+		if err != nil || !parsed.Answered || parsed.Dismissed || parsed.Skipped || parsed.Expired {
 			return acpkit.PermissionOutcome{Outcome: "cancelled"}, true
 		}
-		var val string
-		if len(res.Answers) > 0 {
-			cleaned := make([]string, 0, len(res.Answers))
-			for _, a := range res.Answers {
-				if t := strings.TrimSpace(a); t != "" {
-					cleaned = append(cleaned, t)
-				}
-			}
-			val = strings.Join(cleaned, ", ")
-		}
-		if val == "" {
-			val = strings.TrimSpace(res.Answer)
-		}
-		if val != "" {
+		if val := strings.Join(parsed.Values, ", "); val != "" {
 			answers[q.Key] = val
 		}
 	}

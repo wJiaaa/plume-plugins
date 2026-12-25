@@ -1,7 +1,7 @@
 {
   "manifestVersion": 2,
   "id": "com.plumeai.gallery",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "displayName": "画廊",
   "description": "浏览全站生成的图片、批注图与截屏，支持按日排版、多词搜索、衍生谱系树、全屏缩放灯箱与原地批注改图。",
   "category": "workspace",

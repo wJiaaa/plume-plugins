@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.codex/internal/protocol"
+	"github.com/wJiaaa/plume/pkg/pluginapi"
 	"github.com/wJiaaa/plume/pkg/pluginsdk"
 )
 
@@ -24,6 +25,9 @@ func (s stubActor) Approve(ctx context.Context, req pluginsdk.ApproveRequest) (p
 }
 
 func (s stubActor) AskHuman(ctx context.Context, req pluginsdk.AskHumanRequest) (pluginsdk.AskHumanResult, error) {
+	if err := pluginapi.ValidateAskHumanRequest(req); err != nil {
+		return pluginsdk.AskHumanResult{}, err
+	}
 	if s.askHumanFn != nil {
 		return s.askHumanFn(ctx, req)
 	}
@@ -50,18 +54,18 @@ func TestResolveTurnPolicyModes(t *testing.T) {
 		t.Fatalf("unexpected ask policy: %+v", pAsk)
 	}
 
-	// full 模式保留 dangerFullAccess 沙箱，但始终保持 on-request 审批策略（绝不下发 never 或关闭回调）。
-	pFull := ResolveTurnPolicy(TurnPolicyInput{PermissionMode: "full", Model: "gpt-5-codex"})
-	if pFull.EffectiveMode != "full" || pFull.ThreadApprovalPolicy != "on-request" || pFull.TurnApprovalPolicy != "on-request" {
-		t.Fatalf("full mode must keep on-request approval policy, got %+v", pFull)
+	// bypass 模式保留 dangerFullAccess 沙箱，但始终保持 on-request 审批策略（绝不下发 never 或关闭回调）。
+	pBypass := ResolveTurnPolicy(TurnPolicyInput{PermissionMode: "bypass", Model: "gpt-5-codex"})
+	if pBypass.EffectiveMode != "bypass" || pBypass.ThreadApprovalPolicy != "on-request" || pBypass.TurnApprovalPolicy != "on-request" {
+		t.Fatalf("bypass mode must keep on-request approval policy, got %+v", pBypass)
 	}
-	if pFull.ThreadSandbox != "danger-full-access" || pFull.TurnSandboxPolicy["type"] != "dangerFullAccess" {
-		t.Fatalf("full mode must preserve dangerFullAccess sandbox, got %+v", pFull)
+	if pBypass.ThreadSandbox != "danger-full-access" || pBypass.TurnSandboxPolicy["type"] != "dangerFullAccess" {
+		t.Fatalf("bypass mode must preserve dangerFullAccess sandbox, got %+v", pBypass)
 	}
 
-	pReadOnly := ResolveTurnPolicy(TurnPolicyInput{PermissionMode: "full", ReadOnly: true})
+	pReadOnly := ResolveTurnPolicy(TurnPolicyInput{PermissionMode: "bypass", ReadOnly: true})
 	if pReadOnly.EffectiveMode != "read_only" || pReadOnly.ThreadSandbox != "read-only" {
-		t.Fatalf("ReadOnly=true must override full mode to read_only/read-only: %+v", pReadOnly)
+		t.Fatalf("ReadOnly=true must override bypass mode to read_only/read-only: %+v", pReadOnly)
 	}
 }
 
@@ -145,10 +149,16 @@ func TestServerRequestRouterUserInputAndMcpForm(t *testing.T) {
 	router := NewServerRequestRouter()
 	actor := stubActor{
 		askHumanFn: func(_ context.Context, req pluginsdk.AskHumanRequest) (pluginsdk.AskHumanResult, error) {
-			if strings.Contains(req.Question, "count") {
-				return pluginsdk.AskHumanResult{Answered: true, Answer: "5"}, nil
+			if len(req.Questions) > 0 && strings.Contains(req.Questions[0].Question, "count") {
+				return pluginsdk.AskHumanResult{
+					Outcome: pluginsdk.AskHumanOutcomeAnswered,
+					Answers: []pluginsdk.AskHumanAnswer{{QuestionID: "q1", CustomText: "5"}},
+				}, nil
 			}
-			return pluginsdk.AskHumanResult{Answered: true, Answer: "yes"}, nil
+			return pluginsdk.AskHumanResult{
+				Outcome: pluginsdk.AskHumanOutcomeAnswered,
+				Answers: []pluginsdk.AskHumanAnswer{{QuestionID: "q1", Selected: []int{0}}},
+			}, nil
 		},
 	}
 
@@ -196,24 +206,24 @@ func TestServerRequestRouterAlwaysForwardsToHostInFullModeAndMCP(t *testing.T) {
 		},
 	}
 
-	// 1. 即使在 full 模式或 plume MCP 服务下，插件也不得本地跳过审批，全部转发给 Plume 宿主统一裁决。
+	// 1. 即使在 bypass 模式或 plume MCP 服务下，插件也不得本地跳过审批，全部转发给 Plume 宿主统一裁决。
 	resCmd, err := router.HandleRequest(context.Background(), protocol.MethodCommandExecutionRequestApproval, map[string]any{
 		"command": "go test ./...",
-	}, protocol.IntRPCID(21), ServerRequestContext{Actor: actor, PermissionMode: "full", CWD: "/repo"})
+	}, protocol.IntRPCID(21), ServerRequestContext{Actor: actor, PermissionMode: "bypass", CWD: "/repo"})
 	if err != nil || resCmd.(map[string]any)["decision"] != "accept" {
 		t.Fatalf("expected host-approved command accept, got res=%+v err=%v", resCmd, err)
 	}
 
 	resFile, err := router.HandleRequest(context.Background(), protocol.MethodFileChangeRequestApproval, map[string]any{
 		"grantRoot": "/repo/internal",
-	}, protocol.IntRPCID(22), ServerRequestContext{Actor: actor, PermissionMode: "full", CWD: "/repo"})
+	}, protocol.IntRPCID(22), ServerRequestContext{Actor: actor, PermissionMode: "bypass", CWD: "/repo"})
 	if err != nil || resFile.(map[string]any)["decision"] != "accept" {
 		t.Fatalf("expected host-approved file change accept, got res=%+v err=%v", resFile, err)
 	}
 
 	resPerm, err := router.HandleRequest(context.Background(), protocol.MethodPermissionsRequestApproval, map[string]any{
 		"permissions": map[string]any{"fileSystem": map[string]any{"read": []any{"~/.codex/auth.json"}}},
-	}, protocol.IntRPCID(23), ServerRequestContext{Actor: actor, PermissionMode: "full", CWD: "/repo"})
+	}, protocol.IntRPCID(23), ServerRequestContext{Actor: actor, PermissionMode: "bypass", CWD: "/repo"})
 	if err != nil || resPerm.(map[string]any)["scope"] != "turn" {
 		t.Fatalf("expected host-approved permissions with turn scope, got res=%+v err=%v", resPerm, err)
 	}
@@ -224,7 +234,7 @@ func TestServerRequestRouterAlwaysForwardsToHostInFullModeAndMCP(t *testing.T) {
 		"message":         `Allow the plume MCP server to run tool "skill"?`,
 		"requestedSchema": map[string]any{"type": "object", "properties": map[string]any{}},
 		"_meta":           map[string]any{"codex_approval_kind": "mcp_tool_call", "tool_name": "skill"},
-	}, protocol.IntRPCID(24), ServerRequestContext{Actor: actor, PermissionMode: "full", CWD: "/repo"})
+	}, protocol.IntRPCID(24), ServerRequestContext{Actor: actor, PermissionMode: "bypass", CWD: "/repo"})
 	if err != nil || resMCP.(map[string]any)["action"] != "accept" || resMCP.(map[string]any)["_meta"] != nil {
 		t.Fatalf("expected host-approved mcp_tool_call with nil _meta, got res=%+v err=%v", resMCP, err)
 	}
@@ -257,7 +267,7 @@ func TestServerRequestRouterAlwaysForwardsToHostInFullModeAndMCP(t *testing.T) {
 		"itemId":   "fc-trunc",
 	}, protocol.IntRPCID(25), ServerRequestContext{
 		Actor:             actor,
-		PermissionMode:    "full",
+		PermissionMode:    "bypass",
 		CWD:               "/repo",
 		LookupFileChanges: cache.LookupWithThread,
 	})

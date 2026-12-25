@@ -16,7 +16,7 @@ import (
 
 const (
 	PluginID       = "com.plumeai.antigravity"
-	PluginVersion  = "0.1.5"
+	PluginVersion  = "0.1.6"
 	EngineID       = antigravity.EngineID
 	SettingsSlotID = "antigravity-settings"
 )
@@ -134,13 +134,15 @@ func handleVerificationRecovery(
 	if actionURL == "" {
 		actionURL = antigravity.GoogleVerificationHelpURL
 	}
-	ans, askErr := run.AskHuman(interactCtx, pluginsdk.AskHumanRequest{
+	askReq := enginekit.BuildSingleAskHumanRequest(enginekit.SingleAskHumanSpec{
 		Question:    msgVerificationPrompt,
 		Options:     []string{msgVerificationContinueOpt, msgVerificationCancelOpt},
 		ActionURL:   actionURL,
 		ActionLabel: msgVerificationActionLabel,
 	})
-	if askErr != nil || !ans.Answered || ans.Declined || ans.Skipped || strings.Contains(ans.Answer, msgVerificationCancelOpt) {
+	ans, askErr := run.AskHuman(interactCtx, askReq)
+	parsed := enginekit.ParseSingleAskHumanResult(askReq, ans)
+	if askErr != nil || !parsed.Answered || parsed.Dismissed || parsed.Skipped || parsed.Expired || strings.Contains(parsed.First, msgVerificationCancelOpt) {
 		return origRes, context.Canceled
 	}
 	return conn.RunPromptTurn(promptCtx, nativeSessionID, []acpkit.ContentBlock{

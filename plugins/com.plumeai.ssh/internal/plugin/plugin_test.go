@@ -211,15 +211,22 @@ func TestPluginIsolationEditableApprovalAndTerminalStream(t *testing.T) {
 			if req.Action != "ask" {
 				t.Errorf("expected CapHumanRequest action=ask, got %q", req.Action)
 			}
-			var p map[string]any
-			_ = json.Unmarshal(req.Payload, &p)
-			mu.Lock()
-			if m, ok := p["meta"].(map[string]any); ok {
-				lastHumanMeta = m
+			decoded, err := pluginapi.DecodeAskHumanRequest(req.Payload)
+			if err != nil {
+				t.Errorf("ssh_run human.request payload failed strict decode: %v", err)
 			}
+			var m map[string]any
+			if len(decoded.Meta) > 0 {
+				_ = json.Unmarshal(decoded.Meta, &m)
+			}
+			mu.Lock()
+			lastHumanMeta = m
 			mu.Unlock()
 			// 模拟用户在 ApprovalCard 编辑最终执行命令。
-			b, _ := json.Marshal(map[string]any{"answered": true, "answer": "uname -a"})
+			b, _ := json.Marshal(pluginapi.AskHumanResult{
+				Outcome: pluginapi.AskHumanOutcomeAnswered,
+				Answers: []pluginapi.AskHumanAnswer{{QuestionID: "q1", CustomText: "uname -a"}},
+			})
 			return pluginapi.CapabilityResult{Data: b}, nil
 		}),
 	)

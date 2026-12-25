@@ -481,12 +481,18 @@ func (r *fakeTurnRun) Approve(_ context.Context, req pluginsdk.ApproveRequest) (
 	}
 	return pluginsdk.ApproveResult{Decision: dec}, nil
 }
-func (r *fakeTurnRun) AskHuman(_ context.Context, _ pluginsdk.AskHumanRequest) (pluginsdk.AskHumanResult, error) {
+func (r *fakeTurnRun) AskHuman(_ context.Context, req pluginsdk.AskHumanRequest) (pluginsdk.AskHumanResult, error) {
+	if err := pluginapi.ValidateAskHumanRequest(req); err != nil {
+		return pluginsdk.AskHumanResult{}, err
+	}
 	r.mu.Lock()
 	res := r.askHumanResult
 	r.mu.Unlock()
 	if res == nil {
-		return pluginsdk.AskHumanResult{Answer: "ok"}, nil
+		return pluginsdk.AskHumanResult{
+			Outcome: pluginsdk.AskHumanOutcomeAnswered,
+			Answers: []pluginsdk.AskHumanAnswer{{QuestionID: "q1", CustomText: "ok"}},
+		}, nil
 	}
 	return *res, nil
 }

@@ -1,7 +1,7 @@
 {
   "manifestVersion": 2,
   "id": "com.plumeai.opencode",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "displayName": "OpenCode (ACP)",
   "description": "Trusted direct-execution ACP v2 engine plugin for OpenCode CLI with Build/Plan modes, child session updates, fork, and @path file mentions.",
   "api": {

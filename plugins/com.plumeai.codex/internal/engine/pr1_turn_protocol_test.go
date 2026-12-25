@@ -331,7 +331,7 @@ func TestFullModeTurnStartAlwaysUsesOnRequestAndNeverFallsBackToNever(t *testing
 	res := coord.RunTurn(context.Background(), &fakeTurnRun{
 		req: pluginapi.EngineTurnRequest{
 			TurnID: "t-full", SessionID: "s-full", EngineID: "codex", ModelID: "gpt-5-codex",
-			PermissionMode: "full", Text: "run", CWD: "/repo",
+			PermissionMode: "bypass", Text: "run", CWD: "/repo",
 		},
 		store: newMemKV(),
 	})

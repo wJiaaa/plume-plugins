@@ -489,14 +489,6 @@ func (c *SessionCoordinator) SteerTurn(ctx context.Context, req pluginapi.Engine
 		entry.mu.Unlock()
 		return pluginapi.EngineTurnSteerResponse{Accepted: false, Message: "active pi turn is not streaming"}
 	}
-	if strings.TrimSpace(req.PermissionMode) != "" && !strings.EqualFold(strings.TrimSpace(req.PermissionMode), strings.TrimSpace(entry.permissionMode)) {
-		entry.mu.Unlock()
-		return pluginapi.EngineTurnSteerResponse{Accepted: false, Message: "permission mode changed; cannot steer active turn"}
-	}
-	if req.ReadOnly != nil && *req.ReadOnly != entry.readOnly {
-		entry.mu.Unlock()
-		return pluginapi.EngineTurnSteerResponse{Accepted: false, Message: "read-only mode changed; cannot steer active turn"}
-	}
 	client := entry.client
 	entry.mu.Unlock()
 

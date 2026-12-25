@@ -3,6 +3,6 @@ module github.com/wJiaaa/plume-plugins/plugins/com.plumeai.gemini
 go 1.22.0
 
 require (
-	github.com/wJiaaa/plume-plugins/pkg v0.0.0-20261222093615-b6f906a7d110
-	github.com/wJiaaa/plume/pkg v0.0.0-20261224132310-2cdbf79c5c86
+	github.com/wJiaaa/plume-plugins/pkg v0.0.0-20261225024448-53a35833bda2
+	github.com/wJiaaa/plume/pkg v0.0.0-20261225015034-ede4fd0cba85
 )

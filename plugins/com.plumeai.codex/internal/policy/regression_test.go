@@ -88,20 +88,23 @@ func TestRequestUserInputCustomInputAndStructuredAnswers(t *testing.T) {
 	actor := stubActor{
 		askHumanFn: func(_ context.Context, req pluginsdk.AskHumanRequest) (pluginsdk.AskHumanResult, error) {
 			reqs = append(reqs, req)
-			return pluginsdk.AskHumanResult{Answered: true, Answers: []string{"opt-a", "custom-b"}}, nil
+			return pluginsdk.AskHumanResult{
+				Outcome: pluginsdk.AskHumanOutcomeAnswered,
+				Answers: []pluginsdk.AskHumanAnswer{{QuestionID: "q1", Selected: []int{0}, CustomText: "custom-b"}},
+			}, nil
 		},
 	}
 
 	res, err := router.HandleRequest(context.Background(), protocol.MethodToolRequestUserInput, map[string]any{
 		"questions": []any{
-			map[string]any{"id": "q1", "question": "Pick one", "options": []any{"a", "b"}, "isOther": true},
+			map[string]any{"id": "q1", "question": "Pick one", "options": []any{"opt-a", "opt-b"}, "isOther": true},
 			map[string]any{"id": "q2", "question": "Free text"},
 		},
 	}, protocol.IntRPCID(10), ServerRequestContext{Actor: actor})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(reqs) != 2 || !reqs[0].AllowCustomInput || !reqs[1].AllowCustomInput {
+	if len(reqs) != 2 || len(reqs[0].Questions) != 1 || len(reqs[1].Questions) != 1 || !reqs[0].Questions[0].AllowCustomInput || !reqs[1].Questions[0].AllowCustomInput {
 		t.Fatalf("expected AllowCustomInput=true for isOther and free-text questions: %+v", reqs)
 	}
 	q1Ans := res.(map[string]any)["answers"].(map[string]any)["q1"].(map[string]any)["answers"].([]string)
@@ -118,7 +121,10 @@ func TestMcpURLActionButtonAndFormValidation(t *testing.T) {
 	urlActor := stubActor{
 		askHumanFn: func(_ context.Context, req pluginsdk.AskHumanRequest) (pluginsdk.AskHumanResult, error) {
 			urlReqs = append(urlReqs, req)
-			return pluginsdk.AskHumanResult{Answered: true, Answer: "已完成授权"}, nil
+			return pluginsdk.AskHumanResult{
+				Outcome: pluginsdk.AskHumanOutcomeAnswered,
+				Answers: []pluginsdk.AskHumanAnswer{{QuestionID: "q1", Selected: []int{0}}},
+			}, nil
 		},
 	}
 	_, _ = router.HandleRequest(context.Background(), protocol.MethodMcpServerElicitationRequest, map[string]any{
@@ -138,7 +144,7 @@ func TestMcpURLActionButtonAndFormValidation(t *testing.T) {
 	}
 	expiredActor := stubActor{
 		askHumanFn: func(context.Context, pluginsdk.AskHumanRequest) (pluginsdk.AskHumanResult, error) {
-			return pluginsdk.AskHumanResult{Expired: true, Declined: true}, nil
+			return pluginsdk.AskHumanResult{Outcome: pluginsdk.AskHumanOutcomeExpired}, nil
 		},
 	}
 	expForm, err := router.HandleRequest(context.Background(), protocol.MethodMcpServerElicitationRequest, map[string]any{
@@ -154,15 +160,31 @@ func TestMcpURLActionButtonAndFormValidation(t *testing.T) {
 	formActor := stubActor{
 		askHumanFn: func(_ context.Context, req pluginsdk.AskHumanRequest) (pluginsdk.AskHumanResult, error) {
 			formReqs = append(formReqs, req)
+			q := ""
+			if len(req.Questions) > 0 {
+				q = req.Questions[0].Question
+			}
 			switch {
-			case strings.Contains(req.Question, "env"):
-				return pluginsdk.AskHumanResult{Answered: true, Answer: "Production"}, nil
-			case strings.Contains(req.Question, "region"):
-				return pluginsdk.AskHumanResult{Answered: true, Answer: "US East"}, nil
-			case strings.Contains(req.Question, "retries"):
-				return pluginsdk.AskHumanResult{Answered: true, Answer: "42"}, nil
+			case strings.Contains(q, "env"):
+				return pluginsdk.AskHumanResult{
+					Outcome: pluginsdk.AskHumanOutcomeAnswered,
+					Answers: []pluginsdk.AskHumanAnswer{{QuestionID: "q1", Selected: []int{0}}},
+				}, nil
+			case strings.Contains(q, "region"):
+				return pluginsdk.AskHumanResult{
+					Outcome: pluginsdk.AskHumanOutcomeAnswered,
+					Answers: []pluginsdk.AskHumanAnswer{{QuestionID: "q1", Selected: []int{0}}},
+				}, nil
+			case strings.Contains(q, "retries"):
+				return pluginsdk.AskHumanResult{
+					Outcome: pluginsdk.AskHumanOutcomeAnswered,
+					Answers: []pluginsdk.AskHumanAnswer{{QuestionID: "q1", CustomText: "42"}},
+				}, nil
 			default:
-				return pluginsdk.AskHumanResult{Answered: true, Answer: "hello"}, nil
+				return pluginsdk.AskHumanResult{
+					Outcome: pluginsdk.AskHumanOutcomeAnswered,
+					Answers: []pluginsdk.AskHumanAnswer{{QuestionID: "q1", CustomText: "hello"}},
+				}, nil
 			}
 		},
 	}
@@ -201,7 +223,7 @@ func TestMcpURLActionButtonAndFormValidation(t *testing.T) {
 	}
 	// note 与 retries 无 enum/oneOf，须开启 AllowCustomInput=true。
 	for _, r := range formReqs {
-		if (strings.Contains(r.Question, "note") || strings.Contains(r.Question, "retries")) && !r.AllowCustomInput {
+		if len(r.Questions) > 0 && (strings.Contains(r.Questions[0].Question, "note") || strings.Contains(r.Questions[0].Question, "retries")) && !r.Questions[0].AllowCustomInput {
 			t.Fatalf("expected AllowCustomInput=true for free-text/integer field: %+v", r)
 		}
 	}
@@ -231,7 +253,10 @@ func TestMcpURLActionButtonAndFormValidation(t *testing.T) {
 	for i, tc := range badCases {
 		badActor := stubActor{
 			askHumanFn: func(context.Context, pluginsdk.AskHumanRequest) (pluginsdk.AskHumanResult, error) {
-				return pluginsdk.AskHumanResult{Answered: true, Answer: tc.ans}, nil
+				return pluginsdk.AskHumanResult{
+					Outcome: pluginsdk.AskHumanOutcomeAnswered,
+					Answers: []pluginsdk.AskHumanAnswer{{QuestionID: "q1", CustomText: tc.ans}},
+				}, nil
 			},
 		}
 		got, err := router.HandleRequest(context.Background(), protocol.MethodMcpServerElicitationRequest, map[string]any{

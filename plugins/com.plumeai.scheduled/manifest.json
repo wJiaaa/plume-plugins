@@ -1,7 +1,7 @@
 {
   "manifestVersion": 2,
   "id": "com.plumeai.scheduled",
-  "version": "0.2.4",
+  "version": "0.2.5",
   "displayName": "定时任务",
   "description": "定时自动发起新会话执行提示词，支持每日固定时刻与间隔分钟调度、启动补跑一次、失败提醒与原生 TSX 独立管理页。",
   "category": "workflow",

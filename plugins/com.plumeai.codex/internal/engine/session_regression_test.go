@@ -396,18 +396,9 @@ func TestSteerTurnGuardsAndCodexVersionPropagation(t *testing.T) {
 	}()
 	<-turnReady
 
-	// 权限档位或 ReadOnly 变化时必须拒绝 steer。
-	if r := coord.SteerTurn(context.Background(), pluginapi.EngineTurnSteerRequest{TurnID: "t-st", Text: "x", PermissionMode: "full"}); r.Accepted {
-		t.Fatalf("expected steer rejected when PermissionMode changed, got %+v", r)
-	}
-	roTrue := true
-	if r := coord.SteerTurn(context.Background(), pluginapi.EngineTurnSteerRequest{TurnID: "t-st", Text: "x", ReadOnly: &roTrue}); r.Accepted {
-		t.Fatalf("expected steer rejected when ReadOnly changed, got %+v", r)
-	}
-
-	// 同权限模式 steer 成功并透传 codexVersion="0.174.0"。
-	if r := coord.SteerTurn(context.Background(), pluginapi.EngineTurnSteerRequest{TurnID: "t-st", Text: "follow up", PermissionMode: "auto"}); !r.Accepted {
-		t.Fatalf("expected steer accepted with matching mode, got %+v", r)
+	// steer 成功并透传 codexVersion="0.174.0"。
+	if r := coord.SteerTurn(context.Background(), pluginapi.EngineTurnSteerRequest{TurnID: "t-st", Text: "follow up"}); !r.Accepted {
+		t.Fatalf("expected steer accepted, got %+v", r)
 	}
 	verMu.Lock()
 	gotVer := capturedVer
