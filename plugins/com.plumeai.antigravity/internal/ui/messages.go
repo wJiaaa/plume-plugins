@@ -13,7 +13,6 @@ type quotaMessages struct {
 	currentQuota           string
 	quotaWindowFallback    string
 	modelGroupFallback     string
-	remainingFmt           string
 	kpiRemainingGroupFmt   string
 	kpiRemainingFmt        string
 	groupModelsSuffix      string
@@ -36,7 +35,6 @@ var zhHansQuotaMessages = quotaMessages{
 	currentQuota:           "当前配额",
 	quotaWindowFallback:    "配额窗口",
 	modelGroupFallback:     "模型组",
-	remainingFmt:           "剩余 %.0f%%",
 	kpiRemainingGroupFmt:   "%s 剩 %.0f%%",
 	kpiRemainingFmt:        "剩 %.0f%%",
 	groupModelsSuffix:      " 模型",
@@ -59,7 +57,6 @@ var enQuotaMessages = quotaMessages{
 	currentQuota:           "Current limit",
 	quotaWindowFallback:    "Quota window",
 	modelGroupFallback:     "Model group",
-	remainingFmt:           "%.0f%% left",
 	kpiRemainingGroupFmt:   "%s %.0f%% left",
 	kpiRemainingFmt:        "%.0f%% left",
 	groupModelsSuffix:      " models",

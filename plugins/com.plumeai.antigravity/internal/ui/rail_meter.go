@@ -35,6 +35,7 @@ type RailMeterInput struct {
 type BuiltRailMeter = enginekit.BuiltRailMeter
 
 // BuildRailMeterDocument 委托 enginekit.BuildRailMeterDocument 生成 Antigravity 侧栏配额文档。
+// 浮层按最吃紧模型组优先展示全部分组的完整窗口进度条与重置倒计时，避免次分组被折叠或丢失分组归属。
 func BuildRailMeterDocument(in RailMeterInput) BuiltRailMeter {
 	m := quotaMessagesFor(in.Locale)
 	now := in.Now
@@ -43,48 +44,53 @@ func BuildRailMeterDocument(in RailMeterInput) BuiltRailMeter {
 	}
 
 	var (
-		fetchedAt    time.Time
-		windows      []enginekit.QuotaWindow
-		secondaryKVs []enginekit.KVItem
+		fetchedAt     time.Time
+		ringWindows   []enginekit.QuotaWindow
+		progressNodes []uischema.Node
 	)
 	if in.Snapshot != nil && len(in.Snapshot.Windows) > 0 {
 		if in.Snapshot.FetchedAtMs > 0 {
 			fetchedAt = time.UnixMilli(in.Snapshot.FetchedAtMs)
 		}
-		primary, secondaries := partitionQuotaGroups(in.Snapshot.Windows)
-		outer, inner := pickConcentricWindows(primary)
-		toWindow := func(w quota.UsageWindow, fallback string) enginekit.QuotaWindow {
-			return enginekit.QuotaWindow{
-				Label:            localizeWindowLabel(m, w, fallback),
-				RemainingPercent: w.RemainingPercent,
-				WindowHours:      w.WindowHours,
-				ResetAt:          parseResetTime(w.ResetAt),
-				Tooltip:          formatResetTooltip(in.Locale, w, now),
+		groups := groupQuotaWindows(in.Snapshot.Windows)
+		multiGroup := len(groups) > 1
+		shown := 0
+		for _, g := range groups {
+			remainingSlots := maxDisplayUsageWindows - shown
+			if remainingSlots <= 0 {
+				break
 			}
-		}
-		if outer != nil {
-			windows = append(windows, toWindow(*outer, m.weeklyQuota))
-		}
-		if inner != nil {
-			windows = append(windows, toWindow(*inner, m.fiveHourQuota))
-		}
-		if len(windows) == 0 && len(primary) > 0 {
-			w := primary[0]
-			windows = append(windows, toWindow(w, enginekit.SanitizeUILabel(w.Label, m.currentQuota)))
-		}
-		if len(secondaries) > 4 {
-			secondaries = secondaries[:4]
-		}
-		for _, sg := range secondaries {
-			secondaryKVs = append(secondaryKVs, enginekit.KVItem{
-				Key:   enginekit.SanitizeUILabel(localizeGroupName(m, sg.name), m.modelGroupFallback),
-				Value: fmt.Sprintf(m.remainingFmt, sg.minRemaining),
-				Mono:  true,
-			})
+			ordered := orderGroupWindows(g.windows)
+			if len(ordered) > remainingSlots {
+				ordered = ordered[:remainingSlots]
+			}
+			if len(ordered) == 0 {
+				continue
+			}
+			if label := formatRailMeterGroupDivider(m, g.name, multiGroup); label != "" {
+				progressNodes = append(progressNodes, uischema.Node{
+					Kind:  uischema.NodeDivider,
+					Label: label,
+				})
+			}
+			for _, w := range ordered {
+				fallback := enginekit.SanitizeUILabel(w.Label, m.currentQuota)
+				progressNodes = append(progressNodes, buildRailMeterProgressNode(m, in.Locale, w, fallback, now))
+				if len(ringWindows) < 2 {
+					ringWindows = append(ringWindows, enginekit.QuotaWindow{
+						Label:            localizeWindowLabel(m, w, fallback),
+						RemainingPercent: w.RemainingPercent,
+						WindowHours:      w.WindowHours,
+						ResetAt:          parseResetTime(w.ResetAt),
+						Tooltip:          formatResetTooltip(in.Locale, w, now),
+					})
+				}
+				shown++
+			}
 		}
 	}
 
-	return enginekit.BuildRailMeterDocument(enginekit.RailMeterSpec{
+	built := enginekit.BuildRailMeterDocument(enginekit.RailMeterSpec{
 		SlotID:              RailMeterSlotID,
 		Title:               "Antigravity",
 		Icon:                "gemini",
@@ -92,8 +98,7 @@ func BuildRailMeterDocument(in RailMeterInput) BuiltRailMeter {
 		Locale:              in.Locale,
 		Now:                 now,
 		FetchedAt:           fetchedAt,
-		Windows:             windows,
-		SecondaryKVs:        secondaryKVs,
+		Windows:             ringWindows,
 		CircuitBroken:       in.CircuitBroken,
 		CircuitReason:       in.CircuitReason,
 		Error:               in.Error,
@@ -102,6 +107,41 @@ func BuildRailMeterDocument(in RailMeterInput) BuiltRailMeter {
 		HadActiveMeter:      in.HadActiveMeter,
 		RefreshActionID:     RailMeterRefreshActionID,
 	})
+	if !built.Hidden && len(progressNodes) > 0 {
+		// 复用 enginekit 生成的外壳元数据与尾部告警/手动刷新按钮，仅替换前段受 2 条上限截断的进度条节点。
+		tailStart := 0
+		for tailStart < len(built.Document.Nodes) && built.Document.Nodes[tailStart].Kind == uischema.NodeProgress {
+			tailStart++
+		}
+		merged := make([]uischema.Node, 0, len(progressNodes)+len(built.Document.Nodes)-tailStart)
+		merged = append(merged, progressNodes...)
+		merged = append(merged, built.Document.Nodes[tailStart:]...)
+		built.Document.Nodes = merged
+	}
+	return built
+}
+
+func formatRailMeterGroupDivider(m quotaMessages, rawGroup string, multiGroup bool) string {
+	name := strings.TrimSpace(localizeGroupName(m, rawGroup))
+	if multiGroup {
+		return enginekit.SanitizeUILabel(name, m.modelGroupFallback)
+	}
+	if name == "" || strings.EqualFold(name, "Antigravity") {
+		return ""
+	}
+	return enginekit.SanitizeUILabel(name, "")
+}
+
+func buildRailMeterProgressNode(m quotaMessages, locale string, w quota.UsageWindow, fallback string, now time.Time) uischema.Node {
+	rem := enginekit.ClampPercent(w.RemainingPercent)
+	return uischema.Node{
+		Kind:    uischema.NodeProgress,
+		Label:   enginekit.SanitizeUILabel(localizeWindowLabel(m, w, fallback), m.quotaWindowFallback),
+		Value:   rem,
+		Max:     100,
+		Tone:    enginekit.ToneForRemainingPercent(rem),
+		Tooltip: enginekit.SanitizeUITooltip(formatResetTooltip(locale, w, now)),
+	}
 }
 
 // BuildSettingsQuotaParts 为单引擎原生设置页构建 Antigravity 配额 KPI、配额卡片区与熔断告警。
@@ -202,14 +242,11 @@ type quotaGroupSummary struct {
 	minRemaining float64
 }
 
-func partitionQuotaGroups(windows []quota.UsageWindow) ([]quota.UsageWindow, []quotaGroupSummary) {
+func groupQuotaWindows(windows []quota.UsageWindow) []quotaGroupSummary {
 	order := make([]string, 0, 4)
 	byName := make(map[string]*quotaGroupSummary)
 	for _, w := range windows {
 		gName := strings.TrimSpace(w.Group)
-		if gName == "" {
-			gName = "Antigravity"
-		}
 		g := byName[gName]
 		if g == nil {
 			g = &quotaGroupSummary{name: gName, minRemaining: 101}
@@ -217,9 +254,13 @@ func partitionQuotaGroups(windows []quota.UsageWindow) ([]quota.UsageWindow, []q
 			order = append(order, gName)
 		}
 		g.windows = append(g.windows, w)
-		if w.RemainingPercent < g.minRemaining {
-			g.minRemaining = w.RemainingPercent
+		rem := enginekit.ClampPercent(w.RemainingPercent)
+		if rem < g.minRemaining {
+			g.minRemaining = rem
 		}
+	}
+	if len(order) == 0 {
+		return nil
 	}
 	primaryIdx := 0
 	for i := 1; i < len(order); i++ {
@@ -227,61 +268,55 @@ func partitionQuotaGroups(windows []quota.UsageWindow) ([]quota.UsageWindow, []q
 			primaryIdx = i
 		}
 	}
-	primary := byName[order[primaryIdx]].windows
-	var secondaries []quotaGroupSummary
+	groups := make([]quotaGroupSummary, 0, len(order))
+	groups = append(groups, *byName[order[primaryIdx]])
 	for i, name := range order {
 		if i == primaryIdx {
 			continue
 		}
-		secondaries = append(secondaries, *byName[name])
+		groups = append(groups, *byName[name])
 	}
-	return primary, secondaries
+	return groups
 }
 
-func pickConcentricWindows(windows []quota.UsageWindow) (outer, inner *quota.UsageWindow) {
-	if len(windows) == 0 {
-		return nil, nil
-	}
-	if len(windows) == 1 {
-		w := windows[0]
-		if w.WindowHours >= 24 {
-			return &w, nil
-		}
-		return nil, &w
+// orderGroupWindows 将单组配额按「周配额（外环）→ 5 小时配额（内环）→ 其余窗口」排序，
+// 使顶栏双环优先映射周/5 小时同心环，同时完整保留全部窗口不截断。
+func orderGroupWindows(windows []quota.UsageWindow) []quota.UsageWindow {
+	if len(windows) <= 1 {
+		return append([]quota.UsageWindow(nil), windows...)
 	}
 	outerIdx, innerIdx := -1, -1
 	for i, w := range windows {
+		lower := strings.ToLower(w.Label)
 		// i18n-exempt: 识别上游窗口标签周期关键字。
-		if w.WindowHours >= 120 || strings.Contains(strings.ToLower(w.Label), "week") || strings.Contains(w.Label, "周") {
+		isWeekly := w.WindowHours >= 120 || strings.Contains(lower, "week") || strings.Contains(lower, "7d") || strings.Contains(w.Label, "周")
+		isShort := (w.WindowHours > 0 && w.WindowHours <= 12) || strings.Contains(lower, "5h") || strings.Contains(lower, "5 hour") || strings.Contains(lower, "five hour") || strings.Contains(w.Label, "5 小时")
+		if isWeekly {
 			if outerIdx < 0 || w.RemainingPercent < windows[outerIdx].RemainingPercent {
 				outerIdx = i
 			}
-		} else if w.WindowHours > 0 && w.WindowHours <= 12 || strings.Contains(strings.ToLower(w.Label), "5") {
+		} else if isShort {
 			if innerIdx < 0 || w.RemainingPercent < windows[innerIdx].RemainingPercent {
 				innerIdx = i
 			}
 		}
 	}
-	if outerIdx < 0 {
-		outerIdx = 0
+	out := make([]quota.UsageWindow, 0, len(windows))
+	used := make([]bool, len(windows))
+	if outerIdx >= 0 {
+		out = append(out, windows[outerIdx])
+		used[outerIdx] = true
 	}
-	if innerIdx < 0 {
-		for i := range windows {
-			if i != outerIdx {
-				innerIdx = i
-				break
-			}
+	if innerIdx >= 0 && !used[innerIdx] {
+		out = append(out, windows[innerIdx])
+		used[innerIdx] = true
+	}
+	for i, w := range windows {
+		if !used[i] {
+			out = append(out, w)
 		}
 	}
-	if outerIdx >= 0 {
-		w := windows[outerIdx]
-		outer = &w
-	}
-	if innerIdx >= 0 && innerIdx != outerIdx {
-		w := windows[innerIdx]
-		inner = &w
-	}
-	return outer, inner
+	return out
 }
 
 func pickMostConstrainedWindow(windows []quota.UsageWindow) quota.UsageWindow {
