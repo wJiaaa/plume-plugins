@@ -17,6 +17,7 @@ func TestMockLSPHelperProcess(t *testing.T) {
 		return
 	}
 	var conn *transport.Conn
+	connReady := make(chan struct{})
 	conn = transport.NewConn(os.Stdin, os.Stdout, func(method string, params json.RawMessage) {
 		if method == "textDocument/didOpen" || method == "textDocument/didChange" || method == "textDocument/didSave" {
 			var p struct {
@@ -55,6 +56,7 @@ func TestMockLSPHelperProcess(t *testing.T) {
 					Message:  "undefined identifier BROKEN",
 				})
 			}
+			<-connReady
 			_ = conn.Notify("textDocument/publishDiagnostics", PublishDiagnosticsParams{
 				URI:         p.TextDocument.URI,
 				Diagnostics: diags,
@@ -87,6 +89,7 @@ func TestMockLSPHelperProcess(t *testing.T) {
 			return nil, nil
 		}
 	})
+	close(connReady)
 	<-conn.Done()
 	os.Exit(0)
 }

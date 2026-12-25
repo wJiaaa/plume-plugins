@@ -661,6 +661,24 @@ func TestClearBannerAndReplyActionDocumentsPassUISchemaValidation(t *testing.T) 
 		ID: "r-clear", Event: EventPreToolUse, SessionID: "s-clear", Timestamp: 1000, Status: RunStatusOK,
 	})
 	svc.publishReplyAction(context.Background(), svc.currentHost(), "s-clear")
+	var afterEnabledIdx int
+	waitCondition(t, 2*time.Second, "enabled reply_action publish before truncate", func() bool {
+		pubs := h.PublishedUIs()
+		for i := len(pubs) - 1; i >= 0; i-- {
+			if pubs[i].SurfaceID != "session:s-clear:"+slotIDReplyAction {
+				continue
+			}
+			doc, err := uischema.DecodeDocument(pubs[i].Document)
+			if err != nil {
+				t.Fatalf("published UI doc for %s invalid: %v", pubs[i].SurfaceID, err)
+			}
+			if !doc.Disabled {
+				afterEnabledIdx = i + 1
+				return true
+			}
+		}
+		return false
+	})
 	if err := h.EmitHook(pluginapi.HookEvent{
 		Name:      pluginapi.EventSessionTruncated,
 		EventID:   "ev-trunc-clear",
@@ -670,23 +688,21 @@ func TestClearBannerAndReplyActionDocumentsPassUISchemaValidation(t *testing.T) 
 		t.Fatalf("EmitHook session.truncated: %v", err)
 	}
 
-	var sawBannerDisabled, sawReplyDisabled bool
-	for _, pub := range h.PublishedUIs() {
-		doc, err := uischema.DecodeDocument(pub.Document)
-		if err != nil {
-			t.Fatalf("published UI doc for %s invalid: %v", pub.SurfaceID, err)
+	waitCondition(t, 2*time.Second, "valid Disabled=true publishes for pending banner and reply_action after truncate", func() bool {
+		pubs := h.PublishedUIs()
+		var sawBannerDisabled, sawReplyDisabled bool
+		for i, pub := range pubs {
+			doc, err := uischema.DecodeDocument(pub.Document)
+			if err != nil {
+				t.Fatalf("published UI doc for %s invalid: %v", pub.SurfaceID, err)
+			}
+			if pub.SurfaceID == "session:s-clear:"+slotIDPendingBanner && doc.Disabled && len(doc.Nodes) == 0 {
+				sawBannerDisabled = true
+			}
+			if i >= afterEnabledIdx && pub.SurfaceID == "session:s-clear:"+slotIDReplyAction && doc.Disabled && len(doc.Nodes) == 0 {
+				sawReplyDisabled = true
+			}
 		}
-		if pub.SurfaceID == "session:s-clear:"+slotIDPendingBanner && doc.Disabled && len(doc.Nodes) == 0 {
-			sawBannerDisabled = true
-		}
-		if pub.SurfaceID == "session:s-clear:"+slotIDReplyAction && doc.Disabled && len(doc.Nodes) == 0 {
-			sawReplyDisabled = true
-		}
-	}
-	if !sawBannerDisabled {
-		t.Fatalf("expected valid Disabled=true publish for pending banner after approve; pubs=%d", len(h.PublishedUIs()))
-	}
-	if !sawReplyDisabled {
-		t.Fatalf("expected valid Disabled=true publish for reply_action after truncate; pubs=%d", len(h.PublishedUIs()))
-	}
+		return sawBannerDisabled && sawReplyDisabled
+	})
 }

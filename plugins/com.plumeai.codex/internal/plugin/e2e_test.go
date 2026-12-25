@@ -395,9 +395,18 @@ func TestCodexPluginE2EEngineNativeUIAndRPC(t *testing.T) {
 		for i := len(pubs) - 1; i >= 0; i-- {
 			if pubs[i].SurfaceID == RailMeterID {
 				if doc, derr := uischema.DecodeDocument(pubs[i].Document); derr == nil && len(doc.Nodes) >= 3 {
-					railDoc, railRev = doc, pubs[i].Revision
-					found = true
-					break
+					refreshReady := false
+					for _, n := range doc.Nodes {
+						if n.Kind == uischema.NodeButton && n.ID == "refresh" && !n.Disabled {
+							refreshReady = true
+							break
+						}
+					}
+					if refreshReady {
+						railDoc, railRev = doc, pubs[i].Revision
+						found = true
+						break
+					}
 				}
 			}
 		}
