@@ -121,3 +121,28 @@ func TestValidateSkinCodeContrastAndMarkdownSuggestion(t *testing.T) {
 		t.Fatalf("expected markdown suggestion in resolved skin, got %+v", resolved.Markdown)
 	}
 }
+
+func TestWindowTintOmittedByDefaultAndPreservesExplicitAlpha(t *testing.T) {
+	// 1. 未显式配置 window-tint 的内置预设与自定义皮肤不应回填不透明 bgRoot，交由宿主按材质策略派生默认半透叠色。
+	plain := BuiltinPresets()[0]
+	resolvedPlain := ToAppearanceResolvedSkin(plain)
+	if tint, exists := resolvedPlain.Colors["window-tint"]; exists {
+		t.Fatalf("preset %q without explicit window-tint should omit window-tint, got %q", plain.ID, tint)
+	}
+
+	// 2. Clawd 预设显式声明的 color-mix 半透明 window-tint 必须保留且带透明通道（#RRGGBBAA）。
+	clawdDark := BuiltinPresets()[3]
+	resolvedClawd := ToAppearanceResolvedSkin(clawdDark)
+	if tint := resolvedClawd.Colors["window-tint"]; len(tint) != 9 || tint[0] != '#' {
+		t.Fatalf("expected translucent #RRGGBBAA window-tint for Clawd Dark, got %q", tint)
+	}
+
+	// 3. 自定义皮肤显式配置 #RRGGBBAA window-tint 时必须原样保留 Alpha。
+	custom := plain
+	custom.ID = "custom-translucent"
+	custom.Tokens = map[string]string{"window-tint": "#11223380"}
+	resolvedCustom := ToAppearanceResolvedSkin(custom)
+	if got := resolvedCustom.Colors["window-tint"]; got != "#11223380" {
+		t.Fatalf("expected explicit window-tint #11223380 to be preserved, got %q", got)
+	}
+}

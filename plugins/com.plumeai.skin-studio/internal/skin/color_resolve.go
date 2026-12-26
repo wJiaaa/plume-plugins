@@ -492,27 +492,28 @@ func ResolveSkinTokens(s Skin) ResolvedTokens {
 	if Contrast(c.Accent, "#FFFFFF") >= Contrast(c.Accent, "#000000") {
 		onAccent = "#FFFFFF"
 	}
+	// 不为未显式配置的皮肤预填不透明 window-tint，留空交由宿主按当前平台材质策略派生默认半透叠色；
+	// 显式在 Tokens 中指定 window-tint（如 Clawd 预设或自定义 #RRGGBBAA/color-mix）时下方会原样透传其 Alpha。
 	raw := map[string]string{
-		"root":        c.BgRoot,
-		"window-tint": c.BgRoot,
-		"bg":          c.BgMain,
-		"shell":       c.BgMain,
-		"sidebar":     c.BgSidebar,
-		"card":        c.BgElevated,
-		"input":       c.BgElevated,
-		"float":       c.BgElevated,
-		"card-hover":  c.BgHover,
-		"elevated":    c.BgActive,
-		"fg":          c.TextPrimary,
-		"ink":         c.TextPrimary,
-		"code-fg":     c.TextPrimary,
-		"ink-muted":   c.TextSecondary,
-		"ink-faint":   c.TextTertiary,
-		"accent":      c.Accent,
-		"accent-dim":  c.AccentDim,
-		"on-accent":   onAccent,
-		"line":        c.Border,
-		"line-soft":   c.Border,
+		"root":       c.BgRoot,
+		"bg":         c.BgMain,
+		"shell":      c.BgMain,
+		"sidebar":    c.BgSidebar,
+		"card":       c.BgElevated,
+		"input":      c.BgElevated,
+		"float":      c.BgElevated,
+		"card-hover": c.BgHover,
+		"elevated":   c.BgActive,
+		"fg":         c.TextPrimary,
+		"ink":        c.TextPrimary,
+		"code-fg":    c.TextPrimary,
+		"ink-muted":  c.TextSecondary,
+		"ink-faint":  c.TextTertiary,
+		"accent":     c.Accent,
+		"accent-dim": c.AccentDim,
+		"on-accent":  onAccent,
+		"line":       c.Border,
+		"line-soft":  c.Border,
 	}
 	for k, v := range s.Tokens {
 		raw[k] = v
