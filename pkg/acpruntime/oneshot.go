@@ -42,6 +42,7 @@ type OneshotOptions struct {
 	ModelID            string
 	Prompt             string
 	SystemPromptAppend string
+	TurnContext        string
 	ClientName         string
 	ClientVersion      string
 	Timeout            time.Duration
@@ -267,12 +268,22 @@ func RunOneshot(ctx context.Context, opts OneshotOptions) (OneshotResult, error)
 	}
 
 	rawPrompt := opts.Prompt
+	var leadParts []string
 	if sysDelivery.FallbackText != "" {
 		fb := sysDelivery.FallbackText
 		if opts.DefuseSlash != nil {
 			fb = opts.DefuseSlash(fb)
 		}
-		rawPrompt = "<plume_system_instructions>\n" + fb + "\n</plume_system_instructions>\n\n" + rawPrompt
+		leadParts = append(leadParts, "<plume_system_instructions>\n"+fb+"\n</plume_system_instructions>")
+	}
+	if tc := strings.TrimSpace(enginekit.SanitizeUTF8(opts.TurnContext)); tc != "" {
+		if opts.DefuseSlash != nil {
+			tc = opts.DefuseSlash(tc)
+		}
+		leadParts = append(leadParts, "<plume_turn_context>\n"+tc+"\n</plume_turn_context>")
+	}
+	if len(leadParts) > 0 {
+		rawPrompt = strings.Join(leadParts, "\n\n") + "\n\n" + rawPrompt
 	}
 	promptText := rawPrompt
 	if opts.PreprocessPrompt != nil {

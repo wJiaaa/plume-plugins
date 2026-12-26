@@ -99,6 +99,7 @@ func (p *Plugin) runOneshotTurn(ctx context.Context, run pluginsdk.EngineTurnRun
 		ModelID:            req.ModelID,
 		Prompt:             req.Text,
 		SystemPromptAppend: req.SystemPromptAppend,
+		TurnContext:        req.TurnContext,
 		ClientName:         p.pluginID(),
 		ClientVersion:      p.pluginVersion(),
 		DefuseSlash:        defuseFn,
@@ -442,18 +443,19 @@ func (p *Plugin) executeTurnAttempt(
 	if win := p.knownContextWindow(effectiveModelID); win > 0 {
 		maxBriefingTokens = max(2048, win/4)
 	}
-	maxBriefingBytes := computeBriefingByteBudget(engine.PromptBudgetBytes, p.cfg.Hooks.PreprocessPrompt != nil, req.SystemPromptAppend, effectiveUserText)
+	maxBriefingBytes := computeBriefingByteBudget(engine.PromptBudgetBytes, p.cfg.Hooks.PreprocessPrompt != nil, req.SystemPromptAppend+"\n"+req.TurnContext, effectiveUserText)
 	assembled := AssembleTurnPrompt(enginekit.PromptAssemblyInput{
 		UserText:                      effectiveUserText,
 		Briefing:                      req.Briefing,
 		SystemPromptAppend:            req.SystemPromptAppend,
+		TurnContext:                   req.TurnContext,
 		PreviousSystemPromptAppend:    prevSysText,
 		PreviousSystemPromptHash:      prevSysHash,
 		ResetSession:                  req.ResetSession,
 		IsNewSession:                  isNewSession,
 		BriefingAlreadyDelivered:      briefingAlreadyDelivered,
 		PendingSystemReinject:         pendingReinject,
-		SystemPromptSupportedNatively: isNewSession && (sysDelivery.V2Param != nil || len(sysDelivery.SessionMeta) > 0),
+		SystemPromptSupportedNatively: sysDelivery.V2Param != nil || len(sysDelivery.SessionMeta) > 0,
 		MaxBriefingBytes:              maxBriefingBytes,
 		MaxBriefingTokens:             maxBriefingTokens,
 	}, p.cfg.Hooks.DefuseSlash, knownCmds)

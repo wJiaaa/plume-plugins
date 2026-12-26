@@ -8,11 +8,12 @@ import (
 	"unicode/utf8"
 )
 
-// PromptAssemblyInput 描述单回合组装系统指令、交接摘要与用户正文的全部上下文参数。
+// PromptAssemblyInput 描述单回合组装系统指令、动态回合上下文、交接摘要与用户正文的全部上下文参数。
 type PromptAssemblyInput struct {
 	UserText                      string
 	Briefing                      string
 	SystemPromptAppend            string
+	TurnContext                   string // 本轮动态上下文（面板状态、撤回/中断通知、Plan 指引、H2 事件），绝不写入系统前缀
 	PreviousSystemPromptAppend    string // 可选：上一轮已投递的 SystemPromptAppend 原文，用于 Turn 2+ 计算动态变更增量
 	PreviousSystemPromptHash      string // 可选：持久化存储的上一轮 SystemPromptAppend 摘要，无原文时用于检测跨重启变更
 	TrackSystemPromptChanges      bool   // 设为 true 时，即便上一轮 SystemPromptAppend 为空（首轮为空或中途退出清空），后续新增/重进的动态指令也会自动注入
@@ -21,19 +22,22 @@ type PromptAssemblyInput struct {
 	BriefingAlreadyDelivered      bool
 	PendingSystemReinject         bool
 	SystemPromptSupportedNatively bool
-	MaxBriefingBytes              int // 可选：限制交接 Briefing 的字节预算（0 表示不额外裁剪）
-	MaxBriefingTokens             int // 可选：限制交接 Briefing 的估算 Token 预算（0 表示不额外裁剪）
+	TurnContextSupportedNatively  bool // 设为 true 时动态上下文与 Turn 2+ 静态增量经 NativeTurnContext 返回，不重复拼入文本前缀
+	MaxBriefingBytes              int  // 可选：限制交接 Briefing 的字节预算（0 表示不额外裁剪）
+	MaxBriefingTokens             int  // 可选：限制交接 Briefing 的估算 Token 预算（0 表示不额外裁剪）
 	DefuseSlash                   func(string) string
 }
 
 // PromptAssemblyResult 是 AssembleTurnPrompt 的统一拼装产物。
 type PromptAssemblyResult struct {
 	ShouldResetBinding     bool
-	NativeSystemPrompt     string
+	NativeSystemPrompt     string // 仅在新建/重置首轮且支持原生系统前缀时输出，Turn 2+ 恒为空以冻结系统前缀保缓存
+	NativeTurnContext      string // 仅在 TurnContextSupportedNatively=true 时输出本轮动态上下文与 Turn 2+ 静态增量
 	PrefixText             string
 	CombinedText           string
 	DeliveredBriefing      bool
 	DeliveredSystemPrompt  bool
+	DeliveredTurnContext   bool
 	SystemPromptDelta      string
 	ConsumedReinject       bool
 	NextBriefingDelivered  bool
@@ -42,11 +46,10 @@ type PromptAssemblyResult struct {
 	SkippedForSlashCommand bool
 }
 
-// AssembleTurnPrompt 统一处理 ResetSession、Briefing 与 SystemPromptAppend：
-//   - 支持原生系统提示通道时输出 NativeSystemPrompt；
-//   - 文本回退路径下：首轮或压缩重注时拼入完整 <plume_system_instructions>，
-//     Turn 2+ 若 SystemPromptAppend 发生动态变更（如中途 /plan、<workspace_reverted_notice>、PanelContext、中断提示），
-//     按段落增量注入当前轮消息前缀，不在 resume/load 后静默丢弃；
+// AssembleTurnPrompt 统一处理 ResetSession、Briefing、SystemPromptAppend 与 TurnContext：
+//   - 原生系统前缀（NativeSystemPrompt）仅在新建/重置首轮写入一次并冻结，Turn 2+ 绝不再覆写系统前缀以保 Prompt Cache；
+//   - Turn 2+ 若 SystemPromptAppend 发生罕见变更（或旧宿主将动态块混入其中），按段落 Diff 抽出增量并走当轮 append-only 通道；
+//   - TurnContext（面板、撤回/中断通知、Plan 指引、H2 事件）始终走当轮 append-only 通道（NativeTurnContext 或 <plume_turn_context>），绝不污染系统前缀；
 //   - ResetSession 或新建会话且尚未投递时拼入 <plume_context_briefing>；
 //   - 用户输入以 "/" 开头时跳过前置包装，避免破坏外部 CLI 斜杠命令解析。
 func AssembleTurnPrompt(in PromptAssemblyInput) PromptAssemblyResult {
@@ -56,6 +59,7 @@ func AssembleTurnPrompt(in PromptAssemblyInput) PromptAssemblyResult {
 
 	userText := SanitizeUTF8(in.UserText)
 	sysPrompt := strings.TrimSpace(SanitizeUTF8(in.SystemPromptAppend))
+	turnCtx := strings.TrimSpace(SanitizeUTF8(in.TurnContext))
 	prevSysPrompt := strings.TrimSpace(SanitizeUTF8(in.PreviousSystemPromptAppend))
 	prevSysHash := strings.TrimSpace(in.PreviousSystemPromptHash)
 	briefing := strings.TrimSpace(SanitizeUTF8(in.Briefing))
@@ -72,7 +76,9 @@ func AssembleTurnPrompt(in PromptAssemblyInput) PromptAssemblyResult {
 
 	var fallbackSysPrompt string
 	if sysPrompt != "" {
-		if in.SystemPromptSupportedNatively {
+		// 因为重复覆写原生系统前缀会击穿 LLM Prompt Cache，所以仅在新建/重置首轮走 NativeSystemPrompt 冻结写入；
+		// Turn 2+ 即使支持原生通道，也转由下方 Diff 仅以 append-only 增量投递变化段落。
+		if in.SystemPromptSupportedNatively && isFirstTurn {
 			res.NativeSystemPrompt = sysPrompt
 			res.NextSystemPromptAppend = sysPrompt
 			res.NextSystemPromptHash = ShortHash(sysPrompt)
@@ -83,12 +89,12 @@ func AssembleTurnPrompt(in PromptAssemblyInput) PromptAssemblyResult {
 
 	if strings.HasPrefix(strings.TrimSpace(userText), "/") {
 		res.CombinedText = userText
-		res.SkippedForSlashCommand = fallbackSysPrompt != "" || briefing != ""
+		res.SkippedForSlashCommand = fallbackSysPrompt != "" || turnCtx != "" || briefing != ""
 		return res
 	}
 
 	if sysPrompt == "" {
-		// 非斜杠命令回合且本轮动态系统提示已清空（例如退出 Plan 模式）：重置状态，确保后续重新进入时可再次注入。
+		// 非斜杠命令回合且本轮静态系统提示已清空：重置状态，确保后续重新出现时可再次注入。
 		res.NextSystemPromptAppend = ""
 		res.NextSystemPromptHash = ""
 	}
@@ -101,13 +107,18 @@ func AssembleTurnPrompt(in PromptAssemblyInput) PromptAssemblyResult {
 	}
 
 	var parts []string
+	var nativeTurnParts []string
 	if fallbackSysPrompt != "" {
 		sysToInject := resolveFallbackSystemPromptInjection(
 			fallbackSysPrompt, prevSysPrompt, prevSysHash,
 			isFirstTurn, in.PendingSystemReinject, in.TrackSystemPromptChanges,
 		)
 		if sysToInject != "" {
-			parts = append(parts, "<plume_system_instructions>\n"+defuse(sysToInject)+"\n</plume_system_instructions>")
+			if in.TurnContextSupportedNatively {
+				nativeTurnParts = append(nativeTurnParts, sysToInject)
+			} else {
+				parts = append(parts, "<plume_system_instructions>\n"+defuse(sysToInject)+"\n</plume_system_instructions>")
+			}
 			res.DeliveredSystemPrompt = true
 			res.SystemPromptDelta = sysToInject
 			res.NextSystemPromptAppend = fallbackSysPrompt
@@ -119,6 +130,17 @@ func AssembleTurnPrompt(in PromptAssemblyInput) PromptAssemblyResult {
 			res.NextSystemPromptAppend = fallbackSysPrompt
 			res.NextSystemPromptHash = ShortHash(fallbackSysPrompt)
 		}
+	}
+	if turnCtx != "" {
+		if in.TurnContextSupportedNatively {
+			nativeTurnParts = append(nativeTurnParts, turnCtx)
+		} else {
+			parts = append(parts, "<plume_turn_context>\n"+defuse(turnCtx)+"\n</plume_turn_context>")
+		}
+		res.DeliveredTurnContext = true
+	}
+	if len(nativeTurnParts) > 0 {
+		res.NativeTurnContext = strings.Join(nativeTurnParts, "\n\n")
 	}
 	if briefing != "" && (isFirstTurn || !alreadyDelivered) {
 		if in.MaxBriefingBytes > 0 || in.MaxBriefingTokens > 0 {

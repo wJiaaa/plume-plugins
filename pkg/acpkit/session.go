@@ -424,14 +424,14 @@ func establishSessionOnce(
 	attemptedRecovery := false
 	if canReuse {
 		prevID := strings.TrimSpace(in.PrevState.NativeSessionID)
+		// 因为在 session/resume 与 session/load 中重复下发 SystemPrompt 或方言 Meta 会覆写/叠写会话级前缀并击穿 Prompt Cache，
+		// 所以仅在新建会话（session/new）时冻结写入原生系统前缀；续轮动态变更统一由 enginekit 以 append-only 方式随本轮输入投递。
 		resumeParams := SessionResumeParams{
 			SessionID:             prevID,
 			CWD:                   in.CWD,
 			AdditionalDirectories: extraDirs,
 			MCPServers:            mcpServers,
 			ReplayFrom:            in.ReplayFrom,
-			SystemPrompt:          in.SystemPrompt,
-			Meta:                  in.Meta,
 		}
 		for _, method := range SelectSessionRecoveryMethods(conn.agentCapabilities()) {
 			attemptedRecovery = true
