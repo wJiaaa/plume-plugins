@@ -99,6 +99,14 @@ func TestBridgeScriptExecutesUnderNodeMockAPI(t *testing.T) {
 			{Name: "plume", URL: "http://127.0.0.1:18080/mcp", Headers: map[string]string{"Authorization": "Bearer tok"}},
 		},
 	})
+	syncResetPromptCmd, _ := EncodeSyncCommand(SyncPayload{
+		ReqID:              "sync-reset",
+		ReadOnly:           false,
+		PermissionMode:     "auto",
+		CWD:                dir,
+		UpdateSystemPrompt: true,
+		SystemPromptAppend: "",
+	})
 	revCmd, _ := EncodeRevertCommand(RevertPayload{ReqID: "rev-1", TargetID: "node-7"})
 
 	harness := `
@@ -220,6 +228,21 @@ if (!promptPatch || !promptPatch.systemPrompt.includes("Always be concise.")) {
   throw new Error("before_agent_start did not append system prompt");
 }
 
+// Turn 2 不带 updateSystemPrompt 且不传 systemPromptAppend 时，冻结前缀必须保持原样不被清空。
+await commands.get("__plume_sync").handler(roArgs, ctx);
+const frozenPatch = await handlers.get("before_agent_start")({ systemPrompt: "Base prompt" }, ctx);
+if (!frozenPatch || !frozenPatch.systemPrompt.includes("Always be concise.")) {
+  throw new Error("Turn 2 sync without updateSystemPrompt must preserve frozen systemPromptAppend");
+}
+// 显式 updateSystemPrompt=true 且空串时清空冻结前缀。
+const resetPromptArgs = process.env.SYNC_RESET_CMD.replace(/^\/__plume_sync\s+/, "");
+await commands.get("__plume_sync").handler(resetPromptArgs, ctx);
+const clearedPatch = await handlers.get("before_agent_start")({ systemPrompt: "Base prompt" }, ctx);
+if (clearedPatch !== undefined) {
+  throw new Error("updateSystemPrompt=true with empty string should clear frozen systemPromptAppend");
+}
+await commands.get("__plume_sync").handler(syncArgs, ctx);
+
 const blockRes = await handlers.get("tool_call")({
   toolName: "edit",
   toolCallId: "tc-1",
@@ -249,6 +272,7 @@ console.log("BRIDGE_OK");
 		"WORK_FILE="+workFile,
 		"SYNC_CMD="+syncCmd,
 		"SYNC_RO_CMD="+syncReadOnlyCmd,
+		"SYNC_RESET_CMD="+syncResetPromptCmd,
 		"REV_CMD="+revCmd,
 	)
 	out, err := cmd.CombinedOutput()

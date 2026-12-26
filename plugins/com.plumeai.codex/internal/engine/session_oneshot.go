@@ -47,6 +47,7 @@ func (c *SessionCoordinator) onSessionBindingInvalidated(sessionID string) {
 		clear(c.completedTurnsByThr)
 		clear(c.lastServiceTierByThr)
 		clear(c.threadModelByThr)
+		clear(c.lastSysPromptBySid)
 		return
 	}
 	if tid := c.sessionThreadByID[sessionID]; tid != "" {
@@ -55,6 +56,7 @@ func (c *SessionCoordinator) onSessionBindingInvalidated(sessionID string) {
 		delete(c.threadModelByThr, tid)
 	}
 	delete(c.sessionThreadByID, sessionID)
+	delete(c.lastSysPromptBySid, sessionID)
 }
 
 func (c *SessionCoordinator) loadSessionBinding(ctx context.Context, sessionID string, store KVStore) (StoredThreadState, bool, error) {
@@ -130,6 +132,7 @@ func (c *SessionCoordinator) runOneshotTurn(ctx context.Context, run TurnRun, cl
 		UserText:                      rawText,
 		Briefing:                      req.Briefing,
 		SystemPromptAppend:            req.SystemPromptAppend,
+		TurnContext:                   req.TurnContext,
 		IsNewSession:                  true,
 		SystemPromptSupportedNatively: true,
 	})

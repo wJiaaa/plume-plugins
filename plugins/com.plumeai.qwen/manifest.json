@@ -1,7 +1,7 @@
 {
   "manifestVersion": 2,
   "id": "com.plumeai.qwen",
-  "version": "0.1.6",
+  "version": "0.1.7",
   "displayName": "Qwen Code (ACP)",
   "description": "Trusted direct-execution ACP v2 engine plugin for Qwen Code CLI with interactive user_question cards and /compress support.",
   "api": {

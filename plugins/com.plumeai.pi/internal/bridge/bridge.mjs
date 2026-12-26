@@ -197,7 +197,12 @@ export default function plumeBridgeExtension(pi) {
         state.readOnly = Boolean(payload.readOnly);
         state.permissionMode = typeof payload.permissionMode === "string" ? payload.permissionMode : "ask";
         state.cwd = typeof payload.cwd === "string" ? payload.cwd : (ctx?.cwd || "");
-        state.systemPromptAppend = typeof payload.systemPromptAppend === "string" ? payload.systemPromptAppend : "";
+        // 仅在新建或重置会话首轮显式开启 updateSystemPrompt 时覆写冻结前缀，Turn 2+ 保持系统前缀稳定以保 Prompt Cache。
+        if (payload.updateSystemPrompt === true) {
+          state.systemPromptAppend = typeof payload.systemPromptAppend === "string" ? payload.systemPromptAppend : "";
+        } else if (typeof payload.systemPromptAppend === "string" && payload.systemPromptAppend !== "") {
+          state.systemPromptAppend = payload.systemPromptAppend;
+        }
         const mcpRes = syncMCPServers(payload.mcpServers);
         applyToolAccessPolicy();
         ctx.ui.setStatus(

@@ -19,7 +19,7 @@ import (
 
 const (
 	PluginID                 = "com.plumeai.qwen"
-	PluginVersion            = "0.1.6"
+	PluginVersion            = "0.1.7"
 	EngineID                 = "qwen"
 	SettingsSlotID           = "qwen-settings"
 	QwenListModelsMinVersion = "1.0.0"

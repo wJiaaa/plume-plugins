@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/wJiaaa/plume-plugins/pkg/enginekit"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.codex/internal/policy"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.codex/internal/protocol"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.codex/internal/translator"
@@ -265,7 +266,42 @@ func (c *SessionCoordinator) executeTurnOnThread(
 		drainWork()
 	}()
 
-	userText, deliveredBriefing := PrependBriefingToUserText(req.Text, req.Briefing, !ensured.briefingDelivered)
+	prevSysText := ""
+	prevSysHash := ""
+	if !ensured.isNewThread {
+		prevSysText = c.lastSystemPromptFor(req.SessionID)
+		prevSysHash = ensured.prevDevInstrHash
+	}
+	useAdditionalCtx := turnPolicy.CollaborationMode != nil && !c.isAdditionalContextUnsupported(codexVersion)
+	assembled := enginekit.AssembleTurnPrompt(enginekit.PromptAssemblyInput{
+		UserText:                      req.Text,
+		Briefing:                      req.Briefing,
+		SystemPromptAppend:            req.SystemPromptAppend,
+		TurnContext:                   req.TurnContext,
+		PreviousSystemPromptAppend:    prevSysText,
+		PreviousSystemPromptHash:      prevSysHash,
+		TrackSystemPromptChanges:      true,
+		ResetSession:                  req.ResetSession,
+		IsNewSession:                  ensured.isNewThread,
+		BriefingAlreadyDelivered:      ensured.briefingDelivered,
+		SystemPromptSupportedNatively: true,
+		TurnContextSupportedNatively:  useAdditionalCtx,
+	})
+	userText := assembled.CombinedText
+	deliveredBriefing := assembled.DeliveredBriefing
+	turnAddCtx := assembled.NativeTurnContext
+	if ensured.isNewThread && assembled.NativeSystemPrompt != "" {
+		if turnAddCtx != "" {
+			turnAddCtx = assembled.NativeSystemPrompt + "\n\n" + turnAddCtx
+		} else {
+			turnAddCtx = assembled.NativeSystemPrompt
+		}
+	}
+	fallbackInstr := turnAddCtx
+	if fallbackInstr == "" && ensured.isNewThread {
+		fallbackInstr = assembled.NativeSystemPrompt
+	}
+
 	mediaReader, _ := run.(MediaReader)
 	turnStartParams := map[string]any{
 		"threadId":       threadID,
@@ -288,10 +324,10 @@ func (c *SessionCoordinator) executeTurnOnThread(
 	}
 	if turnPolicy.CollaborationMode != nil {
 		if c.isAdditionalContextUnsupported(codexVersion) {
-			applyAdditionalContextFallback(turnStartParams, turnPolicy.EffectiveMode, req.SystemPromptAppend)
+			applyAdditionalContextFallback(turnStartParams, turnPolicy.EffectiveMode, fallbackInstr)
 		} else {
 			turnStartParams["collaborationMode"] = turnPolicy.CollaborationMode
-			if entries := policy.AdditionalContextAsMap(policy.BuildAdditionalContext(req.SystemPromptAppend)); len(entries) > 0 {
+			if entries := policy.AdditionalContextAsMap(policy.BuildAdditionalContext(turnAddCtx)); len(entries) > 0 {
 				turnStartParams["additionalContext"] = entries
 			}
 		}
@@ -306,7 +342,7 @@ func (c *SessionCoordinator) executeTurnOnThread(
 
 	var terminal turnTerminalState
 	for overloadAttempt := 0; ; overloadAttempt++ {
-		rawStart, startErr := c.dispatchTurnStart(ctx, turnStartParams, turnPolicy.EffectiveMode, req.SystemPromptAppend, threadID, codexVersion, entry, sendInterrupt)
+		rawStart, startErr := c.dispatchTurnStart(ctx, turnStartParams, turnPolicy.EffectiveMode, fallbackInstr, threadID, codexVersion, entry, sendInterrupt)
 		if startErr != nil {
 			disposeSub()
 			drainWork()
@@ -315,8 +351,13 @@ func (c *SessionCoordinator) executeTurnOnThread(
 
 		if overloadAttempt == 0 {
 			c.recordAppliedServiceTier(threadID, tierVal, hasTier, tierNull)
-			if deliveredBriefing || (!ensured.briefingDelivered && !strings.HasPrefix(strings.TrimSpace(req.Text), "/")) {
-				c.persistThreadState(ctx, req.SessionID, run.SessionStore(), threadID, cwd, effectiveModel, effort, mcpFP, mcpNames, devInstrHash, true)
+			nextHash := assembled.NextSystemPromptHash
+			if nextHash == "" {
+				nextHash = devInstrHash
+			}
+			c.rememberSystemPrompt(req.SessionID, assembled.NextSystemPromptAppend)
+			if deliveredBriefing || (!ensured.briefingDelivered && !strings.HasPrefix(strings.TrimSpace(req.Text), "/")) || nextHash != ensured.prevDevInstrHash {
+				c.persistThreadState(ctx, req.SessionID, run.SessionStore(), threadID, cwd, effectiveModel, effort, mcpFP, mcpNames, nextHash, deliveredBriefing || ensured.briefingDelivered || !strings.HasPrefix(strings.TrimSpace(req.Text), "/"))
 			}
 		}
 

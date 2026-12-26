@@ -77,6 +77,9 @@ func (c *SessionCoordinator) RunOneshotTurn(ctx context.Context, run TurnRun) pl
 	}
 	req := run.Request()
 	promptText := strings.TrimSpace(enginekit.SanitizeUTF8(req.Text))
+	if tc := strings.TrimSpace(enginekit.SanitizeUTF8(req.TurnContext)); tc != "" {
+		promptText = "<plume_turn_context>\n" + tc + "\n</plume_turn_context>\n\n" + promptText
+	}
 	if sys := strings.TrimSpace(enginekit.SanitizeUTF8(req.SystemPromptAppend)); sys != "" {
 		promptText = "<instructions>\n" + sys + "\n</instructions>\n\n" + promptText
 	}

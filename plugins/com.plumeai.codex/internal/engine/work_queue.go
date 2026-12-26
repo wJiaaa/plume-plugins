@@ -245,6 +245,29 @@ func (c *SessionCoordinator) threadSupportsFast(ctx context.Context, threadID st
 	return ok && meta.SupportsFast != nil && *meta.SupportsFast
 }
 
+func (c *SessionCoordinator) lastSystemPromptFor(sessionID string) string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.lastSysPromptBySid[strings.TrimSpace(sessionID)]
+}
+
+func (c *SessionCoordinator) rememberSystemPrompt(sessionID, prompt string) {
+	sid := strings.TrimSpace(sessionID)
+	if sid == "" {
+		return
+	}
+	c.mu.Lock()
+	if c.lastSysPromptBySid == nil {
+		c.lastSysPromptBySid = make(map[string]string)
+	}
+	if strings.TrimSpace(prompt) == "" {
+		delete(c.lastSysPromptBySid, sid)
+	} else {
+		c.lastSysPromptBySid[sid] = prompt
+	}
+	c.mu.Unlock()
+}
+
 func stripAdditionalContextAndPreserve(cur map[string]any, effectiveMode, systemPromptAppend string) map[string]any {
 	next := stripParamKey(cur, "additionalContext")
 	applyAdditionalContextFallback(next, effectiveMode, systemPromptAppend)

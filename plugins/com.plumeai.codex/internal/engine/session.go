@@ -144,6 +144,7 @@ type SessionCoordinator struct {
 	completedTurnsByThr      map[string][]string
 	lastServiceTierByThr     map[string]string
 	threadModelByThr         map[string]string
+	lastSysPromptBySid       map[string]string
 	additionalCtxUnsupported map[string]bool
 	summaryUnsupported       map[string]bool
 }
@@ -170,6 +171,7 @@ func NewSessionCoordinator(opts SessionOptions) *SessionCoordinator {
 		sessionThreadByID:        make(map[string]string),
 		completedTurnsByThr:      make(map[string][]string),
 		lastServiceTierByThr:     make(map[string]string),
+		lastSysPromptBySid:       make(map[string]string),
 		additionalCtxUnsupported: make(map[string]bool),
 	}
 	coord.bindings = enginekit.NewSessionBindingStore[StoredThreadState](SessionThreadStateKey, coord.onSessionBindingInvalidated)

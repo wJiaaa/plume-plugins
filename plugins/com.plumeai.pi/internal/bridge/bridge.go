@@ -38,6 +38,7 @@ type SyncPayload struct {
 	ReadOnly           bool                        `json:"readOnly"`
 	PermissionMode     string                      `json:"permissionMode"`
 	CWD                string                      `json:"cwd,omitempty"`
+	UpdateSystemPrompt bool                        `json:"updateSystemPrompt,omitempty"`
 	SystemPromptAppend string                      `json:"systemPromptAppend,omitempty"`
 	MCPServers         []pluginapi.EngineMCPServer `json:"mcpServers,omitempty"`
 }

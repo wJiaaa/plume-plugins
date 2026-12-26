@@ -59,6 +59,7 @@ type ensuredThreadResult struct {
 	hasTier           bool
 	isNewThread       bool
 	briefingDelivered bool
+	prevDevInstrHash  string
 }
 
 type ensureThreadParams struct {
@@ -98,7 +99,9 @@ func (c *SessionCoordinator) ensureThread(ctx context.Context, p ensureThreadPar
 	if !p.resetSession && stored != nil && !stored.Poisoned && strings.TrimSpace(stored.ThreadID) != "" && normalizeCWDForCompare(stored.CWD) == normCWD {
 		storedTID := strings.TrimSpace(stored.ThreadID)
 		storedModel := strings.TrimSpace(stored.Model)
-		baseUnchanged := stored.MCPFingerprint == p.mcpFingerprint && stored.DevInstrHash == p.devInstrHash
+		// 因为改写线程级 developerInstructions 会击穿 Prompt Cache，所以热复用仅核对 MCP 指纹；
+		// 静态前缀在 thread/start 首轮冻结，Turn 2+ 动态上下文及罕见静态变更增量由 enginekit 按 append-only 投递。
+		baseUnchanged := stored.MCPFingerprint == p.mcpFingerprint
 		effortUnchanged := stored.Effort == p.effort
 
 		// 线程已加载且基础上下文未变：若仅思考档位变更（含切回 auto 清空覆盖），优先通过 thread/settings/update 热更新。
@@ -110,12 +113,12 @@ func (c *SessionCoordinator) ensureThread(ctx context.Context, p ensureThreadPar
 				}
 				if err := ext.UpdateThreadSettings(ctx, storedTID, map[string]any{"effort": effortVal}, p.codexVersion); err == nil {
 					effortUnchanged = true
-					c.persistThreadState(ctx, sid, store, storedTID, p.cwd, storedModel, p.effort, p.mcpFingerprint, p.mcpServerNames, p.devInstrHash, stored.BriefingDelivered)
+					c.persistThreadState(ctx, sid, store, storedTID, p.cwd, storedModel, p.effort, p.mcpFingerprint, p.mcpServerNames, stored.DevInstrHash, stored.BriefingDelivered)
 				}
 			}
 		}
 
-		// 线程已加载且上下文（MCP/指令/思考档位）未变更时直接热复用，跳过冗余 thread/resume。
+		// 线程已加载且上下文（MCP/思考档位）未变更时直接热复用，跳过冗余 thread/resume。
 		if c.host.IsThreadLoaded(storedTID) && baseUnchanged && effortUnchanged {
 			nextModel := p.model
 			if nextModel == "" {
@@ -123,9 +126,14 @@ func (c *SessionCoordinator) ensureThread(ctx context.Context, p ensureThreadPar
 			}
 			c.recordThreadModel(storedTID, nextModel)
 			if p.model != "" && p.model != storedModel {
-				c.persistThreadState(ctx, sid, store, storedTID, p.cwd, nextModel, p.effort, p.mcpFingerprint, p.mcpServerNames, p.devInstrHash, stored.BriefingDelivered)
+				c.persistThreadState(ctx, sid, store, storedTID, p.cwd, nextModel, p.effort, p.mcpFingerprint, p.mcpServerNames, stored.DevInstrHash, stored.BriefingDelivered)
 			}
-			return ensuredThreadResult{threadID: storedTID, model: nextModel, briefingDelivered: stored.BriefingDelivered}, nil
+			return ensuredThreadResult{
+				threadID:          storedTID,
+				model:             nextModel,
+				briefingDelivered: stored.BriefingDelivered,
+				prevDevInstrHash:  stored.DevInstrHash,
+			}, nil
 		}
 
 		effectiveMCPCfg, hadRemovedMCP := mergeDisabledMCPConfig(p.mcpConfig, p.mcpServerNames, stored.MCPServerNames)
@@ -145,7 +153,8 @@ func (c *SessionCoordinator) ensureThread(ctx context.Context, p ensureThreadPar
 		if p.model != "" {
 			resumeParams["model"] = p.model
 		}
-		if p.developerInstructions != "" {
+		// 仅在冷恢复（如 compact 后清空指纹）或静态前缀未变时原样传回 developerInstructions，避免用变化后的内容覆写已缓存前缀。
+		if p.developerInstructions != "" && (stored.DevInstrHash == "" || stored.DevInstrHash == p.devInstrHash) {
 			resumeParams["developerInstructions"] = p.developerInstructions
 		}
 		if cfg := mergeThreadConfig(effectiveMCPCfg, p.effort); len(cfg) > 0 {
@@ -176,9 +185,14 @@ func (c *SessionCoordinator) ensureThread(ctx context.Context, p ensureThreadPar
 				nextModel = storedModel
 			}
 			c.recordThreadModel(resumed.threadID, nextModel)
-			c.persistThreadState(ctx, sid, store, resumed.threadID, p.cwd, nextModel, p.effort, p.mcpFingerprint, p.mcpServerNames, p.devInstrHash, stored.BriefingDelivered)
+			keptHash := stored.DevInstrHash
+			if keptHash == "" {
+				keptHash = p.devInstrHash
+			}
+			c.persistThreadState(ctx, sid, store, resumed.threadID, p.cwd, nextModel, p.effort, p.mcpFingerprint, p.mcpServerNames, keptHash, stored.BriefingDelivered)
 			resumed.model = nextModel
 			resumed.briefingDelivered = stored.BriefingDelivered
+			resumed.prevDevInstrHash = keptHash
 			return resumed, nil
 		}
 	}

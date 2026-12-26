@@ -88,6 +88,7 @@ type SessionBinding struct {
 	ModelID           string   `json:"modelId,omitempty"`
 	ThinkingLevel     string   `json:"thinkingLevel,omitempty"`
 	BriefingDelivered bool     `json:"briefingDelivered,omitempty"`
+	SystemPromptHash  string   `json:"systemPromptHash,omitempty"`
 	TurnEntryIDs      []string `json:"turnEntryIds,omitempty"`
 	UpdatedAtMs       int64    `json:"updatedAtMs,omitempty"`
 }
@@ -127,23 +128,26 @@ type SessionCoordinator struct {
 	bindings          *enginekit.SessionBindingStore[SessionBinding]
 	bridgeSeq         atomic.Uint64
 
-	mu          sync.Mutex
-	activeTurns map[string]*activeTurn
+	mu                 sync.Mutex
+	activeTurns        map[string]*activeTurn
+	lastSysPromptBySid map[string]string
 }
 
 // NewSessionCoordinator 构造 Pi 会话协调器。
 func NewSessionCoordinator(opts SessionOptions) *SessionCoordinator {
 	c := &SessionCoordinator{
-		pool:              opts.Pool,
-		discovery:         opts.Discovery,
-		getSettings:       opts.GetSettings,
-		logger:            opts.Logger,
-		onExtensionStatus: opts.OnExtensionStatus,
-		onExtensionWidget: opts.OnExtensionWidget,
-		onSessionCleared:  opts.OnSessionCleared,
-		activeTurns:       make(map[string]*activeTurn),
+		pool:               opts.Pool,
+		discovery:          opts.Discovery,
+		getSettings:        opts.GetSettings,
+		logger:             opts.Logger,
+		onExtensionStatus:  opts.OnExtensionStatus,
+		onExtensionWidget:  opts.OnExtensionWidget,
+		onSessionCleared:   opts.OnSessionCleared,
+		activeTurns:        make(map[string]*activeTurn),
+		lastSysPromptBySid: make(map[string]string),
 	}
 	c.bindings = enginekit.NewSessionBindingStore[SessionBinding](SessionBindingStoreKey, func(sessionID string) {
+		c.clearSystemPrompt(sessionID)
 		if c.onSessionCleared != nil {
 			c.onSessionCleared(sessionID)
 		}
@@ -264,12 +268,23 @@ func (c *SessionCoordinator) RunStandardTurn(ctx context.Context, run TurnRun) p
 		}
 	}
 
+	isNewSession := !found || binding.SessionFile == "" || req.ResetSession
+	prevSysText := ""
+	prevSysHash := ""
+	if !isNewSession {
+		prevSysText = c.lastSystemPromptFor(req.SessionID)
+		prevSysHash = binding.SystemPromptHash
+	}
 	assembly := enginekit.AssembleTurnPrompt(enginekit.PromptAssemblyInput{
 		UserText:                      req.Text,
 		Briefing:                      req.Briefing,
 		SystemPromptAppend:            req.SystemPromptAppend,
+		TurnContext:                   req.TurnContext,
+		PreviousSystemPromptAppend:    prevSysText,
+		PreviousSystemPromptHash:      prevSysHash,
+		TrackSystemPromptChanges:      true,
 		ResetSession:                  req.ResetSession,
-		IsNewSession:                  !found || binding.SessionFile == "",
+		IsNewSession:                  isNewSession,
 		BriefingAlreadyDelivered:      binding.BriefingDelivered,
 		SystemPromptSupportedNatively: sp.BridgeLoaded,
 	})
@@ -378,7 +393,8 @@ func (c *SessionCoordinator) RunStandardTurn(ctx context.Context, run TurnRun) p
 	}()
 
 	// 强制在用户 Prompt 前完成桥接策略与 MCP 同步并收到 OK ACK；任一环节失败立即阻断本轮回合。
-	if syncErr := c.syncBridgeForTurn(ctx, sp, run, req, cwd, assembly.NativeSystemPrompt, ackHub); syncErr != nil {
+	// 仅在新建或重置首轮更新冻结系统前缀，Turn 2+ 保持 bridge 内已冻结的 systemPromptAppend 零变动以保 Prompt Cache。
+	if syncErr := c.syncBridgeForTurn(ctx, sp, run, req, cwd, isNewSession, assembly.NativeSystemPrompt, ackHub); syncErr != nil {
 		return abortOrErrorResult(ctx, syncErr)
 	}
 
@@ -465,7 +481,8 @@ func (c *SessionCoordinator) RunStandardTurn(ctx context.Context, run TurnRun) p
 
 	// 回合收尾查询最新会话文件、上下文统计与分叉节点列表并落盘绑定。
 	if !sp.Client.IsClosed() && !aborted {
-		c.refreshPostTurnState(ctx, req.SessionID, cwd, effModelID, effThinking, assembly.NextBriefingDelivered, run.SessionStore(), sp.Client, trans, &transMu)
+		c.rememberSystemPrompt(req.SessionID, assembly.NextSystemPromptAppend)
+		c.refreshPostTurnState(ctx, req.SessionID, cwd, effModelID, effThinking, assembly.NextBriefingDelivered, assembly.NextSystemPromptHash, run.SessionStore(), sp.Client, trans, &transMu)
 	}
 
 	transMu.Lock()

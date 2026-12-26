@@ -16,7 +16,7 @@ import (
 
 const (
 	PluginID         = "com.plumeai.gemini"
-	PluginVersion    = "0.1.6"
+	PluginVersion    = "0.1.7"
 	EngineID         = "gemini"
 	SettingsSlotID   = "gemini-settings"
 	GeminiMinVersion = "0.68.0"

@@ -59,7 +59,9 @@ func (c *SessionCoordinator) syncBridgeForTurn(
 	sp *host.SessionProcess,
 	run TurnRun,
 	req pluginapi.EngineTurnRequest,
-	cwd, nativeSystemPrompt string,
+	cwd string,
+	updateSystemPrompt bool,
+	nativeSystemPrompt string,
 	ackHub *bridgeAckHub,
 ) error {
 	if sp == nil || !sp.BridgeLoaded || sp.Client == nil {
@@ -75,6 +77,7 @@ func (c *SessionCoordinator) syncBridgeForTurn(
 		ReadOnly:           req.ReadOnly,
 		PermissionMode:     req.PermissionMode,
 		CWD:                cwd,
+		UpdateSystemPrompt: updateSystemPrompt,
 		SystemPromptAppend: nativeSystemPrompt,
 		MCPServers:         req.MCPServers,
 	})
@@ -118,6 +121,7 @@ func (c *SessionCoordinator) refreshPostTurnState(
 	ctx context.Context,
 	sessionID, cwd, modelID, thinking string,
 	briefingDelivered bool,
+	systemPromptHash string,
 	store enginekit.SessionKV,
 	client *protocol.Client,
 	trans *translator.Translator,
@@ -136,6 +140,7 @@ func (c *SessionCoordinator) refreshPostTurnState(
 		next.ThinkingLevel = thinking
 	}
 	next.BriefingDelivered = briefingDelivered || prev.BriefingDelivered
+	next.SystemPromptHash = systemPromptHash
 	next.UpdatedAtMs = time.Now().UnixMilli()
 
 	if st, err := client.GetState(qctx, postTurnQueryTimeout); err == nil {
@@ -169,6 +174,40 @@ func (c *SessionCoordinator) refreshPostTurnState(
 		next.TurnEntryIDs = ids
 	}
 	_ = c.bindings.Save(qctx, sessionID, store, next)
+}
+
+func (c *SessionCoordinator) lastSystemPromptFor(sessionID string) string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.lastSysPromptBySid[strings.TrimSpace(sessionID)]
+}
+
+func (c *SessionCoordinator) rememberSystemPrompt(sessionID, prompt string) {
+	sid := strings.TrimSpace(sessionID)
+	if sid == "" {
+		return
+	}
+	c.mu.Lock()
+	if c.lastSysPromptBySid == nil {
+		c.lastSysPromptBySid = make(map[string]string)
+	}
+	if strings.TrimSpace(prompt) == "" {
+		delete(c.lastSysPromptBySid, sid)
+	} else {
+		c.lastSysPromptBySid[sid] = prompt
+	}
+	c.mu.Unlock()
+}
+
+func (c *SessionCoordinator) clearSystemPrompt(sessionID string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	sid := strings.TrimSpace(sessionID)
+	if sid == "" {
+		clear(c.lastSysPromptBySid)
+		return
+	}
+	delete(c.lastSysPromptBySid, sid)
 }
 
 // serialQueue 保证单回合内所有异步事件严格按到达顺序串行翻译与发射，且绝不阻塞 stdout 读协程。
