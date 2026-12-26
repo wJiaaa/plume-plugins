@@ -37,6 +37,14 @@ func msgInvalidSSEStallMaxRetries(n int) string {
 	return fmt.Sprintf("静默自动恢复最大次数 %d 超出允许范围（1–5 次）。", n)
 }
 
+func msgInvalidAutoCompactThreshold(pct int) string {
+	return fmt.Sprintf("主动代压触发阈值 %d%% 超出允许范围（70%%–95%%）。", pct)
+}
+
+func msgAutoCompactFailed(displayName, detail string) string {
+	return fmt.Sprintf("已达上下文压缩阈值，但 %s 主动预压缩失败（%s），继续直接发送本轮消息。", displayName, detail)
+}
+
 func msgDisconnectRecovering(displayName string, attempt, maxRetries int) string {
 	return fmt.Sprintf("检测到 %s 进程或连接意外断开，正在自动重连原会话并继续（第 %d/%d 次）…", displayName, attempt, maxRetries)
 }

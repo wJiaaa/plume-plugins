@@ -83,6 +83,22 @@
       "license": "MIT"
     },
     {
+      "id": "com.plumeai.acp-custom",
+      "kind": "plugin",
+      "source": "./plugins/com.plumeai.acp-custom",
+      "author": "Plume",
+      "category": "引擎",
+      "keywords": [
+        "acp",
+        "custom",
+        "cli",
+        "agent",
+        "engine"
+      ],
+      "homepage": "https://github.com/wJiaaa/plume-plugins/tree/main/plugins/com.plumeai.acp-custom",
+      "license": "MIT"
+    },
+    {
       "id": "com.plumeai.codex",
       "kind": "plugin",
       "source": "./plugins/com.plumeai.codex",

@@ -1,0 +1,128 @@
+{
+  "manifestVersion": 2,
+  "id": "com.plumeai.acp-custom",
+  "version": "0.1.0",
+  "displayName": "Custom ACP",
+  "description": "Connect any standard ACP-compatible CLI agent by configuring its command, arguments, environment variables, and authentication method.",
+  "api": {
+    "major": 2,
+    "minMinor": 13,
+    "maxMinor": 13
+  },
+  "runtime": "native-bin",
+  "artifacts": {
+    "darwin-arm64": {
+      "path": "bin/darwin-arm64/plugin",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "size": 0
+    }
+  },
+  "events": [
+    "session.deleted"
+  ],
+  "engines": [
+    {
+      "id": "acp-custom",
+      "displayName": "Custom ACP",
+      "description": "User-configured standard ACP CLI engine (command, args, env, authMethod, and optional compaction command).",
+      "icon": "terminal",
+      "modelMode": "own_models",
+      "capabilities": {
+        "compact": true,
+        "autoTitle": false,
+        "oneshotText": true,
+        "revert": false,
+        "fork": true,
+        "steer": false,
+        "cwdCommands": false,
+        "mcpBridge": true,
+        "nativeSubagents": true,
+        "contextEstimate": true,
+        "idleCompaction": false,
+        "sessionLock": false,
+        "approvalGranularity": "step"
+      },
+      "nativeTools": [
+        "fs",
+        "shell",
+        "search",
+        "web"
+      ]
+    }
+  ],
+  "capabilities": [
+    {
+      "name": "approval.request",
+      "reason": "Route custom ACP agent permission requests to Plume native approval cards."
+    },
+    {
+      "name": "human.request",
+      "reason": "Bridge custom ACP agent elicitations and interactive prompts to Plume UI."
+    },
+    {
+      "name": "media.rw",
+      "reason": "Read host media attachments and process tool output images."
+    },
+    {
+      "name": "session_store.read",
+      "reason": "Read persisted Plume-to-ACP session bindings."
+    },
+    {
+      "name": "session_store.write",
+      "reason": "Persist Plume-to-ACP session bindings."
+    },
+    {
+      "name": "store.read",
+      "reason": "Read discovered model catalog caches."
+    },
+    {
+      "name": "store.write",
+      "reason": "Persist discovered model catalog caches."
+    },
+    {
+      "name": "settings.read",
+      "reason": "Read custom ACP command, arguments, environment variables, and preferences."
+    },
+    {
+      "name": "settings.write",
+      "reason": "Save custom ACP command, arguments, environment variables, and preferences."
+    },
+    {
+      "name": "ui.publish",
+      "reason": "Publish the Custom ACP native settings page."
+    },
+    {
+      "name": "ui.host_action",
+      "reason": "Trigger controlled host notifications from the Custom ACP settings page."
+    }
+  ],
+  "uiSlots": [
+    {
+      "kind": "native_settings",
+      "id": "acp-custom-settings",
+      "title": "Custom ACP"
+    },
+    {
+      "kind": "tool_line",
+      "id": "acp-custom-tool-subagent",
+      "title": "Subagent",
+      "tools": [
+        "subagent"
+      ],
+      "toolLine": {
+        "tool": "subagent",
+        "verb": "Subagent",
+        "verbByLang": {
+          "zh": "子代理"
+        },
+        "targetExpr": "args.label"
+      }
+    }
+  ],
+  "limits": {
+    "maxToolConcurrency": 8
+  },
+  "activation": {
+    "mode": "onDemand"
+  }
+}

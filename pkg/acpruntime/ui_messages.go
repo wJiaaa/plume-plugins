@@ -55,6 +55,15 @@ type uiMessages struct {
 	optSSEStallRetry3         string
 	optRetry4                 string
 	optRetry5                 string
+	fieldAutoCompactEnabled   string
+	tipAutoCompactEnabled     string
+	fieldAutoCompactThreshold string
+	tipAutoCompactThreshold   string
+	optAutoCompactPct75       string
+	optAutoCompactPct80       string
+	optAutoCompactPct85       string
+	optAutoCompactPct90       string
+	optAutoCompactPct95       string
 	fieldOverrideFmt          string
 	phOverrideFmt             string
 	tipOverridePath           string
@@ -118,6 +127,15 @@ var zhHansUIMessages = uiMessages{
 	optSSEStallRetry3:         "3 次",
 	optRetry4:                 "4 次",
 	optRetry5:                 "5 次",
+	fieldAutoCompactEnabled:   "高水位主动代压上下文",
+	tipAutoCompactEnabled:     "默认关闭；开启后当已复用会话的上下文占用达到阈值时，在下一轮消息发送前自动执行一次原生压缩",
+	fieldAutoCompactThreshold: "主动代压触发阈值",
+	tipAutoCompactThreshold:   "上下文峰值占用达到窗口的该百分比后触发回合前自动压缩",
+	optAutoCompactPct75:       "75%",
+	optAutoCompactPct80:       "80%",
+	optAutoCompactPct85:       "85%",
+	optAutoCompactPct90:       "90%（推荐）",
+	optAutoCompactPct95:       "95%",
 	fieldOverrideFmt:          "CLI 路径覆盖（%s）",
 	phOverrideFmt:             "留空则自动从系统 PATH 解析 %s",
 	tipOverridePath:           "留空自动从 PATH 与常见目录解析，修改后将自动重启本引擎常驻进程池",
@@ -180,6 +198,15 @@ var enUIMessages = uiMessages{
 	optSSEStallRetry3:         "3 attempts",
 	optRetry4:                 "4 attempts",
 	optRetry5:                 "5 attempts",
+	fieldAutoCompactEnabled:   "Proactive context auto-compaction",
+	tipAutoCompactEnabled:     "Off by default; when enabled, automatically compacts a reused session before the next turn once context usage reaches the threshold",
+	fieldAutoCompactThreshold: "Auto-compaction threshold",
+	tipAutoCompactThreshold:   "Trigger pre-turn compaction once peak context usage reaches this share of the model window",
+	optAutoCompactPct75:       "75%",
+	optAutoCompactPct80:       "80%",
+	optAutoCompactPct85:       "85%",
+	optAutoCompactPct90:       "90% (recommended)",
+	optAutoCompactPct95:       "95%",
 	fieldOverrideFmt:          "CLI override path (%s)",
 	phOverrideFmt:             "Leave blank to resolve %s from PATH",
 	tipOverridePath:           "Leave blank to resolve from PATH; changing restarts this engine's process pool",

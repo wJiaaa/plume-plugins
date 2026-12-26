@@ -21,6 +21,8 @@ type PromptAssemblyInput struct {
 	BriefingAlreadyDelivered      bool
 	PendingSystemReinject         bool
 	SystemPromptSupportedNatively bool
+	MaxBriefingBytes              int // 可选：限制交接 Briefing 的字节预算（0 表示不额外裁剪）
+	MaxBriefingTokens             int // 可选：限制交接 Briefing 的估算 Token 预算（0 表示不额外裁剪）
 	DefuseSlash                   func(string) string
 }
 
@@ -119,9 +121,14 @@ func AssembleTurnPrompt(in PromptAssemblyInput) PromptAssemblyResult {
 		}
 	}
 	if briefing != "" && (isFirstTurn || !alreadyDelivered) {
-		parts = append(parts, "<plume_context_briefing>\n"+defuse(briefing)+"\n</plume_context_briefing>")
-		res.DeliveredBriefing = true
-		res.NextBriefingDelivered = true
+		if in.MaxBriefingBytes > 0 || in.MaxBriefingTokens > 0 {
+			briefing, _ = BoundBriefing(briefing, in.MaxBriefingBytes, in.MaxBriefingTokens)
+		}
+		if briefing != "" {
+			parts = append(parts, "<plume_context_briefing>\n"+defuse(briefing)+"\n</plume_context_briefing>")
+			res.DeliveredBriefing = true
+			res.NextBriefingDelivered = true
+		}
 	}
 
 	if len(parts) == 0 {

@@ -29,5 +29,9 @@ func signalGraceful(proc *os.Process) error {
 }
 
 func signalKill(proc *os.Process, _ *procPlatformState) error {
+	if proc != nil && proc.Pid > 0 {
+		// 先递归收割该子进程名下的在世子孙进程，再强杀主子进程，避免残留孤儿孙进程。
+		killAllDescendants(proc.Pid, 0)
+	}
 	return proc.Signal(syscall.SIGKILL)
 }

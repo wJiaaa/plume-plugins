@@ -23,7 +23,26 @@ const (
 	MaxTotalAttachmentBytes = 20 * 1024 * 1024
 	mediaReadChunkBytes     = 180 * 1024
 	maxFileMentionLinks     = 32
+	minBriefingByteBudget   = 16 * 1024
+	briefingReserveOverhead = 4 * 1024
 )
+
+// computeBriefingByteBudget 在存在字节预算上限时，为系统提示词与当前用户输入预留空间后计算 Briefing 字节预算，
+// 防止下游 PreprocessPrompt 从尾部截断最新对话轮次。
+func computeBriefingByteBudget(specBudget int, hasPreprocess bool, sysAppend, userText string) int {
+	totalBudget := specBudget
+	if totalBudget <= 0 && hasPreprocess {
+		totalBudget = PromptBudgetBytes
+	}
+	if totalBudget <= 0 {
+		return 0
+	}
+	avail := totalBudget - len(sysAppend) - len(userText) - briefingReserveOverhead
+	if avail < minBriefingByteBudget {
+		return min(minBriefingByteBudget, max(1024, totalBudget/2))
+	}
+	return avail
+}
 
 var (
 	supportedRasterImageMimes = map[string]bool{

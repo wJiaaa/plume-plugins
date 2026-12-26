@@ -80,6 +80,8 @@ type EngineSpec struct {
 	ForceExplicitDefaultOnAsk      bool
 	InsertParagraphBreakAfterUsage bool
 	RequireNotificationOwner       bool
+	// PromptBudgetBytes 为可选的引擎单条 Prompt 字节上限（0 表示按默认无硬上限；配置后用于为 Briefing 预留字节预算）。
+	PromptBudgetBytes int
 
 	// BuildProcessSpec 允许引擎覆盖常规会话进程规格（例如注入特定 CLI 标志与环境约束）。
 	BuildProcessSpec func(overridePath, cwd string) enginekit.ProcessSpec
@@ -178,20 +180,22 @@ type QuotaExtension interface {
 
 // Options 允许测试注入外部依赖与时间源。
 type Options struct {
-	Resolve            ResolveFunc
-	Spawn              SpawnFunc
-	NowFunc            func() time.Time
-	WatchdogClock      WatchdogClock
-	SelfExecutable     string
-	IdleTimeout        time.Duration
-	CommandsWait       time.Duration
-	UsageWait          time.Duration
-	TitleTimeout       time.Duration
-	StallTickInterval  time.Duration
-	StallDiagThreshold time.Duration
-	StallBackoffs      []time.Duration
-	StallLogFunc       func(line string)
-	DisconnectBackoffs []time.Duration
+	Resolve             ResolveFunc
+	Spawn               SpawnFunc
+	NowFunc             func() time.Time
+	WatchdogClock       WatchdogClock
+	SelfExecutable      string
+	IdleTimeout         time.Duration
+	CommandsWait        time.Duration
+	UsageWait           time.Duration
+	TitleTimeout        time.Duration
+	StallTickInterval   time.Duration
+	StallDiagThreshold  time.Duration
+	StallBackoffs       []time.Duration
+	StallLogFunc        func(line string)
+	DisconnectBackoffs  []time.Duration
+	SnapshotDescendants func(ctx context.Context, rootPID int) map[int]struct{}
+	KillNewDescendants  func(rootPID int, baseline map[int]struct{}, grace time.Duration) int
 }
 
 // ResolveBinarySpec 构造该引擎对应的零子进程二进制解析规格。

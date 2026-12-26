@@ -203,6 +203,21 @@ func (p *Plugin) handleUIAction(ctx context.Context, req pluginapi.UIActionReque
 			}
 		}
 
+		rawAutoCompactEnabled := cur.AutoCompactEnabled
+		rawAutoCompactPct := cur.AutoCompactThresholdPct
+		if _, _, canCompact := supportsCompactionDialect(p.cfg.Engine.Dialect); canCompact {
+			if v, ok := values[FieldAutoCompactEnabled]; ok {
+				if b, ok2 := parseActionBool(v); ok2 {
+					rawAutoCompactEnabled = b
+				}
+			}
+			if v, ok := values[FieldAutoCompactThresholdPct]; ok {
+				if n, ok2 := parseActionInt(v); ok2 {
+					rawAutoCompactPct = n
+				}
+			}
+		}
+
 		saved, retired, err := p.applySaveSettings(ctx, host, saveSettingsInput{
 			OverridePath:              rawOverride,
 			AutoTitleMode:             rawAutoTitle,
@@ -211,6 +226,8 @@ func (p *Plugin) handleUIAction(ctx context.Context, req pluginapi.UIActionReque
 			SSEStallRecoveryEnabled:   rawStallEnabled,
 			SSEStallThresholdSec:      rawStallThreshold,
 			SSEStallMaxRetries:        rawStallRetries,
+			AutoCompactEnabled:        rawAutoCompactEnabled,
+			AutoCompactThresholdPct:   rawAutoCompactPct,
 		})
 		if err != nil {
 			p.mu.Lock()
@@ -222,6 +239,8 @@ func (p *Plugin) handleUIAction(ctx context.Context, req pluginapi.UIActionReque
 				SSEStallRecoveryEnabled:   rawStallEnabled,
 				SSEStallThresholdSec:      "sec_" + strconv.Itoa(rawStallThreshold),
 				SSEStallMaxRetries:        "retry_" + strconv.Itoa(rawStallRetries),
+				AutoCompactEnabled:        rawAutoCompactEnabled,
+				AutoCompactThresholdPct:   "pct_" + strconv.Itoa(rawAutoCompactPct),
 			}
 			p.formError = msgFormSaveFailedPrefix + err.Error()
 			p.formSuccess = ""
@@ -337,6 +356,8 @@ func (p *Plugin) buildSettingsState(ctx context.Context, host *pluginsdk.Host) N
 		SSEStallRecoveryEnabled:   settings.SSEStallRecoveryEnabled,
 		SSEStallThresholdSec:      "sec_" + strconv.Itoa(settings.SSEStallThresholdSec),
 		SSEStallMaxRetries:        "retry_" + strconv.Itoa(settings.SSEStallMaxRetries),
+		AutoCompactEnabled:        settings.AutoCompactEnabled,
+		AutoCompactThresholdPct:   "pct_" + strconv.Itoa(settings.AutoCompactThresholdPct),
 	}
 	if p.formDraft != nil {
 		form = *p.formDraft
@@ -394,6 +415,8 @@ type saveSettingsInput struct {
 	SSEStallRecoveryEnabled   bool
 	SSEStallThresholdSec      int
 	SSEStallMaxRetries        int
+	AutoCompactEnabled        bool
+	AutoCompactThresholdPct   int
 }
 
 func (p *Plugin) applySaveSettings(ctx context.Context, host *pluginsdk.Host, in saveSettingsInput) (NormalizedSettings, int, error) {
@@ -427,6 +450,16 @@ func (p *Plugin) applySaveSettings(ctx context.Context, host *pluginsdk.Host, in
 		}
 	}
 
+	autoCompactEnabled := false
+	autoCompactPct := DefaultAutoCompactThresholdPct
+	if _, _, canCompact := supportsCompactionDialect(p.cfg.Engine.Dialect); canCompact {
+		autoCompactEnabled = in.AutoCompactEnabled
+		autoCompactPct, err = ValidateAutoCompactThresholdPct(in.AutoCompactThresholdPct)
+		if err != nil {
+			return NormalizedSettings{}, 0, err
+		}
+	}
+
 	next := NormalizedSettings{
 		OverridePath:              vOver,
 		AutoTitleMode:             autoTitleMode,
@@ -435,6 +468,8 @@ func (p *Plugin) applySaveSettings(ctx context.Context, host *pluginsdk.Host, in
 		SSEStallRecoveryEnabled:   stallEnabled,
 		SSEStallThresholdSec:      thresholdSec,
 		SSEStallMaxRetries:        maxRetries,
+		AutoCompactEnabled:        autoCompactEnabled,
+		AutoCompactThresholdPct:   autoCompactPct,
 	}
 	pathChanged, err := p.saveSettings(ctx, host, next)
 	if err != nil {
@@ -503,6 +538,7 @@ func parseActionInt(v any) (int, bool) {
 		trimmed := strings.TrimSpace(x)
 		trimmed = strings.TrimPrefix(trimmed, "sec_")
 		trimmed = strings.TrimPrefix(trimmed, "retry_")
+		trimmed = strings.TrimPrefix(trimmed, "pct_")
 		if n, err := strconv.Atoi(trimmed); err == nil {
 			return n, true
 		}

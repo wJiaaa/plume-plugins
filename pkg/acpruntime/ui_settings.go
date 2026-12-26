@@ -25,6 +25,8 @@ const (
 	FieldSSEStallRecoveryEnabled   = "sse_stall_recovery_enabled"
 	FieldSSEStallThresholdSec      = "sse_stall_threshold_sec"
 	FieldSSEStallMaxRetries        = "sse_stall_max_retries"
+	FieldAutoCompactEnabled        = "auto_compact_enabled"
+	FieldAutoCompactThresholdPct   = "auto_compact_threshold_pct"
 
 	maxDisplayModels = 24
 )
@@ -38,6 +40,8 @@ type SettingsFormValues struct {
 	SSEStallRecoveryEnabled   bool
 	SSEStallThresholdSec      string
 	SSEStallMaxRetries        string
+	AutoCompactEnabled        bool
+	AutoCompactThresholdPct   string
 }
 
 // NativeSettingsState 聚合生成单引擎 native_settings 原生 UI 文档所需的全部状态。
@@ -311,6 +315,36 @@ func buildSingleEnginePreferenceNodes(m uiMessages, st NativeSettingsState) []ui
 					{ID: "retry_1", Label: m.optSSEStallRetry1},
 					{ID: "retry_2", Label: m.optSSEStallRetry2},
 					{ID: "retry_3", Label: m.optSSEStallRetry3},
+				},
+			},
+		)
+	}
+
+	if _, _, canCompact := supportsCompactionDialect(st.Engine.Dialect); canCompact {
+		if len(nodes) > 0 {
+			nodes = append(nodes, uischema.Node{Kind: uischema.NodeDivider})
+		}
+		pctVal := normalizeSelectValue(st.Form.AutoCompactThresholdPct, []string{"pct_75", "pct_80", "pct_85", "pct_90", "pct_95"}, "pct_90")
+		nodes = append(nodes,
+			uischema.Node{
+				Kind:    uischema.NodeToggle,
+				ID:      FieldAutoCompactEnabled,
+				Label:   m.fieldAutoCompactEnabled,
+				Value:   st.Form.AutoCompactEnabled,
+				Tooltip: m.tipAutoCompactEnabled,
+			},
+			uischema.Node{
+				Kind:    uischema.NodeSelect,
+				ID:      FieldAutoCompactThresholdPct,
+				Label:   m.fieldAutoCompactThreshold,
+				Value:   pctVal,
+				Tooltip: m.tipAutoCompactThreshold,
+				Options: []uischema.Option{
+					{ID: "pct_75", Label: m.optAutoCompactPct75},
+					{ID: "pct_80", Label: m.optAutoCompactPct80},
+					{ID: "pct_85", Label: m.optAutoCompactPct85},
+					{ID: "pct_90", Label: m.optAutoCompactPct90},
+					{ID: "pct_95", Label: m.optAutoCompactPct95},
 				},
 			},
 		)

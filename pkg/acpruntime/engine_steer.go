@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/wJiaaa/plume-plugins/pkg/acpkit"
+	"github.com/wJiaaa/plume-plugins/pkg/enginekit"
 	"github.com/wJiaaa/plume/pkg/pluginapi"
 	"github.com/wJiaaa/plume/pkg/pluginsdk"
 )
@@ -269,6 +270,58 @@ func (p *Plugin) cancelTurn(_ context.Context, body pluginapi.EngineTurnCancelBo
 	return nil
 }
 
+func (p *Plugin) startDescendantBaseline(pid int) <-chan map[int]struct{} {
+	if pid <= 0 {
+		return nil
+	}
+	snapFn := p.opts.SnapshotDescendants
+	if snapFn == nil {
+		snapFn = enginekit.SnapshotDescendantPIDs
+	}
+	ch := make(chan map[int]struct{}, 1)
+	go func() {
+		ch <- snapFn(context.Background(), pid)
+		close(ch)
+	}()
+	return ch
+}
+
+func (p *Plugin) cleanupTurnDescendants(
+	profileKey, turnID, nativeID string,
+	procPID int,
+	baselineCh <-chan map[int]struct{},
+	bgGuard *BackgroundTaskGuard,
+) {
+	if procPID <= 0 || baselineCh == nil {
+		return
+	}
+	// 共享连接池内若仍有同 profile 的并发兄弟回合，严禁按进程树差集强杀以免误伤其他会话命令。
+	if p.otherActiveTurnsOnProfile(profileKey, turnID) > 0 {
+		return
+	}
+	// 存在常驻 daemon/cron 保护时跳过差集强杀，避免误伤用户主动启用的后台服务。
+	if bgGuard != nil && bgGuard.Scope(nativeID) == BackgroundGuardTransport {
+		return
+	}
+	timer := time.NewTimer(200 * time.Millisecond)
+	defer timer.Stop()
+	var baseline map[int]struct{}
+	select {
+	case b := <-baselineCh:
+		baseline = b
+	case <-timer.C:
+		return
+	}
+	if baseline == nil || p.otherActiveTurnsOnProfile(profileKey, turnID) > 0 {
+		return
+	}
+	killFn := p.opts.KillNewDescendants
+	if killFn == nil {
+		killFn = enginekit.KillNewDescendants
+	}
+	killFn(procPID, baseline, 250*time.Millisecond)
+}
+
 func (p *Plugin) triggerTurnCancel(rec *activeTurnRecord, pool *acpkit.SharedServerPool) {
 	rec.cancelOnce.Do(func() {
 		rec.mu.Lock()
@@ -276,6 +329,10 @@ func (p *Plugin) triggerTurnCancel(rec *activeTurnRecord, pool *acpkit.SharedSer
 		nativeID := rec.nativeSessionID
 		conn := rec.conn
 		profileKey := rec.profileKey
+		turnID := rec.turnID
+		procPID := rec.procPID
+		baselineCh := rec.procBaselineCh
+		bgGuard := rec.bgGuard
 		promptDone := rec.promptDone
 		cancelFn := rec.cancel
 		interactCancel := rec.interactCancel
@@ -302,6 +359,8 @@ func (p *Plugin) triggerTurnCancel(rec *activeTurnRecord, pool *acpkit.SharedSer
 				res = conn.CancelWithGrace(context.Background(), nativeID, promptDone, turnCancelGrace)
 			}
 			if res.Converged() {
+				// 远端响应了 session/cancel 且共享进程存活时，在无并发兄弟回合前提下清理本轮新派生的孤儿命令。
+				p.cleanupTurnDescendants(profileKey, turnID, nativeID, procPID, baselineCh, bgGuard)
 				return
 			}
 			activeSessions := 1

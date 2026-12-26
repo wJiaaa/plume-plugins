@@ -124,10 +124,11 @@ func (p *Plugin) runOneshotTurn(ctx context.Context, run pluginsdk.EngineTurnRun
 		Text:       res.Text,
 	}
 	if res.Usage != nil {
-		out.InputTokens = res.Usage.InputTokens
-		out.OutputTokens = res.Usage.OutputTokens
-		out.CacheReadTokens = res.Usage.CachedReadTokens
-		out.CacheWriteTokens = res.Usage.CachedWriteTokens
+		norm := acpkit.NormalizePromptUsage(res.Usage)
+		out.InputTokens = norm.InputTokens
+		out.OutputTokens = norm.OutputTokens
+		out.CacheReadTokens = norm.CacheReadTokens
+		out.CacheWriteTokens = norm.CacheWriteTokens
 	}
 	return SanitizeTurnResult(out), nil
 }
@@ -169,6 +170,9 @@ func (p *Plugin) executeTurnAttempt(
 		permissionMode: strings.TrimSpace(req.PermissionMode),
 		readOnly:       req.ReadOnly,
 		conn:           entry.Conn,
+		procPID:        entry.PID,
+		procBaselineCh: p.startDescendantBaseline(entry.PID),
+		bgGuard:        p.backgroundGuardFor(entry.Conn),
 		promptDone:     promptDone,
 		cancel:         promptCancel,
 		interactCtx:    interactCtx,
@@ -246,6 +250,9 @@ func (p *Plugin) executeTurnAttempt(
 		sysDelivery = ResolveSystemPromptDelivery(engine.Dialect, &entry.InitResult, req.SystemPromptAppend)
 		rec.mu.Lock()
 		rec.conn = entry.Conn
+		rec.procPID = entry.PID
+		rec.procBaselineCh = p.startDescendantBaseline(entry.PID)
+		rec.bgGuard = p.backgroundGuardFor(entry.Conn)
 		rec.mu.Unlock()
 		stream.setCodec(entry.Conn.Codec())
 		stream.setMCPBridge(entry.Conn.MCPBridge())
@@ -407,6 +414,35 @@ func (p *Plugin) executeTurnAttempt(
 	if !isNewSession {
 		prevSysText = p.lastSystemPromptFor(req.SessionID)
 	}
+	if !isNewSession && !req.ResetSession && settings.AutoCompactEnabled && !strings.HasPrefix(strings.TrimSpace(effectiveUserText), "/") {
+		if rpcMethod, slashCmd, canCompact := supportsCompactionDialect(engine.Dialect); canCompact {
+			prevPeak := persistedPeak(persisted, false)
+			win := p.knownContextWindow(effectiveModelID)
+			if shouldAutoCompactBeforeTurn(settings.AutoCompactEnabled, settings.AutoCompactThresholdPct, prevPeak, win) {
+				compacted, cmpErr := p.runPreTurnAutoCompact(promptCtx, entry.Conn, sessRes.SessionID, rpcMethod, slashCmd, stream)
+				if rec.wasCancelled() || errors.Is(cmpErr, context.Canceled) {
+					close(promptDone)
+					rec.mu.Lock()
+					rec.closed = true
+					rec.mu.Unlock()
+					return SanitizeTurnResult(pluginapi.EngineTurnResult{StopReason: "aborted"}), false
+				}
+				if cmpErr != nil {
+					stream.emit(pluginapi.EngineTurnEvent{
+						Kind: "warning",
+						Text: msgAutoCompactFailed(engine.DisplayName, cmpErr.Error()),
+					})
+				} else if compacted {
+					pendingReinject = true
+				}
+			}
+		}
+	}
+	maxBriefingTokens := 0
+	if win := p.knownContextWindow(effectiveModelID); win > 0 {
+		maxBriefingTokens = max(2048, win/4)
+	}
+	maxBriefingBytes := computeBriefingByteBudget(engine.PromptBudgetBytes, p.cfg.Hooks.PreprocessPrompt != nil, req.SystemPromptAppend, effectiveUserText)
 	assembled := AssembleTurnPrompt(enginekit.PromptAssemblyInput{
 		UserText:                      effectiveUserText,
 		Briefing:                      req.Briefing,
@@ -418,6 +454,8 @@ func (p *Plugin) executeTurnAttempt(
 		BriefingAlreadyDelivered:      briefingAlreadyDelivered,
 		PendingSystemReinject:         pendingReinject,
 		SystemPromptSupportedNatively: isNewSession && (sysDelivery.V2Param != nil || len(sysDelivery.SessionMeta) > 0),
+		MaxBriefingBytes:              maxBriefingBytes,
+		MaxBriefingTokens:             maxBriefingTokens,
 	}, p.cfg.Hooks.DefuseSlash, knownCmds)
 	prefixText := assembled.PrefixText
 	deliveredBriefing := assembled.DeliveredBriefing
@@ -565,10 +603,11 @@ func (p *Plugin) executeTurnAttempt(
 		}
 	}
 	if promptRes.Usage != nil {
-		out.InputTokens = promptRes.Usage.InputTokens
-		out.OutputTokens = promptRes.Usage.OutputTokens
-		out.CacheReadTokens = promptRes.Usage.CachedReadTokens
-		out.CacheWriteTokens = promptRes.Usage.CachedWriteTokens
+		norm := acpkit.NormalizePromptUsage(promptRes.Usage)
+		out.InputTokens = norm.InputTokens
+		out.OutputTokens = norm.OutputTokens
+		out.CacheReadTokens = norm.CacheReadTokens
+		out.CacheWriteTokens = norm.CacheWriteTokens
 	}
 	return SanitizeTurnResult(out), false
 }

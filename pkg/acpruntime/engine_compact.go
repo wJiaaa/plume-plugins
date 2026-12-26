@@ -15,20 +15,81 @@ import (
 	"github.com/wJiaaa/plume/pkg/pluginsdk"
 )
 
+func supportsCompactionDialect(d acpkit.Dialect) (rpcMethod, slashCmd string, ok bool) {
+	cd, has := d.(acpkit.CompactionDialect)
+	if !has || cd == nil {
+		return "", "", false
+	}
+	rpcMethod = strings.TrimSpace(cd.CompactMethod())
+	slashCmd = strings.TrimSpace(cd.CompactSlashCommand())
+	return rpcMethod, slashCmd, rpcMethod != "" || slashCmd != ""
+}
+
+func shouldAutoCompactBeforeTurn(enabled bool, thresholdPct, peakTokens, windowTokens int) bool {
+	if !enabled || thresholdPct < MinAutoCompactThresholdPct || peakTokens <= 0 || windowTokens <= 0 {
+		return false
+	}
+	return peakTokens*100 >= windowTokens*thresholdPct
+}
+
+func (p *Plugin) runPreTurnAutoCompact(
+	promptCtx context.Context,
+	conn *acpkit.Connection,
+	nativeSessionID, rpcMethod, slashCmd string,
+	stream *turnStreamState,
+) (bool, error) {
+	if conn == nil || strings.TrimSpace(nativeSessionID) == "" {
+		return false, nil
+	}
+	stream.beginPreTurnCompact()
+	var (
+		rpcErr    error
+		rpcDocSum string
+	)
+	if rpcMethod != "" {
+		var rawResp json.RawMessage
+		rawResp, rpcErr = conn.SessionCompact(promptCtx, nativeSessionID, nil, 180*time.Second)
+		if rpcErr == nil && len(rawResp) > 0 {
+			var doc map[string]any
+			if json.Unmarshal(rawResp, &doc) == nil {
+				rpcDocSum, _ = extractCompactionSummary(doc["summary"])
+			}
+		}
+	} else {
+		_, rpcErr = conn.RunPromptTurn(promptCtx, nativeSessionID, []acpkit.ContentBlock{
+			{Type: "text", Text: slashCmd},
+		}, nil, 180*time.Second)
+	}
+	summary, errMsg, alreadyEmitted, win := stream.endPreTurnCompact()
+	if rpcErr != nil {
+		return false, rpcErr
+	}
+	if errMsg != "" {
+		return false, fmt.Errorf("%s", errMsg)
+	}
+	if rpcDocSum != "" {
+		summary = rpcDocSum
+	}
+	stream.markCompacted()
+	if !alreadyEmitted {
+		finalText := truncatePayloadText(strings.TrimSpace(summary), safeEventSingleBudget, safePayloadJSONBudget)
+		stream.emit(pluginapi.EngineTurnEvent{
+			Kind:         "compaction",
+			Text:         finalText,
+			WindowTokens: win,
+		})
+	}
+	return true, nil
+}
+
 func (p *Plugin) runCompactTurn(ctx context.Context, run pluginsdk.EngineTurnRun) (pluginapi.EngineTurnResult, error) {
 	req := run.Request
 	if err := p.validateRequestEngineID(req.EngineID); err != nil {
 		return pluginapi.EngineTurnResult{}, err
 	}
 	engine := p.cfg.Engine
-	cd, hasCompDialect := engine.Dialect.(acpkit.CompactionDialect)
-	compactRPCMethod := ""
-	compactCommand := ""
-	if hasCompDialect && cd != nil {
-		compactRPCMethod = strings.TrimSpace(cd.CompactMethod())
-		compactCommand = strings.TrimSpace(cd.CompactSlashCommand())
-	}
-	if compactCommand == "" && compactRPCMethod == "" {
+	compactRPCMethod, compactCommand, canCompact := supportsCompactionDialect(engine.Dialect)
+	if !canCompact {
 		return pluginapi.EngineTurnResult{}, pluginapi.NewError(
 			pluginapi.CodeUnsupported,
 			fmt.Sprintf("%s does not support context compaction", engine.DisplayName),
@@ -381,8 +442,14 @@ func (s *turnStreamState) handleCompactionUpdate(upd acpkit.RawSessionUpdate) {
 	case "failed", "error", "cancelled", "canceled":
 		s.mu.Lock()
 		s.compactDraft.Reset()
+		preTurn := s.preTurnCompacting
+		if preTurn {
+			s.preTurnCompactErr = "Context compaction failed."
+		}
 		s.mu.Unlock()
-		s.emit(pluginapi.EngineTurnEvent{Kind: "compaction", IsError: true, Text: "Context compaction failed."})
+		if !preTurn {
+			s.emit(pluginapi.EngineTurnEvent{Kind: "compaction", IsError: true, Text: "Context compaction failed."})
+		}
 	case "completed", "done":
 		s.mu.Lock()
 		finalSummary := strings.TrimSpace(summaryText)
@@ -392,6 +459,9 @@ func (s *turnStreamState) handleCompactionUpdate(upd acpkit.RawSessionUpdate) {
 		s.compactDraft.Reset()
 		s.compacted = true
 		s.peakContextTokens = 0
+		if s.preTurnCompacting {
+			s.preTurnCompactEmitted = true
+		}
 		s.mu.Unlock()
 		s.emit(pluginapi.EngineTurnEvent{Kind: "compaction", Text: finalSummary})
 	default:

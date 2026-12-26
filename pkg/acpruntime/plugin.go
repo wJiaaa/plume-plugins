@@ -27,6 +27,9 @@ type activeTurnRecord struct {
 	permissionMode  string
 	readOnly        bool
 	conn            *acpkit.Connection
+	procPID         int
+	procBaselineCh  <-chan map[int]struct{}
+	bgGuard         *BackgroundTaskGuard
 	promptDone      chan struct{}
 	cancel          context.CancelFunc
 	interactCtx     context.Context

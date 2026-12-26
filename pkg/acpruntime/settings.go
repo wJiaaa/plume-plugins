@@ -23,6 +23,8 @@ const (
 	SettingKeySSEStallRecoveryEnabled   = "sse_stall_recovery_enabled"
 	SettingKeySSEStallThresholdSec      = "sse_stall_threshold_sec"
 	SettingKeySSEStallMaxRetries        = "sse_stall_max_retries"
+	SettingKeyAutoCompactEnabled        = "auto_compact_enabled"
+	SettingKeyAutoCompactThresholdPct   = "auto_compact_threshold_pct"
 
 	DefaultDisconnectRecoveryEnabled = true
 	DefaultDisconnectMaxRetries      = 2
@@ -36,6 +38,11 @@ const (
 	DefaultSSEStallMaxRetries      = 2
 	MinSSEStallMaxRetries          = 1
 	MaxSSEStallMaxRetries          = 5
+
+	DefaultAutoCompactEnabled      = false
+	DefaultAutoCompactThresholdPct = 90
+	MinAutoCompactThresholdPct     = 70
+	MaxAutoCompactThresholdPct     = 95
 
 	SessionKeyACPSession    = "acp_session"
 	AutoTitleModeNativeOnly = "native_only"
@@ -52,6 +59,8 @@ type NormalizedSettings struct {
 	SSEStallRecoveryEnabled   bool   `json:"sseStallRecoveryEnabled"`
 	SSEStallThresholdSec      int    `json:"sseStallThresholdSec"`
 	SSEStallMaxRetries        int    `json:"sseStallMaxRetries"`
+	AutoCompactEnabled        bool   `json:"autoCompactEnabled"`
+	AutoCompactThresholdPct   int    `json:"autoCompactThresholdPct"`
 }
 
 // ValidateOverridePath 校验可选 CLI 覆盖路径（空串允许，非空须为绝对路径且不含控制字符/相对穿越）。
@@ -119,6 +128,17 @@ func ValidateSSEStallMaxRetries(n int) (int, error) {
 		return 0, errors.New(msgInvalidSSEStallMaxRetries(n))
 	}
 	return n, nil
+}
+
+// ValidateAutoCompactThresholdPct 校验主动代压上下文占用阈值百分比（0 归为默认值 90%，允许 70–95%）。
+func ValidateAutoCompactThresholdPct(pct int) (int, error) {
+	if pct == 0 {
+		return DefaultAutoCompactThresholdPct, nil
+	}
+	if pct < MinAutoCompactThresholdPct || pct > MaxAutoCompactThresholdPct {
+		return 0, errors.New(msgInvalidAutoCompactThreshold(pct))
+	}
+	return pct, nil
 }
 
 func isAbsOrWinPath(p string) bool {
@@ -191,6 +211,8 @@ func defaultSettings() NormalizedSettings {
 		SSEStallRecoveryEnabled:   DefaultSSEStallRecoveryEnabled,
 		SSEStallThresholdSec:      DefaultSSEStallThresholdSec,
 		SSEStallMaxRetries:        DefaultSSEStallMaxRetries,
+		AutoCompactEnabled:        DefaultAutoCompactEnabled,
+		AutoCompactThresholdPct:   DefaultAutoCompactThresholdPct,
 	}
 }
 
@@ -285,6 +307,16 @@ func (p *Plugin) getSettings(ctx context.Context, host *pluginsdk.Host) Normaliz
 				}
 			}
 		}
+		if _, _, canCompact := supportsCompactionDialect(p.cfg.Engine.Dialect); canCompact {
+			if enabled, ok := readBoolSetting(ctx, host, SettingKeyAutoCompactEnabled); ok {
+				s.AutoCompactEnabled = enabled
+			}
+			if pct, ok := readIntSetting(ctx, host, SettingKeyAutoCompactThresholdPct); ok {
+				if v, err := ValidateAutoCompactThresholdPct(pct); err == nil {
+					s.AutoCompactThresholdPct = v
+				}
+			}
+		}
 	}
 	p.mu.Lock()
 	cp := s
@@ -318,6 +350,14 @@ func (p *Plugin) saveSettings(ctx context.Context, host *pluginsdk.Host, next No
 				return false, err
 			}
 			if err := host.Settings().Set(ctx, SettingKeySSEStallMaxRetries, next.SSEStallMaxRetries); err != nil {
+				return false, err
+			}
+		}
+		if _, _, canCompact := supportsCompactionDialect(p.cfg.Engine.Dialect); canCompact {
+			if err := host.Settings().Set(ctx, SettingKeyAutoCompactEnabled, next.AutoCompactEnabled); err != nil {
+				return false, err
+			}
+			if err := host.Settings().Set(ctx, SettingKeyAutoCompactThresholdPct, next.AutoCompactThresholdPct); err != nil {
 				return false, err
 			}
 		}

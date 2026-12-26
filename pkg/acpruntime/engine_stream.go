@@ -51,6 +51,9 @@ type turnStreamState struct {
 	peakContextTokens      int
 	sawUsageAfterText      bool
 	compacted              bool
+	preTurnCompacting      bool
+	preTurnCompactEmitted  bool
+	preTurnCompactErr      string
 	poisoned               bool
 	fatalNoticeErr         string
 	verificationReq        bool
@@ -442,10 +445,49 @@ func (s *turnStreamState) handleNotification(method string, params json.RawMessa
 	}
 }
 
+func (s *turnStreamState) beginPreTurnCompact() {
+	s.mu.Lock()
+	s.preTurnCompacting = true
+	s.preTurnCompactEmitted = false
+	s.preTurnCompactErr = ""
+	s.compactDraft.Reset()
+	s.mu.Unlock()
+}
+
+func (s *turnStreamState) endPreTurnCompact() (summary, errMsg string, alreadyEmitted bool, winTokens int) {
+	s.mu.Lock()
+	s.preTurnCompacting = false
+	summary = strings.TrimSpace(s.compactDraft.String())
+	s.compactDraft.Reset()
+	errMsg = s.preTurnCompactErr
+	s.preTurnCompactErr = ""
+	alreadyEmitted = s.preTurnCompactEmitted
+	s.preTurnCompactEmitted = false
+	winTokens = s.knownContextWindow
+	s.mu.Unlock()
+	return summary, errMsg, alreadyEmitted, winTokens
+}
+
+func (s *turnStreamState) markCompacted() {
+	s.mu.Lock()
+	s.compacted = true
+	s.peakContextTokens = 0
+	s.mu.Unlock()
+}
+
+func (s *turnStreamState) isPreTurnCompacting() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.preTurnCompacting
+}
+
 func (s *turnStreamState) handleSessionUpdate(upd acpkit.RawSessionUpdate) {
 	kind := strField(upd, "sessionUpdate", "type")
 	switch kind {
 	case "agent_thought_chunk":
+		if s.isPreTurnCompacting() {
+			return
+		}
 		if txt := extractChunkText(upd); txt != "" {
 			s.touchActivity()
 			s.mu.Lock()
@@ -456,6 +498,12 @@ func (s *turnStreamState) handleSessionUpdate(upd acpkit.RawSessionUpdate) {
 	case "agent_message_chunk":
 		if txt := extractChunkText(upd); txt != "" {
 			s.touchActivity()
+			if s.isPreTurnCompacting() {
+				s.mu.Lock()
+				appendBounded(&s.compactDraft, txt)
+				s.mu.Unlock()
+				return
+			}
 			s.handleMessageChunk(txt)
 		}
 	case "tool_call", "tool_call_update":
