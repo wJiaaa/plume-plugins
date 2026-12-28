@@ -14,7 +14,6 @@ import {
   IDLE_FLIGHT,
   aspectOfItem,
   buildFilterChips,
-  buildSessionOptionsJSON,
   clampPanelWidth,
   estimateStageRectFor,
   groupByLocalDay,
@@ -47,7 +46,6 @@ import type {
   GalleryItem,
   GalleryViewCache,
   RectBox,
-  SessionOption,
 } from "./types"
 
 export default function GalleryPage() {
@@ -79,9 +77,6 @@ export default function GalleryPage() {
   const [counts, setCounts] = createSignal<Record<string, number>>(
     cached?.counts || { all: 0, generated: 0, annotated: 0, screenshot: 0 },
   )
-  const [sessions, setSessions] = createSignal<SessionOption[]>(
-    Array.isArray(cached?.sessions) ? cached!.sessions! : [],
-  )
   const [emptyLibrary, setEmptyLibrary] = createSignal<boolean>(
     cached?.emptyLibrary !== undefined ? Boolean(cached.emptyLibrary) : false,
   )
@@ -90,7 +85,6 @@ export default function GalleryPage() {
   const [errorText, setErrorText] = createSignal<string>("")
 
   const [category, setCategory] = createSignal<GalleryCategory>("all")
-  const [selectedSession, setSelectedSession] = createSignal<string>("")
   const [searchQuery, setSearchQuery] = createSignal<string>("")
 
   const [panelWidth, setPanelWidth] = createSignal<number>(
@@ -144,7 +138,6 @@ export default function GalleryPage() {
     saveGalleryCache({
       items: allItems().slice(0, 200),
       counts: counts(),
-      sessions: sessions(),
       emptyLibrary: emptyLibrary(),
       hasMore: hasMore(),
       panelWidth: panelWidth(),
@@ -162,13 +155,12 @@ export default function GalleryPage() {
 
   const visibleItems = createMemo<GalleryItem[]>(() => {
     const cat = category()
-    const sid = selectedSession()
     const q = searchQuery()
     const srv = serverFilteredItems()
-    if (hasMore() && srv !== null && (cat !== "all" || sid !== "" || q.trim() !== "")) {
+    if (hasMore() && srv !== null && (cat !== "all" || q.trim() !== "")) {
       return srv
     }
-    return allItems().filter((it) => matchesGalleryFilter(it, cat, sid, q))
+    return allItems().filter((it) => matchesGalleryFilter(it, cat, q))
   })
 
   const gridWidth = createMemo(() => {
@@ -190,8 +182,6 @@ export default function GalleryPage() {
       ),
     }))
   })
-
-  const sessionOptionsJSON = createMemo(() => buildSessionOptionsJSON(sessions(), copy()))
 
   const loadPanelWidth = async () => {
     try {
@@ -233,19 +223,17 @@ export default function GalleryPage() {
       return
     }
     const cat = category()
-    const sid = selectedSession()
     const q = searchQuery().trim()
-    if (cat === "all" && !sid && !q) {
+    if (cat === "all" && !q) {
       setServerFilteredItems(null)
       return
     }
     const gen = ++filterGen
     try {
-      const res = await fetchGalleryList({ kind: cat, sessionId: sid, query: q })
+      const res = await fetchGalleryList({ kind: cat, query: q })
       if (disposed || gen !== filterGen) return
       setServerFilteredItems(Array.isArray(res?.items) ? res.items : [])
       if (res?.counts) setCounts(res.counts)
-      if (Array.isArray(res?.sessions)) setSessions(res.sessions)
     } catch (err: any) {
       if (!disposed && gen === filterGen) {
         setErrorText(String(err?.message || err || "Search failed"))
@@ -267,12 +255,10 @@ export default function GalleryPage() {
       setHasMore(Boolean(res?.hasMore))
       setEmptyLibrary(Boolean(res?.emptyLibrary))
       if (res?.counts) setCounts(res.counts)
-      setSessions(Array.isArray(res?.sessions) ? res.sessions : [])
       setLoadingList(false)
       persistCache({
         items: items.slice(0, 200),
         counts: res?.counts,
-        sessions: res?.sessions,
         emptyLibrary: Boolean(res?.emptyLibrary),
         hasMore: Boolean(res?.hasMore),
       })
@@ -288,7 +274,7 @@ export default function GalleryPage() {
           void loadDetail(refreshed)
         }
       }
-      if (Boolean(res?.hasMore) && (category() !== "all" || selectedSession() !== "" || searchQuery().trim() !== "")) {
+      if (Boolean(res?.hasMore) && (category() !== "all" || searchQuery().trim() !== "")) {
         void runServerFilterIfNeeded()
       }
     } catch (err: any) {
@@ -536,9 +522,7 @@ export default function GalleryPage() {
   }
 
   const filterChips = createMemo(() => buildFilterChips(copy(), counts()))
-  const hasActiveFilter = createMemo(
-    () => category() !== "all" || selectedSession() !== "" || searchQuery().trim() !== "",
-  )
+  const hasActiveFilter = createMemo(() => category() !== "all" || searchQuery().trim() !== "")
 
   return (
     <Box
@@ -558,11 +542,8 @@ export default function GalleryPage() {
         visibleItems={visibleItems}
         daySections={daySections}
         counts={counts}
-        sessions={sessions}
-        sessionOptionsJSON={sessionOptionsJSON}
         filterChips={filterChips}
         category={category}
-        selectedSession={selectedSession}
         searchQuery={searchQuery}
         hasActiveFilter={hasActiveFilter}
         emptyLibrary={emptyLibrary}
@@ -583,17 +564,12 @@ export default function GalleryPage() {
           setCategory(next)
           void runServerFilterIfNeeded()
         }}
-        onUpdateSession={(next) => {
-          setSelectedSession(next)
-          void runServerFilterIfNeeded()
-        }}
         onUpdateSearch={(next) => {
           setSearchQuery(next)
           void runServerFilterIfNeeded()
         }}
         onClearAllFilters={() => {
           setCategory("all")
-          setSelectedSession("")
           setSearchQuery("")
           setServerFilteredItems(null)
         }}

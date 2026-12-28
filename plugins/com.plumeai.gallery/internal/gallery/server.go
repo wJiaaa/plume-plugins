@@ -303,7 +303,7 @@ func (s *galleryService) handleList(
 	queryFilter := strings.TrimSpace(req.Query)
 	hasFilter := kindFilter != "" || sourceFilter != "" || sessionFilter != "" || queryFilter != ""
 
-	// 优先请求当前筛选条件对应的受控资产；无筛选时一次性拉取全量（上限 2000 条）以产出分类计数与来源会话表。
+	// 优先请求当前筛选条件对应的受控资产；无筛选时一次性拉取全量（上限 2000 条）以产出分类计数基线。
 	rawItems, total, hasMore, err := fetchMediaAssets(ctx, targetHost, pluginapi.MediaAssetQueryRequest{
 		Kind:      kindFilter,
 		Source:    sourceFilter,
@@ -341,7 +341,7 @@ func (s *galleryService) handleList(
 		visibleTotal = len(items)
 	}
 
-	// 始终基于无筛选全库基线统计 counts、sessions 与 libraryTotal，避免筛选态下其他分类计数归零或来源会话下拉塌陷。
+	// 始终基于无筛选全库基线统计 counts 与 libraryTotal，避免筛选态下其他分类计数归零。
 	baselineItems := items
 	if hasFilter || includeReference {
 		if probeRaw, _, _, pErr := fetchMediaAssets(ctx, targetHost, pluginapi.MediaAssetQueryRequest{}, true); pErr == nil {
@@ -358,7 +358,7 @@ func (s *galleryService) handleList(
 		}
 	}
 
-	counts, sessions := summarizeAlbumBaseline(baselineItems)
+	counts := summarizeAlbumBaseline(baselineItems)
 	libraryTotal := counts[KindAll]
 	if !hasFilter && !includeReference && hasMore && visibleTotal > libraryTotal {
 		libraryTotal = visibleTotal
@@ -374,7 +374,6 @@ func (s *galleryService) handleList(
 		Limit:        limit,
 		HasMore:      hasMore,
 		Counts:       counts,
-		Sessions:     sessions,
 	})
 }
 

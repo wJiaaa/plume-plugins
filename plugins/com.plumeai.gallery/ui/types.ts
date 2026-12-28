@@ -34,13 +34,6 @@ export interface GalleryItem {
   extra?: Record<string, unknown> | null
 }
 
-export interface SessionOption {
-  id: string
-  title: string
-  projectName?: string
-  count: number
-}
-
 export interface GalleryListResponse {
   items: GalleryItem[]
   total: number
@@ -50,7 +43,6 @@ export interface GalleryListResponse {
   limit: number
   hasMore: boolean
   counts?: Record<string, number>
-  sessions?: SessionOption[]
 }
 
 export interface LineageNodeLayout {
@@ -116,7 +108,6 @@ export interface RectBox {
 export interface GalleryViewCache {
   items?: GalleryItem[]
   counts?: Record<string, number>
-  sessions?: SessionOption[]
   emptyLibrary?: boolean
   hasMore?: boolean
   panelWidth?: number

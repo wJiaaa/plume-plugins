@@ -14,7 +14,6 @@ import {
   PlumeIconButton,
   PlumeImageRef,
   PlumeScrollView,
-  PlumeSelect,
   PlumeTextField,
 } from "mygo/go"
 import type { GalleryCopy } from "./i18n"
@@ -29,7 +28,7 @@ import {
   type PlacedTile,
 } from "./layout"
 import { inkTint, withAlpha, type ThemeTokens } from "./theme"
-import type { GalleryCategory, GalleryItem, SessionOption } from "./types"
+import type { GalleryCategory, GalleryItem } from "./types"
 
 function GalleryTile(props: {
   item: GalleryItem
@@ -223,11 +222,8 @@ export function GalleryAlbum(props: {
   visibleItems: () => GalleryItem[]
   daySections: () => Array<{ sec: DaySection; rows: PlacedRow[] }>
   counts: () => Record<string, number>
-  sessions: () => SessionOption[]
-  sessionOptionsJSON: () => string
   filterChips: () => Array<{ id: GalleryCategory; label: string; count: number }>
   category: () => GalleryCategory
-  selectedSession: () => string
   searchQuery: () => string
   hasActiveFilter: () => boolean
   emptyLibrary: () => boolean
@@ -241,7 +237,6 @@ export function GalleryAlbum(props: {
   onRegisterTileRef: (id: string, el: any) => void
   onOpenTile: (item: GalleryItem, el: any) => void
   onUpdateCategory: (next: GalleryCategory) => void
-  onUpdateSession: (next: string) => void
   onUpdateSearch: (next: string) => void
   onClearAllFilters: () => void
   onRetryLoad: () => void
@@ -362,42 +357,26 @@ export function GalleryAlbum(props: {
                   width: "fill",
                   wrap: true,
                   align: "center",
-                  justify: "between",
-                  gap: 8,
+                  gap: 6,
                   paddingTop: 6,
                   paddingBottom: 4,
                 }}
               >
-                <Row style={{ wrap: true, align: "center", gap: 6 }}>
-                  <For each={() => props.filterChips()}>
-                    {(chip: { id: GalleryCategory; label: string; count: number }) => {
-                      const isSelected = () => props.category() === chip.id
-                      return (
-                        <PlumeButton
-                          key={`gallery-cat-${chip.id}`}
-                          text={() => `${chip.label} ${chip.count}`}
-                          size="xs"
-                          pill
-                          tone={() => (isSelected() ? "accent" : "soft")}
-                          onClick={() => props.onUpdateCategory(chip.id)}
-                        />
-                      )
-                    }}
-                  </For>
-                </Row>
-
-                <Show when={() => props.sessions().length > 0}>
-                  <PlumeSelect
-                    key="gallery-session-filter"
-                    label={() => props.copy().sessionFilterLabel}
-                    value={() => props.selectedSession()}
-                    placeholder={() => props.copy().allSessions}
-                    options={() => props.sessionOptionsJSON()}
-                    width={200}
-                    height={28}
-                    onChange={props.onUpdateSession}
-                  />
-                </Show>
+                <For each={() => props.filterChips()}>
+                  {(chip: { id: GalleryCategory; label: string; count: number }) => {
+                    const isSelected = () => props.category() === chip.id
+                    return (
+                      <PlumeButton
+                        key={`gallery-cat-${chip.id}`}
+                        text={() => `${chip.label} ${chip.count}`}
+                        size="xs"
+                        pill
+                        tone={() => (isSelected() ? "accent" : "soft")}
+                        onClick={() => props.onUpdateCategory(chip.id)}
+                      />
+                    )
+                  }}
+                </For>
               </Row>
             </Show>
 

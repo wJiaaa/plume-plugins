@@ -1,7 +1,7 @@
 {
   "manifestVersion": 2,
   "id": "com.plumeai.gallery",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "displayName": "画廊",
   "description": "浏览全站生成的图片、批注图与截屏，支持按日排版、多词搜索、衍生谱系树、全屏缩放灯箱与原地批注改图。",
   "category": "workspace",
@@ -29,7 +29,7 @@
     },
     {
       "name": "sessions.read",
-      "reason": "补全图片来源会话标题与所属项目名称，并支持按来源会话筛选"
+      "reason": "补全图片来源会话标题与所属项目名称"
     },
     {
       "name": "clipboard.write",
@@ -77,8 +77,8 @@
   "uiAssets": [
     {
       "path": "ui/GalleryAlbum.tsx",
-      "sha256": "b4d19d7778b7be47fe42af36f4e9cb6c1954eaa69ed76a62eaa7fead0f076fd0",
-      "size": 19456
+      "sha256": "844a67c5400e7c3d4bf81281f6f50e8407bde9ecc582be6dcca2411e2485311e",
+      "size": 18563
     },
     {
       "path": "ui/GalleryDetail.tsx",
@@ -102,23 +102,23 @@
     },
     {
       "path": "ui/GalleryPage.tsx",
-      "sha256": "071264fbfc3a87fe64355f4802b2a6fb1870b37b9df0ae4d6f06e2930189f4e3",
-      "size": 23072
+      "sha256": "86f9bff7016547ebc8a8858f9b7cb5b98b9bd080d178a0cf919401a49de211e5",
+      "size": 22086
     },
     {
       "path": "ui/i18n.ts",
-      "sha256": "e40409579627d2daca42e2ef97caa66f9f2ce01bfe29f0a8e19e95d721e9cf10",
-      "size": 9914
+      "sha256": "5acee4d4a997baa7615167e0b98e0e9d07111ce7b86ab2b64ebecd15bd1df230",
+      "size": 9701
     },
     {
       "path": "ui/layout.ts",
-      "sha256": "d5e57028fb36b920e292fed8c36bb4d50945080ae712af0f771f3583033edccb",
-      "size": 11254
+      "sha256": "48a7fd6167db18d394f49e38cf4ef82a93136830ad388e346a5e7b5bcbc976c6",
+      "size": 10813
     },
     {
       "path": "ui/rpc.ts",
-      "sha256": "d089edc3b5facd48335e136cf94ad59a1cca6cecae8166a9c0117f613b4bbe99",
-      "size": 8871
+      "sha256": "67c62957b827ddebeeb3b08ee9640302172fd960ad4787c3bb31837baf7c8ea5",
+      "size": 8813
     },
     {
       "path": "ui/theme.ts",
@@ -127,8 +127,8 @@
     },
     {
       "path": "ui/types.ts",
-      "sha256": "bbe38c570c253ac5e1cb6a576f8d2aaae9a271acc51508093d88874d6a0f82cd",
-      "size": 2341
+      "sha256": "c8801fee056d9e731ec6ce6441cfb07a1872578dd5c371e79fa25025077f0548",
+      "size": 2179
     }
   ]
 }

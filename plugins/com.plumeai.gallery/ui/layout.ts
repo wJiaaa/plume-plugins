@@ -1,5 +1,5 @@
 import type { GalleryCopy } from "./i18n"
-import type { GalleryCategory, GalleryItem, RectBox, SessionOption } from "./types"
+import type { GalleryCategory, GalleryItem, RectBox } from "./types"
 
 export const GALLERY_NARROW_BREAKPOINT = 760
 export const GALLERY_MAX_CONTENT_WIDTH = 1320
@@ -197,13 +197,11 @@ export function formatDurationMs(ms?: number): string {
 export function matchesGalleryFilter(
   item: GalleryItem,
   category: GalleryCategory,
-  sessionId: string,
   query: string,
 ): boolean {
   const kind = (item.kind || "generated").trim().toLowerCase()
   if (kind === "reference") return false
   if (category !== "all" && kind !== category) return false
-  if (sessionId && (item.sessionId || "").trim() !== sessionId) return false
   const needle = (query || "").trim().toLowerCase()
   if (!needle) return true
   const haystack = [
@@ -354,15 +352,6 @@ export function buildFilterChips(
     { id: "annotated", label: cp.filterAnnotated, count: c.annotated || 0 },
     { id: "screenshot", label: cp.filterScreenshot, count: c.screenshot || 0 },
   ]
-}
-
-export function buildSessionOptionsJSON(sessions: SessionOption[], cp: GalleryCopy): string {
-  const opts = [{ id: "", label: cp.allSessions }]
-  for (const s of sessions) {
-    const title = (s.title || "").trim() || cp.untitled
-    opts.push({ id: s.id, label: `${title} (${s.count})` })
-  }
-  return JSON.stringify(opts)
 }
 
 export function lookupGalleryItem(

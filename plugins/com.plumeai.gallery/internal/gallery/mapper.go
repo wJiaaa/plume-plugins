@@ -3,10 +3,8 @@ package gallery
 
 import (
 	"bytes"
-	"cmp"
 	"context"
 	"encoding/json"
-	"slices"
 	"strings"
 
 	"github.com/wJiaaa/plume/pkg/pluginapi"
@@ -252,14 +250,13 @@ func normalizeItemKind(raw string) string {
 	return low
 }
 
-func summarizeAlbumBaseline(items []GalleryItem) (map[string]int, []SessionOption) {
+func summarizeAlbumBaseline(items []GalleryItem) map[string]int {
 	counts := map[string]int{
 		KindAll:        0,
 		KindGenerated:  0,
 		KindAnnotated:  0,
 		KindScreenshot: 0,
 	}
-	sessBuckets := make(map[string]*SessionOption)
 	for _, item := range items {
 		if item.Kind == KindReference {
 			continue
@@ -273,32 +270,8 @@ func summarizeAlbumBaseline(items []GalleryItem) (map[string]int, []SessionOptio
 		case KindScreenshot:
 			counts[KindScreenshot]++
 		}
-		if sid := strings.TrimSpace(item.SessionID); sid != "" {
-			opt := sessBuckets[sid]
-			if opt == nil {
-				opt = &SessionOption{
-					ID:          sid,
-					Title:       item.SessionTitle,
-					ProjectName: item.ProjectName,
-				}
-				sessBuckets[sid] = opt
-			} else if opt.Title == "" && item.SessionTitle != "" {
-				opt.Title = item.SessionTitle
-			}
-			opt.Count++
-		}
 	}
-	sessions := make([]SessionOption, 0, len(sessBuckets))
-	for _, opt := range sessBuckets {
-		sessions = append(sessions, *opt)
-	}
-	slices.SortFunc(sessions, func(a, b SessionOption) int {
-		if a.Count != b.Count {
-			return cmp.Compare(b.Count, a.Count)
-		}
-		return cmp.Compare(a.ID, b.ID)
-	})
-	return counts, sessions
+	return counts
 }
 
 func clampListLimit(limit int) int {

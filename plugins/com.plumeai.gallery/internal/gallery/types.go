@@ -66,14 +66,6 @@ type GalleryItem struct {
 	Extra         json.RawMessage `json:"extra,omitempty"`
 }
 
-// SessionOption 描述画廊来源会话筛选下拉选项及其包含的图片数量。
-type SessionOption struct {
-	ID          string `json:"id"`
-	Title       string `json:"title"`
-	ProjectName string `json:"projectName,omitempty"`
-	Count       int    `json:"count"`
-}
-
 // ListRequest 描述 gallery.list 的分类、来源会话、多词检索与分页请求载荷。
 type ListRequest struct {
 	Kind      string `json:"kind,omitempty"`
@@ -84,17 +76,16 @@ type ListRequest struct {
 	Limit     int    `json:"limit,omitempty"`
 }
 
-// ListResponse 描述 gallery.list 返回的资产列表、分类计数、来源会话列表与空库区分标记。
+// ListResponse 描述 gallery.list 返回的资产列表、分类计数与空库区分标记。
 type ListResponse struct {
-	Items        []GalleryItem   `json:"items"`
-	Total        int             `json:"total"`
-	LibraryTotal int             `json:"libraryTotal"`
-	EmptyLibrary bool            `json:"emptyLibrary"`
-	Offset       int             `json:"offset"`
-	Limit        int             `json:"limit"`
-	HasMore      bool            `json:"hasMore"`
-	Counts       map[string]int  `json:"counts,omitempty"`
-	Sessions     []SessionOption `json:"sessions,omitempty"`
+	Items        []GalleryItem  `json:"items"`
+	Total        int            `json:"total"`
+	LibraryTotal int            `json:"libraryTotal"`
+	EmptyLibrary bool           `json:"emptyLibrary"`
+	Offset       int            `json:"offset"`
+	Limit        int            `json:"limit"`
+	HasMore      bool           `json:"hasMore"`
+	Counts       map[string]int `json:"counts,omitempty"`
 }
 
 // DetailRequest 描述 gallery.detail 的目标媒体资产查询载荷。

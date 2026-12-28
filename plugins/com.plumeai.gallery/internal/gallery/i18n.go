@@ -11,7 +11,7 @@ const (
 	manifestSlotTitleEN   = "Gallery"
 	manifestSlotDescEN    = "Browse images, lineage trees, and quick edits"
 	capReasonMediaRW      = "查询与管理受控共享作用域内的图片资产元数据与衍生血缘谱系"
-	capReasonSessionsRead = "补全图片来源会话标题与所属项目名称，并支持按来源会话筛选"
+	capReasonSessionsRead = "补全图片来源会话标题与所属项目名称"
 	capReasonClipboard    = "将选中的图片复制到系统剪贴板"
 	capReasonFilesExport  = "经用户手势确认后将图片另存为或在系统文件管理器中定位"
 	capReasonStoreRead    = "读取持久化的画廊右侧详情栏宽度偏好"

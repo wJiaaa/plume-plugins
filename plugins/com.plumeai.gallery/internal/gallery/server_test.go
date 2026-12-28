@@ -202,9 +202,6 @@ func TestGalleryListEmptyAndFilteringWithExtraPassthrough(t *testing.T) {
 		if allResp.Counts[KindGenerated] != 1 || allResp.Counts[KindAnnotated] != 1 || allResp.Counts[KindScreenshot] != 1 {
 			t.Fatalf("unexpected kind counts: %+v", allResp.Counts)
 		}
-		if len(allResp.Sessions) != 2 {
-			t.Fatalf("expected 2 session options, got %+v", allResp.Sessions)
-		}
 
 		var genItem GalleryItem
 		for _, it := range allResp.Items {
@@ -234,27 +231,27 @@ func TestGalleryListEmptyAndFilteringWithExtraPassthrough(t *testing.T) {
 			t.Fatalf("expected complete extra passthrough, got %s", string(genItem.Extra))
 		}
 
-		// Category filter must preserve full library counts & sessions so filter controls do not collapse
+		// Category filter must preserve full library counts so filter controls do not collapse
 		shotResp := callGalleryRPC[ListResponse](t, h, RPCMethodList, ListRequest{Kind: KindScreenshot})
 		if shotResp.EmptyLibrary || len(shotResp.Items) != 1 || shotResp.Items[0].ObjectID != "obj-shot-1.png" {
 			t.Fatalf("expected only screenshot item, got %+v", shotResp)
 		}
-		if shotResp.Counts[KindAll] != 3 || shotResp.Counts[KindGenerated] != 1 || shotResp.Counts[KindAnnotated] != 1 || shotResp.Counts[KindScreenshot] != 1 || len(shotResp.Sessions) != 2 {
-			t.Fatalf("category filter collapsed baseline counts/sessions: counts=%+v sessions=%+v", shotResp.Counts, shotResp.Sessions)
+		if shotResp.Counts[KindAll] != 3 || shotResp.Counts[KindGenerated] != 1 || shotResp.Counts[KindAnnotated] != 1 || shotResp.Counts[KindScreenshot] != 1 {
+			t.Fatalf("category filter collapsed baseline counts: counts=%+v", shotResp.Counts)
 		}
 
-		// Session filter must also preserve baseline counts & sessions
+		// Session filter must also preserve baseline counts
 		s1Resp := callGalleryRPC[ListResponse](t, h, RPCMethodList, ListRequest{SessionID: "s-1"})
 		if len(s1Resp.Items) != 2 {
 			t.Fatalf("expected 2 visible items for s-1 (excluding reference), got %d", len(s1Resp.Items))
 		}
-		if s1Resp.Counts[KindAll] != 3 || len(s1Resp.Sessions) != 2 {
-			t.Fatalf("session filter collapsed baseline counts/sessions: counts=%+v sessions=%+v", s1Resp.Counts, s1Resp.Sessions)
+		if s1Resp.Counts[KindAll] != 3 {
+			t.Fatalf("session filter collapsed baseline counts: counts=%+v", s1Resp.Counts)
 		}
 
-		// Multi-word search with no match must keep EmptyLibrary=false and preserve counts & sessions
+		// Multi-word search with no match must keep EmptyLibrary=false and preserve counts
 		noMatch := callGalleryRPC[ListResponse](t, h, RPCMethodList, ListRequest{Query: "neon nonexistent"})
-		if noMatch.EmptyLibrary || len(noMatch.Items) != 0 || noMatch.LibraryTotal != 3 || noMatch.Counts[KindAll] != 3 || len(noMatch.Sessions) != 2 {
+		if noMatch.EmptyLibrary || len(noMatch.Items) != 0 || noMatch.LibraryTotal != 3 || noMatch.Counts[KindAll] != 3 {
 			t.Fatalf("expected noMatch with emptyLibrary=false and preserved baseline, got %+v", noMatch)
 		}
 

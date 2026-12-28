@@ -68,7 +68,6 @@ export async function fetchGalleryDetail(item: GalleryItem): Promise<GalleryDeta
 
 export async function fetchGalleryList(opts?: {
   kind?: GalleryCategory
-  sessionId?: string
   query?: string
 }): Promise<GalleryListResponse> {
   if (!opts) {
@@ -76,7 +75,6 @@ export async function fetchGalleryList(opts?: {
   }
   return (await PlumeHost.rpc("gallery.list", {
     kind: !opts.kind || opts.kind === "all" ? "" : opts.kind,
-    sessionId: opts.sessionId || "",
     query: (opts.query || "").trim(),
   })) as GalleryListResponse
 }

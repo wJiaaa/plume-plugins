@@ -9,8 +9,6 @@ export interface GalleryCopy {
   filterGenerated: string
   filterAnnotated: string
   filterScreenshot: string
-  allSessions: string
-  sessionFilterLabel: string
   emptyTitle: string
   emptyBody: string
   noMatch: string
@@ -130,8 +128,6 @@ const zhCopy: GalleryCopy = {
   filterGenerated: "生图",
   filterAnnotated: "批注",
   filterScreenshot: "截屏",
-  allSessions: "全部对话",
-  sessionFilterLabel: "按来源对话筛选",
   emptyTitle: "还没有图片",
   emptyBody: "在对话中生成图片、标注图片或截屏后，所有图片都会自动收在这里。",
   noMatch: "没有找到相关的图片",
@@ -216,8 +212,6 @@ const enCopy: GalleryCopy = {
   filterGenerated: "Generated",
   filterAnnotated: "Annotated",
   filterScreenshot: "Screenshots",
-  allSessions: "All conversations",
-  sessionFilterLabel: "Filter by conversation",
   emptyTitle: "No pictures yet",
   emptyBody: "Images generated in chat, annotated pictures, and screenshots will all appear here.",
   noMatch: "No pictures match",
