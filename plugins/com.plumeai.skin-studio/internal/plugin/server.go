@@ -20,7 +20,7 @@ const (
 	// PluginID 是换肤工坊外部插件的反向域名唯一标识。
 	PluginID = "com.plumeai.skin-studio"
 	// PluginVersion 是本插件的语义版本，必须与 manifest.json 严格一致。
-	PluginVersion = "0.2.5"
+	PluginVersion = "0.3.0"
 	// ToolName 是暴露给 Agent 的换肤工具名。
 	ToolName = "skin_studio_theme"
 	// CommandName 是注册的斜杠命令名（/skin）。
@@ -36,6 +36,7 @@ type Options struct {
 type Plugin struct {
 	server *pluginsdk.Server
 	lib    *Library
+	scenes *Scenes
 
 	mu            sync.Mutex
 	host          *pluginsdk.Host
@@ -51,13 +52,17 @@ type Plugin struct {
 // New 构造并注册换肤工坊 v2.13 原生插件服务端。
 func New(opts Options) (*Plugin, error) {
 	p := &Plugin{
-		lib: NewLibrary(opts.Clock),
+		lib:    NewLibrary(opts.Clock),
+		scenes: newScenes(opts.Clock),
 	}
 	srv := pluginsdk.New(pluginapi.Identity{
 		ID:      PluginID,
 		Version: PluginVersion,
 		API:     pluginapi.V2_13Range,
 	})
+	if err := srv.OnStarted(func(ctx context.Context, h *pluginsdk.Host) { p.scenes.run(ctx, h, sceneRecheckEvery) }); err != nil {
+		return nil, err
+	}
 	if err := srv.OnUIMount(p.handleUIMount); err != nil {
 		return nil, err
 	}
@@ -74,6 +79,9 @@ func New(opts Options) (*Plugin, error) {
 		return nil, err
 	}
 	if err := srv.Tool(ToolName, skinStudioToolSchema(), p.handleThemeTool); err != nil {
+		return nil, err
+	}
+	if err := srv.Tool(SceneToolName, sceneToolSchema(), p.handleSceneTool); err != nil {
 		return nil, err
 	}
 	if err := srv.OnCommand(CommandName, p.handleSkinCommand); err != nil {
@@ -94,6 +102,10 @@ func (p *Plugin) Close() {}
 
 func (p *Plugin) handleUIMount(ctx context.Context, req pluginapi.UIMountRequest, h *pluginsdk.Host) error {
 	p.bindHost(h)
+	p.scenes.ensureLoaded(ctx, h)
+	if req.Kind == pluginapi.UISlotHomeBackdrop {
+		return p.scenes.mount(ctx, h, req.SurfaceID)
+	}
 	p.lib.EnsureLoaded(ctx, h)
 	st, err := h.Appearance().State(ctx)
 	if err == nil {

@@ -27,7 +27,8 @@ import {
 } from "./i18n"
 import { SkinCard, StaticSkinCard, SaveCurrentCard } from "./SkinCard"
 import { BackdropSection } from "./BackdropSection"
-import { SubDialogs, type SubDialogKind } from "./SubDialogs"
+import { PAD_STYLE, SceneSection } from "./SceneSection"
+import { SubDialogs, type DeleteTarget, type SubDialogKind } from "./SubDialogs"
 
 const emptySnapshot: StudioSnapshot = {
   locale: "zh-Hans",
@@ -41,6 +42,7 @@ const emptySnapshot: StudioSnapshot = {
   backdrop: null,
   skins: [],
   staticSkins: [],
+  scenes: [],
 }
 
 type GalleryEntry =
@@ -60,7 +62,7 @@ function readPointerCursorSignal(): () => boolean {
   }
 }
 
-// 换肤工坊原生 TSX 居中模态窗入口：对齐旧版极简层级（顶栏仅标题+关闭、首页背景卡 → 配色皮肤操作栏 → 系统外观 → 4 列预览画廊）。
+// 换肤工坊原生 TSX 居中模态窗入口：对齐旧版极简层级（顶栏仅标题+关闭、首页背景卡 → 首页布景 → 配色皮肤操作栏 → 系统外观 → 4 列预览画廊）。
 export default function StudioModal() {
   PlumeHost.setModalStyle({ maxWidth: 660, maxHeight: 760, backdropStyle: "translucent" })
 
@@ -76,7 +78,7 @@ export default function StudioModal() {
   const [dialogErr, setDialogErr] = createSignal("")
   const [saveName, setSaveName] = createSignal("")
   const [importText, setImportText] = createSignal("")
-  const [deleteTarget, setDeleteTarget] = createSignal<StudioSkinCardData | null>(null)
+  const [deleteTarget, setDeleteTarget] = createSignal<DeleteTarget | null>(null)
 
   const copy = createMemo(() => copyForLocale(hostLocale() || snap().locale))
 
@@ -120,9 +122,9 @@ export default function StudioModal() {
     }
   }
 
-  const runCopySkin = async (id: string) => {
+  const runCopy = async (method: string, id: string) => {
     try {
-      await PlumeHost.rpc("studio.copySkin", { id })
+      await PlumeHost.rpc(method, { id })
     } catch (e: any) {
       setErrMsg(String(e?.message ?? e))
     }
@@ -162,13 +164,19 @@ export default function StudioModal() {
     }
   }
 
+  const askDelete = (kind: DeleteTarget["kind"], it: { id: string; name: string }) => {
+    setDialogErr("")
+    setDeleteTarget({ id: it.id, name: it.name, kind })
+    setDialogKind("delete")
+  }
+
   const handleConfirmDelete = async () => {
     const target = deleteTarget()
     if (!target || busy()) return
     setBusy(true)
     setDialogErr("")
     try {
-      const next = await PlumeHost.rpcWithGesture("studio.deleteSkin", { id: target.id })
+      const next = await PlumeHost.rpcWithGesture(target.kind === "scene" ? "studio.deleteScene" : "studio.deleteSkin", { id: target.id })
       applySnapshot(next)
       setDialogKind("none")
       setDeleteTarget(null)
@@ -236,7 +244,7 @@ export default function StudioModal() {
           />
         </Row>
 
-        {/* 主体可滚动区：严格沿用旧版顺序（首页背景与质感 → 配色皮肤操作栏 → 系统外观 → 4 列预览画廊） */}
+        {/* 主体可滚动区：严格沿用旧版顺序（首页背景与质感 → 首页布景 → 配色皮肤操作栏 → 系统外观 → 4 列预览画廊） */}
         <PlumeScrollView key="studio-modal-scroll" topInset={6} bottomInset={12}>
           <Column style={{ width: "fill", padding: [14, 16, 18, 16], gap: 12 }}>
             <Show when={errMsg() !== ""}>
@@ -262,6 +270,19 @@ export default function StudioModal() {
               onUpdateBackdrop={(patch) => { void runGestureAction("studio.setBackdrop", patch) }}
               onToggleGrain={(enabled) => { void runGestureAction("studio.setGrain", { enabled }) }}
             />
+
+            <Show when={(snap().scenes || []).length > 0}>
+              <SceneSection
+                copy={copy}
+                cursor={cursor}
+                scenes={() => snap().scenes || []}
+                busy={busy}
+                dark={() => snap().resolvedDark}
+                onChoose={(id) => { void runGestureAction("studio.setScene", { id }) }}
+                onCopy={(id) => { void runCopy("studio.copyScene", id) }}
+                onAskDelete={(sc) => askDelete("scene", sc)}
+              />
+            </Show>
 
             {/* 配色皮肤分节标题 + 操作按钮 */}
             <Row style={{ width: "fill", align: "center", gap: 8 }}>
@@ -352,12 +373,8 @@ export default function StudioModal() {
                               cursor={cursor}
                               busy={busy}
                               onApply={(id) => { void runGestureAction("studio.applySkin", { id }) }}
-                              onCopy={(id) => { void runCopySkin(id) }}
-                              onAskDelete={(sk) => {
-                                setDialogErr("")
-                                setDeleteTarget(sk)
-                                setDialogKind("delete")
-                              }}
+                              onCopy={(id) => { void runCopy("studio.copySkin", id) }}
+                              onAskDelete={(sk) => askDelete("skin", sk)}
                             />
                           )
                         }
@@ -372,7 +389,7 @@ export default function StudioModal() {
                         )
                       })}
                       {Array.from({ length: Math.max(0, GRID_COLS - row.length) }).map((_, padIdx) => (
-                        <Box key={`pad-${padIdx}`} style={{ grow: 1, minWidth: 0 }} />
+                        <Box key={`pad-${padIdx}`} style={PAD_STYLE} />
                       ))}
                     </Row>
                   )}

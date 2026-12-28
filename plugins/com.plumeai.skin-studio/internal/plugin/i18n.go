@@ -2,6 +2,7 @@
 package plugin
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 
@@ -96,6 +97,15 @@ type Messages struct {
 	ErrNoCurrent       string
 	ErrBuiltinSkin     string
 
+	SceneSection      string
+	SceneAuto         string
+	SceneNames        map[string]string
+	ToastSceneDeleted string
+	ErrSceneMissing   string
+	ErrSceneBuiltin   string
+	ErrSceneTooMany   string
+	ErrSceneInvalidF  string
+
 	PresetNames map[string]string
 }
 
@@ -108,7 +118,7 @@ var messagesZhHans = Messages{
 	DarkTheme:        "深色",
 	ResetSkin:        "恢复默认",
 	AIDesign:         "AI 设计",
-	AIDesignPrompt:   "请使用 skin_studio_theme 工具为我设计并应用一套温和、清晰、适合长时间阅读的 Plume 配色皮肤，保证正文与代码块/行内代码合成后对比度 >= 4.5:1（暖色画布上的 inline-code-bg 建议基于 var(--plume-ink) 取 4%–8% 透明度），如有需要也可附带可选的 markdown 阅读排版建议，并说明配色灵感：",
+	AIDesignPrompt:   "请使用 skin_studio_theme 工具为我设计并应用一套温和、清晰、适合长时间阅读的 Plume 配色皮肤，保证正文与代码块/行内代码合成后对比度 >= 4.5:1（暖色画布上的 inline-code-bg 建议基于 var(--plume-ink) 取 4%–8% 透明度），如有需要也可附带可选的 markdown 阅读排版建议，并说明配色灵感。如果我还要首页布景，就按 plume-theme 技能一起做。我想要：",
 	ImportJSON:       "导入 JSON",
 	SaveCurrent:      "保存当前外观",
 	CopyJSON:         "复制配色 JSON",
@@ -185,6 +195,15 @@ var messagesZhHans = Messages{
 	ErrNoCurrent:       "当前未启用工坊皮肤，无法另存当前外观",
 	ErrBuiltinSkin:     "内置预设与第三方只读皮肤不可删除",
 
+	SceneSection:      "首页布景",
+	SceneAuto:         "跟随节日",
+	SceneNames:        map[string]string{"winter": "冬日", "newyear": "新年", "spring": "春节", "autumn": "秋日", "sea": "海底", "camp": "露营", "space": "太空"},
+	ToastSceneDeleted: "已删除布景",
+	ErrSceneMissing:   "找不到这套布景",
+	ErrSceneBuiltin:   "自带的布景不能删除",
+	ErrSceneTooMany:   "自制布景已经存满，先删掉几套",
+	ErrSceneInvalidF:  "布景文件有误：%s",
+
 	PresetNames: map[string]string{
 		"light-t3-code":       "T3 Code 浅色",
 		"dark-t3-code":        "T3 Code 深色",
@@ -210,7 +229,7 @@ var messagesEn = Messages{
 	DarkTheme:        "Dark",
 	ResetSkin:        "Reset",
 	AIDesign:         "Design with AI",
-	AIDesignPrompt:   "Use skin_studio_theme to design and apply a fresh, comfortable Plume color skin whose text and composited code/inline-code colors meet WCAG >= 4.5:1 contrast (with optional markdown typography suggestion), and briefly describe the palette:",
+	AIDesignPrompt:   "Use skin_studio_theme to design and apply a fresh, comfortable Plume color skin whose text and composited code/inline-code colors meet WCAG >= 4.5:1 contrast (with optional markdown typography suggestion), and briefly describe the palette. If I also want a home scene, follow the plume-theme skill. I want:",
 	ImportJSON:       "Import JSON",
 	SaveCurrent:      "Save current look",
 	CopyJSON:         "Copy skin JSON",
@@ -287,6 +306,15 @@ var messagesEn = Messages{
 	ErrNoCurrent:       "No active Studio skin to save",
 	ErrBuiltinSkin:     "Built-in and third-party skins cannot be deleted",
 
+	SceneSection:      "Home scene",
+	SceneAuto:         "Follow the holidays",
+	SceneNames:        map[string]string{"winter": "Winter", "newyear": "New Year", "spring": "Spring Festival", "autumn": "Autumn", "sea": "Under the sea", "camp": "Campsite", "space": "Outer space"},
+	ToastSceneDeleted: "Deleted scene",
+	ErrSceneMissing:   "Scene not found",
+	ErrSceneBuiltin:   "Built-in scenes cannot be deleted",
+	ErrSceneTooMany:   "No room for more scenes. Delete a few first.",
+	ErrSceneInvalidF:  "Invalid scene file: %s",
+
 	PresetNames: map[string]string{
 		"light-t3-code":       "T3 Code Light",
 		"dark-t3-code":        "T3 Code Dark",
@@ -355,6 +383,20 @@ func (m Messages) ErrorText(err error) string {
 		return m.ErrBuiltinSkin
 	default:
 		return err.Error()
+	}
+}
+
+// SceneErrorText 把布景相关的错误换成给用户看的话。
+func (m Messages) SceneErrorText(err error) string {
+	switch {
+	case errors.Is(err, errSceneMissing):
+		return m.ErrSceneMissing
+	case errors.Is(err, errSceneBuiltin):
+		return m.ErrSceneBuiltin
+	case errors.Is(err, errTooManyScenes):
+		return m.ErrSceneTooMany
+	default:
+		return fmt.Sprintf(m.ErrSceneInvalidF, err)
 	}
 }
 

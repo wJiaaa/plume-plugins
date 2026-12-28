@@ -1,8 +1,14 @@
 import { Text, Show } from "mygo/ui"
 import { PlumeDialog, PlumeCallout, PlumeTextField } from "mygo/go"
-import type { StudioCopy, StudioSkinCardData } from "./i18n"
+import type { StudioCopy } from "./i18n"
 
 export type SubDialogKind = "none" | "save" | "import" | "delete"
+
+export interface DeleteTarget {
+  id: string
+  name: string
+  kind: "skin" | "scene"
+}
 
 export function SubDialogs(props: {
   kind: () => SubDialogKind
@@ -13,20 +19,17 @@ export function SubDialogs(props: {
   setSaveName: (v: string) => void
   importText: () => string
   setImportText: (v: string) => void
-  deleteTarget: () => StudioSkinCardData | null
+  deleteTarget: () => DeleteTarget | null
   onClose: () => void
   onConfirmSave: () => void
   onConfirmImport: () => void
   onConfirmDelete: () => void
 }) {
-  // 保留最近一次有效删除目标名称，防止退场动画期间 target 置空导致标题闪烁为空。
-  let lastDeleteName = ""
-  const deleteTargetName = () => {
-    const t = props.deleteTarget()
-    if (t) {
-      lastDeleteName = t.name || t.id
-    }
-    return lastDeleteName
+  // 保留最近一次有效删除目标，防止退场动画期间 target 置空导致标题和名称闪烁。
+  let lastTarget: DeleteTarget = { id: "", name: "", kind: "skin" }
+  const target = () => {
+    lastTarget = props.deleteTarget() || lastTarget
+    return lastTarget
   }
 
   return (
@@ -106,7 +109,7 @@ export function SubDialogs(props: {
       <PlumeDialog
         key="studio-dlg-delete"
         open={() => props.kind() === "delete"}
-        title={() => props.copy().deleteTitle}
+        title={() => (target().kind === "scene" ? props.copy().deleteScene : props.copy().deleteTitle)}
         width={420}
         closeLabel={() => props.copy().close}
         cancelLabel={() => props.copy().cancel}
@@ -118,7 +121,7 @@ export function SubDialogs(props: {
         onConfirm={() => props.onConfirmDelete()}
       >
         <Text style={{ fontSize: 12.5, color: "textMuted", lineHeight: 1.5 }}>
-          {() => props.copy().deleteDesc(deleteTargetName())}
+          {() => props.copy().deleteDesc(target().name || target().id)}
         </Text>
         <Show when={props.errMsg() !== ""}>
           <PlumeCallout tone="danger" text={() => props.errMsg()} />

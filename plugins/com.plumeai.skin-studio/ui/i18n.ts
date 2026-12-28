@@ -51,6 +51,14 @@ export interface StudioBackdropState {
   inChat: boolean
 }
 
+export interface StudioSceneData {
+  id: string
+  name: string
+  builtin: boolean
+  active: boolean
+  thumb?: { light: string; dark: string; blocks: string }[]
+}
+
 export interface StudioSnapshot {
   locale: string
   themeSource: string
@@ -63,6 +71,7 @@ export interface StudioSnapshot {
   backdrop: StudioBackdropState | null
   skins: StudioSkinCardData[]
   staticSkins: StudioStaticSkinData[]
+  scenes: StudioSceneData[]
 }
 
 export interface StudioCopy {
@@ -93,6 +102,10 @@ export interface StudioCopy {
   backdropInChat: string
   backdropGrain: string
   backdropSkinOverrides: string
+  sceneSection: string
+  sceneOff: string
+  copyScene: string
+  deleteScene: string
   saveTitle: string
   saveDesc: string
   saveNameLabel: string
@@ -145,17 +158,21 @@ const zhCopy: StudioCopy = {
   backdropInChat: "对话中显示",
   backdropGrain: "无偏色磨砂颗粒",
   backdropSkinOverrides: "当前激活的皮肤自带专属背景，将优先于全局背景图生效。",
+  sceneSection: "首页布景",
+  sceneOff: "不用布景",
+  copyScene: "复制布景 JSON",
+  deleteScene: "删除布景",
   saveTitle: "保存当前外观",
   saveDesc: "将当前激活的配色方案另存为自定义作品，便于随时切换或复制分享。",
   saveNameLabel: "皮肤名称",
   saveNamePlaceholder: "输入皮肤名称（最多 80 字）",
   saveConfirm: "保存",
-  importTitle: "导入配色 JSON",
-  importDesc: "粘贴符合换肤工坊格式的皮肤 JSON，校验颜色与文字对比度通过后将立即保存并应用。",
-  importPlaceholder: "粘贴包含 name、base、colors 的 JSON 文本…",
+  importTitle: "导入 JSON",
+  importDesc: "粘贴配色或布景的 JSON，检查通过后立即保存并应用。",
+  importPlaceholder: "在这里粘贴…",
   importConfirm: "导入并应用",
   deleteTitle: "删除自定义皮肤",
-  deleteDesc: (name) => `确定删除自定义皮肤「${name}」吗？该操作不可撤销。`,
+  deleteDesc: (name) => `确定删除「${name}」吗？该操作不可撤销。`,
   deleteConfirm: "删除",
   cancel: "取消",
   loading: "加载中…",
@@ -197,17 +214,21 @@ const enCopy: StudioCopy = {
   backdropInChat: "Show in chat",
   backdropGrain: "Neutral film grain",
   backdropSkinOverrides: "The active skin provides its own backdrop, which overrides the global image.",
+  sceneSection: "Home scene",
+  sceneOff: "No scene",
+  copyScene: "Copy scene JSON",
+  deleteScene: "Delete scene",
   saveTitle: "Save Current Look",
   saveDesc: "Save the currently active palette as a custom skin in your library.",
   saveNameLabel: "Skin name",
   saveNamePlaceholder: "Enter a name (max 80 chars)",
   saveConfirm: "Save",
-  importTitle: "Import Skin JSON",
-  importDesc: "Paste a Skin Studio JSON object. Valid skins are saved and applied immediately.",
-  importPlaceholder: "Paste JSON containing name, base, and colors…",
+  importTitle: "Import JSON",
+  importDesc: "Paste the JSON of a skin or a scene. It is saved and applied once it passes the checks.",
+  importPlaceholder: "Paste here…",
   importConfirm: "Import & Apply",
   deleteTitle: "Delete Custom Skin",
-  deleteDesc: (name) => `Delete custom skin "${name}"? This action cannot be undone.`,
+  deleteDesc: (name) => `Delete "${name}"? This action cannot be undone.`,
   deleteConfirm: "Delete",
   cancel: "Cancel",
   loading: "Loading…",

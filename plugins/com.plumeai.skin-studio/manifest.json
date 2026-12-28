@@ -1,9 +1,9 @@
 {
   "manifestVersion": 2,
   "id": "com.plumeai.skin-studio",
-  "version": "0.2.5",
+  "version": "0.3.0",
   "displayName": "换肤工坊",
-  "description": "Plume 原生换肤与背景工坊：内置 12 套精选配色预设、GPU 实时窗口预览卡片、即时搜索与连续壁纸浓度滑杆、CSS/OKLCH 导入与 AI 协同设计，以及侧栏 120ms 双色快捷浮层。",
+  "description": "给 Plume 换装：配色皮肤、背景图和首页布景。自带 12 套配色和 7 套布景，冬日、新年、春节会按日子自动换上；还能让 AI 照你说的做一套，或者导入别人做的。",
   "api": {
     "major": 2,
     "minMinor": 13,
@@ -24,24 +24,29 @@
       "size": 8691
     },
     {
+      "path": "ui/SceneSection.tsx",
+      "sha256": "ed136e88fc892fc5704247712558d39047b601dcfc90ebd35c6f13d73990af0a",
+      "size": 5660
+    },
+    {
       "path": "ui/SkinCard.tsx",
       "sha256": "6ce19012d94937c02173b63b257e4e5f1aa61aae26051d58867f78b44441c932",
       "size": 9673
     },
     {
       "path": "ui/StudioModal.tsx",
-      "sha256": "3fb162c90cabc4f23c2daf4faa9ce8adcd588bccd854eb683ea40614d4229319",
-      "size": 13509
+      "sha256": "6e3c25148bb9bef78b89535143dbbcff5937807ee70e4e7ca2d551e1b81d53e6",
+      "size": 14242
     },
     {
       "path": "ui/SubDialogs.tsx",
-      "sha256": "b4b998579693c57fc4dfb69ce5fdc5f4d0435c81238d355c239c8d78b9673b42",
-      "size": 4521
+      "sha256": "a724517de724ae6037225c317386bcf3413973e890016234b0c9bfece09874d0",
+      "size": 4635
     },
     {
       "path": "ui/i18n.ts",
-      "sha256": "cb7db72a53334b4904905cbf5a75677c4d34594d5ced46e364b42d69af2f795e",
-      "size": 6532
+      "sha256": "2c2e044febacc6153f72a2f6774a772201ebc49288a27b4dcc143e34b0d0cdf6",
+      "size": 6909
     }
   ],
   "capabilities": [
@@ -55,15 +60,15 @@
     },
     {
       "name": "store.read",
-      "reason": "读取插件私有持久化存储中的自定义皮肤作品库"
+      "reason": "读取你保存的皮肤、布景和当前选择"
     },
     {
       "name": "store.write",
-      "reason": "保存、导入或删除用户自定义皮肤作品"
+      "reason": "保存或删除你做的皮肤、布景，记住当前选择"
     },
     {
       "name": "ui.publish",
-      "reason": "向侧栏底槽（sidebar_footer_item）发布声明式快捷浮层文档，并向居中 TSX 模态窗（modal）实时推送状态变更事件"
+      "reason": "向侧栏浮层、换肤工坊弹窗和首页背景发布界面内容"
     },
     {
       "name": "ui.host_action",
@@ -71,7 +76,7 @@
     },
     {
       "name": "clipboard.write",
-      "reason": "一键复制皮肤配色 JSON 方案到系统剪贴板"
+      "reason": "把皮肤或布景的 JSON 复制到剪贴板"
     }
   ],
   "uiSlots": [
@@ -99,6 +104,17 @@
       "locales": {
         "en": {
           "title": "Skin Studio"
+        }
+      }
+    },
+    {
+      "kind": "home_backdrop",
+      "id": "scene",
+      "title": "首页布景",
+      "order": 10,
+      "locales": {
+        "en": {
+          "title": "Home scene"
         }
       }
     },
@@ -297,6 +313,39 @@
               "preset"
             ],
             "additionalProperties": false
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "skin_studio_scene",
+      "title": "首页布景管理",
+      "description": "Manage the pixel-art scene drawn on Plume's home page (actions: list, apply, preview, save, remove, export). To make a new one, follow the plume-theme skill: draw the sprites, write the scene file, preview it, then save it.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "list",
+              "apply",
+              "save",
+              "preview",
+              "remove",
+              "export"
+            ]
+          },
+          "id": {
+            "type": "string",
+            "description": "For apply, remove and export: an id returned by list. apply also takes \"auto\" (follow the holidays) and \"off\"."
+          },
+          "file": {
+            "type": "string",
+            "description": "For preview and save: absolute path of a scene JSON file {\"name\", \"backdrop\": {\"inks\", \"sprites\", \"layers\", \"mascotHat\"}}. preview writes a PNG next to it, light on top and dark below. save keeps the scene and applies it right away, replacing any scene with the same name."
           }
         },
         "required": [
