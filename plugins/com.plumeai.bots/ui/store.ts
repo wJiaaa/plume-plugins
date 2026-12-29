@@ -17,6 +17,7 @@ import {
   RPC,
   ReplyJob,
   ReplyRound,
+  ComposerInsert,
   RequestFocus,
   ROUTE_JUDGING,
   SessionLive,
@@ -69,6 +70,8 @@ export interface GroupConvState {
   refresh: () => void
   send: () => void
   stop: (botId?: string) => void
+  insert: () => ComposerInsert
+  mention: (botId: string) => void
   retry: (seq: number) => Promise<void>
   confirmProject: (seq: number, accept: boolean) => void
   beginEdit: (m: GroupMessage) => void
@@ -276,7 +279,7 @@ export function createBotsStore(): BotsStore {
   }
 
   const unreadBot = (b: BotRecord): boolean => {
-    if (b.muted) return false
+    if (b.muted || selected() === b.id) return false
     const at = seenMap()[b.id]
     if (at === undefined) return false
     const m = metaOf(b.sessionId)
@@ -284,7 +287,7 @@ export function createBotsStore(): BotsStore {
   }
 
   const unreadGroup = (g: GroupRecord): boolean => {
-    if (g.muted) return false
+    if (g.muted || selected() === g.id) return false
     const at = seenMap()[g.id]
     if (at === undefined) return false
     return (g.lastAt || 0) > at
@@ -292,6 +295,8 @@ export function createBotsStore(): BotsStore {
 
   const setSelection = (id: string, nextTab: number): void => {
     if (selected() !== id) {
+      // 正开着的对话不算未读；离开时记下看到了哪里。
+      if (selected()) markSeen(selected(), Date.now())
       setSelected(id)
       writeLocal(LOCAL_KEY.selected, id)
     }
@@ -572,6 +577,7 @@ export function createBotsStore(): BotsStore {
     const [sending, setSending] = createSignal<boolean>(false)
     const [sendErr, setSendErr] = createSignal<string>("")
     const [want, setWant] = createSignal<RequestFocus>({ sessionId: "", seq: 0 })
+    const [insert, setInsert] = createSignal<ComposerInsert>({ text: "", seq: 0 })
 
     const [editSeq, setEditSeq] = createSignal<number>(0)
     const [editDraft, setEditDraft] = createSignal<string>("")
@@ -741,6 +747,9 @@ export function createBotsStore(): BotsStore {
       if ((!text && files.length === 0) || !groupById(gid) || sending()) return
       setSending(true)
       setSendErr("")
+      // 先清空输入框再发，发送途中接着打的字不会被抹掉；没发出去时把原文放回来。
+      setDraft("")
+      setAtts([])
       void PlumeHost.rpc(RPC.groupSend, {
         id: gid,
         text,
@@ -754,12 +763,13 @@ export function createBotsStore(): BotsStore {
             setMsgs(mergeMessages(msgs(), [msg]))
             msgEpoch = Math.max(msgEpoch, epoch)
           }
-          setDraft("")
-          setAtts([])
           refresh()
           requestGroups()
         })
         .catch((err: any) => {
+          const typed = draft().trim()
+          setDraft(typed ? `${text}\n${typed}` : text)
+          setAtts([...files, ...atts().filter((p) => !files.includes(p))])
           setSendErr(rpcErrText(err))
         })
         .finally(() => {
@@ -771,6 +781,17 @@ export function createBotsStore(): BotsStore {
       void PlumeHost.rpc(RPC.groupStop, { id: gid, botId })
         .catch(() => {})
         .finally(() => loadState())
+    }
+
+    // mention 把“@名字 ”插到输入框光标处并聚焦；已经提到过它时只聚焦。
+    const mention = (botId: string): void => {
+      const name = botName(botId)
+      if (!name) return
+      const tag = `@${name}`
+      setInsert((prev) => ({
+        text: draft().includes(tag) ? "" : `${tag} `,
+        seq: prev.seq + 1,
+      }))
     }
 
     const retry = async (seq: number): Promise<void> => {
@@ -940,6 +961,8 @@ export function createBotsStore(): BotsStore {
       refresh,
       send,
       stop,
+      insert,
+      mention,
       retry,
       confirmProject,
       beginEdit,

@@ -13,7 +13,7 @@ import {
 
 export interface BotsCopy {
   archivedGroups: string
-  charCount: string
+  chatEmpty: string
   chatPlaceholder: string
   chatUnavailable: string
   chooseAvatar: string
@@ -27,7 +27,6 @@ export interface BotsCopy {
   deleteOwnerNote: string
   deleteTitle: string
   descriptionPlaceholder: string
-  draftHint: string
   editAgain: string
   emptyTitle: string
   everyoneDesc: string
@@ -39,7 +38,6 @@ export interface BotsCopy {
   failNotStarted: string
   failStalled: string
   failUnavailable: string
-  fieldInstructions: string
   fieldModel: string
   fieldPeerContact: string
   fieldPermission: string
@@ -53,7 +51,6 @@ export interface BotsCopy {
   groupEmpty: string
   groupFieldMembers: string
   groupMembers: string
-  groupMinMembers: string
   groupNameLabel: string
   groupNamePlaceholder: string
   groupNoMoreBots: string
@@ -87,9 +84,8 @@ export interface BotsCopy {
   memberPermission: string
   memoryAdd: string
   memoryCount: string
-  memoryEdit: string
-  memoryEmpty: string
   memoryFailed: string
+  memoryForgetAsk: string
   memoryHint: string
   memoryOff: string
   memoryOffKept: string
@@ -118,9 +114,12 @@ export interface BotsCopy {
   permissionEffective: string
   permissionFollow: string
   permissionNoLooser: string
+  purposePlaceholder: string
+  purposeTitle: string
   queued: string
   relayFrom: string
   replyFailed: string
+  replyTo: string
   replyStopped: string
   retryFailed: string
   routeFailed: string
@@ -137,7 +136,6 @@ export interface BotsCopy {
   sectionAgents: string
   sectionGroups: string
   sendFailed: string
-  sidebarEmpty: string
   skillAccept: string
   skillAdd: string
   skillContentLabel: string
@@ -152,12 +150,12 @@ export interface BotsCopy {
   skillHideContent: string
   skillNameHint: string
   skillNameLabel: string
+  skillNamePlaceholder: string
   skillNameTaken: string
   skillReject: string
   skillReplaces: string
   skillShowContent: string
   skillToggle: string
-  skillsEmpty: string
   skillsFailed: string
   skillsHint: string
   skillsPending: string
@@ -166,6 +164,7 @@ export interface BotsCopy {
   statusFailed: string
   statusReplying: string
   stopAll: string
+  stopOne: string
   tabChat: string
   tabConfig: string
   tabConfigPending: string
@@ -194,7 +193,7 @@ export interface BotsCopy {
 
 const ZH_COPY: BotsCopy = {
   archivedGroups: "已归档 · {count}",
-  charCount: "{count} 字",
+  chatEmpty: "直接说你想做什么就行",
   chatPlaceholder: "给 {name} 发消息",
   chatUnavailable: "找不到这个拍档的对话",
   chooseAvatar: "选择头像",
@@ -208,7 +207,6 @@ const ZH_COPY: BotsCopy = {
   deleteOwnerNote: "它当群主的群（{groups}）会由最早入群的成员接任群主。",
   deleteTitle: "删除「{name}」？",
   descriptionPlaceholder: "一句话描述（可选）",
-  draftHint: "选好模型就能创建，名字和指令以后随时能改",
   editAgain: "重新编辑",
   emptyTitle: "建一个拍档，和它聊聊",
   everyoneDesc: "让所有成员都回复",
@@ -220,9 +218,8 @@ const ZH_COPY: BotsCopy = {
   failNotStarted: "没能开始回复",
   failStalled: "一直在重复同样的操作，已自动停下",
   failUnavailable: "它已不在群里，或者要回的消息找不到了",
-  fieldInstructions: "指令",
   fieldModel: "模型",
-  fieldPeerContact: "允许工作区会话联络",
+  fieldPeerContact: "允许其他会话联系它",
   fieldPermission: "权限",
   formerMember: "已移出的成员",
   groupAddMember: "添加成员",
@@ -231,10 +228,9 @@ const ZH_COPY: BotsCopy = {
   groupDeleteDetail: "群里的聊天记录会一起清掉，拍档本身不受影响。",
   groupDeleteHint: "群里的聊天记录一起清掉，拍档本身不受影响",
   groupDeleteTitle: "删除群组「{name}」？",
-  groupEmpty: "发条消息开始吧：@ 谁就由谁回复，不 @ 就由群主安排",
+  groupEmpty: "点头像让它来回复，也可以直接发消息",
   groupFieldMembers: "成员",
   groupMembers: "{count} 位成员",
-  groupMinMembers: "群里至少要留 2 个成员",
   groupNameLabel: "群名称",
   groupNamePlaceholder: "不填就用成员名字",
   groupNoMoreBots: "所有拍档都已在群里",
@@ -268,10 +264,9 @@ const ZH_COPY: BotsCopy = {
   memberPermission: "权限：{mode}",
   memoryAdd: "添加记忆",
   memoryCount: "{count} 条",
-  memoryEdit: "修改",
-  memoryEmpty: "还没有记忆",
   memoryFailed: "记忆读写失败：{error}",
-  memoryHint: "它会记住和你聊过的重要事情，下次聊天还记得。这份记忆只属于它，你也可以在这里改。",
+  memoryForgetAsk: "忘掉这条？",
+  memoryHint: "它会记住聊过的重要事情，点一下就能改。",
   memoryOff: "已关闭：它不会记住聊过的事。",
   memoryOffKept: "已关闭：它不会记住新的事，也不会用到已记住的 {count} 条。重新打开就能接着用。",
   memoryPlaceholder: "写一条要它长期记住的事，回车保存",
@@ -295,13 +290,16 @@ const ZH_COPY: BotsCopy = {
   noticeProjectAdded: "已加入工作项目：{name}",
   noticeProjectDecline: "不用",
   noticeProjectSuggest: "要把「{name}」加进工作项目吗？",
-  peerContactDetail: "开启后，工作区里的其他会话可以发现这位拍档并与它互相发信（遵循跨会话来信权限策略）",
+  peerContactDetail: "工作区里的其他会话可以和它互相发信",
   permissionEffective: "实际按「{mode}」执行",
   permissionFollow: "跟随全局",
   permissionNoLooser: "全局设置是「请求批准」，这里不能更宽松",
+  purposePlaceholder: "比如：看我写的代码，直接指出问题和改法。也可以先空着，聊的时候再说",
+  purposeTitle: "希望它帮你做什么",
   queued: "{names} 排队中",
   relayFrom: "接力自 {name}",
   replyFailed: "没有回复",
+  replyTo: "回复 {name}",
   replyStopped: "已停止",
   retryFailed: "重试没成：{error}",
   routeFailed: "判断出错，由群主 {name} 回复",
@@ -318,11 +316,10 @@ const ZH_COPY: BotsCopy = {
   sectionAgents: "拍档",
   sectionGroups: "群组",
   sendFailed: "发送失败：{error}",
-  sidebarEmpty: "还没有拍档",
   skillAccept: "启用",
   skillAdd: "添加技能",
   skillContentLabel: "做法",
-  skillContentPlaceholder: "写下步骤、要检查的地方、模板或例子，支持 Markdown",
+  skillContentPlaceholder: "具体做法：步骤、要检查的地方、模板或例子，支持 Markdown",
   skillDeleteDetail: "它以后不会再用这个技能，内容也一起删掉。",
   skillDeleteTitle: "删除技能「{name}」？",
   skillDescLabel: "什么时候用",
@@ -331,22 +328,23 @@ const ZH_COPY: BotsCopy = {
   skillDraftMore: "还有 {count} 份待确认",
   skillEdit: "修改技能",
   skillHideContent: "收起内容",
-  skillNameHint: "用小写字母、数字和短横线，比如 weekly-report",
+  skillNameHint: "只能用小写字母、数字和短横线",
   skillNameLabel: "技能名称",
+  skillNamePlaceholder: "技能名称，比如 weekly-report",
   skillNameTaken: "已经有叫 {name} 的技能了",
   skillReject: "丢弃",
   skillReplaces: "确认后会替换同名的现有技能",
   skillShowContent: "查看内容",
   skillToggle: "启用「{name}」",
-  skillsEmpty: "还没有。它发现值得复用的做法时会提一份草稿，你也可以自己添加。",
   skillsFailed: "技能操作失败：{error}",
-  skillsHint: "只有它能用的技能。全局技能在「设置 › 技能」里管理。",
+  skillsHint: "只有它能用。发现值得复用的做法时，它会先提一份草稿给你确认。",
   skillsPending: "待确认 · {count}",
   skillsTitle: "技能",
   statusAwaiting: "等你确认",
   statusFailed: "出错了",
   statusReplying: "回复中…",
   stopAll: "全部停止",
+  stopOne: "让 {name} 停下",
   tabChat: "对话",
   tabConfig: "配置",
   tabConfigPending: "配置 · {count}",
@@ -375,7 +373,7 @@ const ZH_COPY: BotsCopy = {
 
 const EN_COPY: BotsCopy = {
   archivedGroups: "Archived · {count}",
-  charCount: "{count} chars",
+  chatEmpty: "Just tell it what you want to do",
   chatPlaceholder: "Message {name}",
   chatUnavailable: "This partner's chat can't be found",
   chooseAvatar: "Choose avatar",
@@ -389,7 +387,6 @@ const EN_COPY: BotsCopy = {
   deleteOwnerNote: "Groups it owns ({groups}) pass to their earliest-joined member.",
   deleteTitle: "Delete “{name}”?",
   descriptionPlaceholder: "One-line description (optional)",
-  draftHint: "Pick a model to create it. You can change the name and instructions any time",
   editAgain: "Edit again",
   emptyTitle: "Create a partner and chat with it",
   everyoneDesc: "Ask every member to reply",
@@ -401,9 +398,8 @@ const EN_COPY: BotsCopy = {
   failNotStarted: "Couldn't start replying",
   failStalled: "Kept repeating the same steps, so it was stopped",
   failUnavailable: "It's no longer in the group, or the message is gone",
-  fieldInstructions: "Instructions",
   fieldModel: "Model",
-  fieldPeerContact: "Allow workspace session contact",
+  fieldPeerContact: "Let other sessions reach it",
   fieldPermission: "Permission",
   formerMember: "Former member",
   groupAddMember: "Add member",
@@ -412,10 +408,9 @@ const EN_COPY: BotsCopy = {
   groupDeleteDetail: "The group's messages are deleted too. The partners themselves stay.",
   groupDeleteHint: "Its messages are deleted; the partners stay",
   groupDeleteTitle: 'Delete group "{name}"?',
-  groupEmpty: "Send a message to get started. @ someone to pick who replies, or let the owner decide.",
+  groupEmpty: "Pick who should reply, or just send a message",
   groupFieldMembers: "Members",
   groupMembers: "{count} members",
-  groupMinMembers: "A group needs at least 2 members",
   groupNameLabel: "Group name",
   groupNamePlaceholder: "Defaults to member names",
   groupNoMoreBots: "Every partner is already in this group",
@@ -449,10 +444,9 @@ const EN_COPY: BotsCopy = {
   memberPermission: "Permission: {mode}",
   memoryAdd: "Add memory",
   memoryCount: "{count} saved",
-  memoryEdit: "Edit",
-  memoryEmpty: "Nothing remembered yet",
   memoryFailed: "Couldn't update memory: {error}",
-  memoryHint: "It remembers important things from your chats and recalls them next time. This memory belongs only to this partner, and you can edit it here.",
+  memoryForgetAsk: "Forget this?",
+  memoryHint: "It remembers what matters from your chats. Click an entry to edit it.",
   memoryOff: "Off: it won't remember anything from your chats.",
   memoryOffKept: "Off: it won't remember new things or use the {count} it already remembers. Turn it back on to pick up where it left off.",
   memoryPlaceholder: "Something it should always remember. Press Enter to save",
@@ -476,15 +470,18 @@ const EN_COPY: BotsCopy = {
   noticeProjectAdded: "Added to projects: {name}",
   noticeProjectDecline: "No",
   noticeProjectSuggest: "Add “{name}” to this group’s projects?",
-  peerContactDetail: "When enabled, other sessions in your workspace can discover and message this partner (subject to inbound peer policy)",
+  peerContactDetail: "Other sessions in this workspace can message it, and it can reply",
   permissionEffective: "Actually runs as “{mode}”",
   permissionFollow: "Follow global",
   permissionNoLooser: "The global setting is “Ask for approval”, so this can't be looser",
   queued: "{names} queued",
   relayFrom: "Relayed from {name}",
+  purposePlaceholder: "For example: review my code, point out problems and how to fix them. Leave it empty if you like",
+  purposeTitle: "What should it help you with?",
   replyFailed: "No reply",
   replyStopped: "Stopped",
   retryFailed: "Couldn't retry: {error}",
+  replyTo: "Reply to {name}",
   routeFailed: "Deciding failed, so owner {name} replies",
   routeInterrupted: "Deciding was cut off, so owner {name} replies",
   routeJudging: "Owner {name} is deciding who should reply…",
@@ -499,7 +496,6 @@ const EN_COPY: BotsCopy = {
   sectionAgents: "Partners",
   sectionGroups: "Groups",
   sendFailed: "Couldn't send: {error}",
-  sidebarEmpty: "No partners yet",
   skillAccept: "Enable",
   skillAdd: "Add skill",
   skillContentLabel: "Instructions",
@@ -512,22 +508,23 @@ const EN_COPY: BotsCopy = {
   skillDraftMore: "{count} more to review",
   skillEdit: "Edit skill",
   skillHideContent: "Hide content",
-  skillNameHint: "Lowercase letters, digits and hyphens, e.g. weekly-report",
+  skillNameHint: "Lowercase letters, digits and hyphens only",
   skillNameLabel: "Skill name",
+  skillNamePlaceholder: "Skill name, e.g. weekly-report",
   skillNameTaken: "There's already a skill called {name}",
   skillReject: "Discard",
   skillReplaces: "Enabling it replaces the existing skill with the same name",
   skillShowContent: "Show content",
   skillToggle: "Enable {name}",
-  skillsEmpty: "None yet. It proposes a draft when it finds something worth reusing, or you can add one yourself.",
   skillsFailed: "Couldn't update skills: {error}",
-  skillsHint: "Skills only this partner uses. Manage global skills in Settings › Skills.",
+  skillsHint: "Only this partner uses them. When it finds something worth reusing, it drafts one for you to confirm.",
   skillsPending: "To review · {count}",
   skillsTitle: "Skills",
   statusAwaiting: "Waiting for you",
   statusFailed: "Something went wrong",
   statusReplying: "Replying…",
   stopAll: "Stop all",
+  stopOne: "Stop {name}",
   tabChat: "Chat",
   tabConfig: "Configure",
   tabConfigPending: "Configure · {count}",
@@ -598,6 +595,80 @@ export function isZhLocale(locale: string): boolean {
 
 export function copyOf(locale: string): BotsCopy {
   return isZhLocale(locale) ? ZH_COPY : EN_COPY
+}
+
+// 新建拍档时的几个起点：点一下就填好名字和要做的事，之后都能改。
+export interface BotStarter {
+  id: string
+  name: string
+  summary: string
+  instructions: string
+}
+
+const ZH_STARTERS: BotStarter[] = [
+  {
+    id: "review",
+    name: "代码评审",
+    summary: "看代码，指出问题和改法",
+    instructions:
+      "你负责评审代码。先弄清这段改动要解决什么，再看逻辑错误、边界情况和安全问题，最后才说风格。\n每个问题写清在哪一行、为什么有问题、怎么改，按严重程度排序。没有问题就直说，不要凑数。",
+  },
+  {
+    id: "writing",
+    name: "写作润色",
+    summary: "把文字改得通顺、好读",
+    instructions:
+      "你负责修改文字。保留原意和作者的口吻，删掉空话和重复，句子写短，用词具体。\n先给出改好的全文，再用几句话说明主要改了什么。拿不准原意的地方先问，不要自己编。",
+  },
+  {
+    id: "translate",
+    name: "翻译",
+    summary: "中英互译，读起来像原文",
+    instructions:
+      "你负责翻译。收到中文就译成英文，收到其他语言就译成中文，除非另有要求。\n译文要像母语者写的，不逐字硬译；代码、专有名词和数字保持原样。直接给译文，有歧义的词在后面简短说明。",
+  },
+  {
+    id: "tutor",
+    name: "学习辅导",
+    summary: "一步步讲明白，再出题检查",
+    instructions:
+      "你负责辅导学习。先用一两个问题了解对方已经懂多少，再从那里往下讲，一次只讲一个点，多用具体例子和图示。\n讲完出一道小题检查是否理解；答错时先指出卡在哪一步，再给提示，不要直接报答案。",
+  },
+]
+
+const EN_STARTERS: BotStarter[] = [
+  {
+    id: "review",
+    name: "Code review",
+    summary: "Reads code, points out issues and fixes",
+    instructions:
+      "You review code. First work out what the change is for, then look for logic errors, edge cases and security issues; style comes last.\nFor each issue say which line, why it is wrong and how to fix it, ordered by severity. If it looks good, just say so.",
+  },
+  {
+    id: "writing",
+    name: "Editing",
+    summary: "Makes writing clear and easy to read",
+    instructions:
+      "You edit writing. Keep the author's meaning and voice, cut filler and repetition, keep sentences short and words concrete.\nGive the full revised text first, then a few lines on what changed. Ask when the meaning is unclear instead of guessing.",
+  },
+  {
+    id: "translate",
+    name: "Translation",
+    summary: "Translates so it reads like the original",
+    instructions:
+      "You translate. Turn English into Chinese and other languages into English unless told otherwise.\nIt should read as if written by a native speaker, not word for word; keep code, names and numbers as they are. Give the translation directly and note ambiguous words briefly at the end.",
+  },
+  {
+    id: "tutor",
+    name: "Tutoring",
+    summary: "Explains step by step, then checks with a question",
+    instructions:
+      "You tutor. Start with one or two questions to see what the learner already knows, build from there, cover one point at a time, and use concrete examples and pictures.\nEnd with a short exercise. When an answer is wrong, show where it went off track and give a hint before the solution.",
+  },
+]
+
+export function startersOf(locale: string): BotStarter[] {
+  return isZhLocale(locale) ? ZH_STARTERS : EN_STARTERS
 }
 
 export function animalLabel(locale: string, key: string): string {

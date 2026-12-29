@@ -7,13 +7,10 @@ import {
   PlumeIcon,
   PlumeModelSelect,
   PlumeScrollView,
-  PlumeSectionBlock,
-  PlumeSelect,
-  PlumeSettingRow,
   PlumeTextField,
 } from "mygo/go"
 import { AvatarPickerButton, BotAvatar } from "./Avatars"
-import { copyOf, fmt } from "./i18n"
+import { BotStarter, copyOf, fmt, startersOf } from "./i18n"
 import { BotsStore } from "./store"
 import {
   charCount,
@@ -23,6 +20,7 @@ import {
   uniqueBotName,
   useLocale,
   useTheme,
+  withAlpha,
 } from "./theme"
 import {
   BotRecord,
@@ -38,7 +36,7 @@ function NewBotDialog(props: { store: BotsStore }) {
 
   const [name, setName] = createSignal("")
   const [avatar, setAvatar] = createSignal("fox")
-  const [desc, setDesc] = createSignal("")
+  const [starter, setStarter] = createSignal("")
   const [model, setModel] = createSignal("")
   const [instr, setInstr] = createSignal("")
   const [creating, setCreating] = createSignal(false)
@@ -50,7 +48,7 @@ function NewBotDialog(props: { store: BotsStore }) {
     if (isOpen && !wasOpen) {
       setName("")
       setAvatar(nextAvatar(props.store.bots()))
-      setDesc("")
+      setStarter("")
       setModel(props.store.defaultModel())
       setInstr("")
       setCreating(false)
@@ -66,8 +64,19 @@ function NewBotDialog(props: { store: BotsStore }) {
   }
 
   const availModels = () => textModels(props.store.models())
-  const instrCount = () => charCount(instr())
-  const instrOver = () => instrCount() > MAX_INSTRUCTION_RUNES
+  const instrOver = () => charCount(instr()) > MAX_INSTRUCTION_RUNES
+
+  // 选一个起点就填好名字和要做的事；自己写过的内容不覆盖，再点一次则取消。
+  const applyStarter = (s: BotStarter) => {
+    if (creating()) return
+    const prev = startersOf(locale()).find((x) => x.id === starter())
+    const ownName = name().trim() !== "" && name() !== prev?.name
+    const ownText = instr().trim() !== "" && instr() !== prev?.instructions
+    const off = prev?.id === s.id
+    if (!ownName) setName(off ? "" : s.name)
+    if (!ownText) setInstr(off ? "" : s.instructions)
+    setStarter(off || ownText ? "" : s.id)
+  }
 
   const canCreate = () =>
     !creating() && model().trim() !== "" && availModels().length > 0 && !instrOver()
@@ -80,7 +89,7 @@ function NewBotDialog(props: { store: BotsStore }) {
     void PlumeHost.rpc(RPC.create, {
       name: finalName,
       avatar: avatar(),
-      description: desc().trim(),
+      description: startersOf(locale()).find((s) => s.id === starter())?.summary || "",
       instructions: instr().trim(),
       model: model(),
     })
@@ -115,46 +124,82 @@ function NewBotDialog(props: { store: BotsStore }) {
       onClose={close}
     >
       <Column style={{ width: "fill" }}>
-        <Column style={{ width: "fill", padding: [20, 20, 0, 20], gap: 16 }}>
-          <Column style={{ width: "fill", gap: 4 }}>
-            <Text style={() => ({ fontSize: 15, fontWeight: 500, color: th().ink })}>
-              {() => c().newAgent}
-            </Text>
-            <Text style={() => ({ fontSize: 12.5, color: th().inkMuted })}>
-              {() => c().draftHint}
-            </Text>
-          </Column>
+        <Column style={{ width: "fill", padding: [20, 20, 0, 20], gap: 18 }}>
+          <Text style={() => ({ fontSize: 15, fontWeight: 500, color: th().ink })}>
+            {() => c().newAgent}
+          </Text>
 
           <Row style={{ width: "fill", gap: 14, align: "center" }}>
             <AvatarPickerButton
               keyPrefix="bots-newbot-av"
               value={avatar}
               usedAvatars={() => props.store.bots().map((b) => b.avatar)}
-              size={56}
+              size={52}
               disabled={() => creating()}
               onSelect={setAvatar}
             />
-            <Column style={{ grow: 1, minWidth: 0, gap: 8 }}>
+            <Column style={{ grow: 1, minWidth: 0 }}>
               <PlumeTextField
                 key="bots-newbot-name"
                 value={() => name()}
                 label={() => c().nameLabel}
-                placeholder={() => c().defaultName}
-                height={34}
+                placeholder={() => uniqueBotName(props.store.bots(), c().defaultName)}
+                height={36}
                 autoFocus={true}
                 onChange={(v: string) => setName(v)}
                 onSubmit={create}
               />
-              <PlumeTextField
-                key="bots-newbot-desc"
-                value={() => desc()}
-                label={() => c().descriptionPlaceholder}
-                placeholder={() => c().descriptionPlaceholder}
-                onChange={(v: string) => setDesc(v)}
-                onSubmit={create}
-              />
             </Column>
           </Row>
+
+          <Column style={{ width: "fill", gap: 8 }}>
+            <Text style={() => ({ fontSize: 13.5, fontWeight: 500, color: th().ink })}>
+              {() => c().purposeTitle}
+            </Text>
+            <PlumeTextField
+              key="bots-newbot-instr"
+              value={() => instr()}
+              label={() => c().purposeTitle}
+              placeholder={() => c().purposePlaceholder}
+              multiline={true}
+              minHeight={96}
+              maxLines={8}
+              maxLength={MAX_INSTRUCTION_RUNES}
+              focusAccent={true}
+              onChange={(v: string) => setInstr(v)}
+            />
+            <Row style={{ width: "fill", gap: 6, wrap: true }}>
+              <For each={() => startersOf(locale())} keyFn={(s) => s.id}>
+                {(s) => (
+                  <Box
+                    onClick={() => applyStarter(s)}
+                    style={() => ({
+                      height: 28,
+                      padding: [0, 11],
+                      radius: th().rBtn,
+                      align: "center",
+                      justify: "center",
+                      cursor: "pointer",
+                      borderWidth: 1,
+                      borderColor: starter() === s.id ? th().accent : th().line,
+                      background: starter() === s.id ? withAlpha(th().accent, 0.08) : "transparent",
+                      hover: { background: withAlpha(th().ink, th().dark ? 0.07 : 0.04) },
+                    })}
+                  >
+                    <Text
+                      style={() => ({
+                        fontSize: 12.5,
+                        color: starter() === s.id ? th().ink : th().inkMuted,
+                        singleLine: true,
+                      })}
+                    >
+                      {s.name}
+                    </Text>
+                  </Box>
+                )}
+              </For>
+            </Row>
+          </Column>
 
           <Column style={{ width: "fill", gap: 6 }}>
             <Row style={{ width: "fill", gap: 12, align: "center", justify: "between" }}>
@@ -176,34 +221,6 @@ function NewBotDialog(props: { store: BotsStore }) {
                 {() => c().noTextModel}
               </Text>
             </Show>
-          </Column>
-
-          <Column style={{ width: "fill", gap: 8 }}>
-            <Row style={{ width: "fill", justify: "between", align: "center" }}>
-              <Text style={() => ({ fontSize: 13.5, fontWeight: 500, color: th().ink })}>
-                {() => c().fieldInstructions}
-              </Text>
-              <Text
-                style={() => ({
-                  fontSize: 12,
-                  color: instrOver() ? th().danger : th().inkFaint,
-                })}
-              >
-                {() => fmt(c().charCount, { count: instrCount() })}
-              </Text>
-            </Row>
-            <PlumeTextField
-              key="bots-newbot-instr"
-              value={() => instr()}
-              label={() => c().fieldInstructions}
-              placeholder={() => c().instructionsPlaceholder}
-              multiline={true}
-              minHeight={130}
-              maxLines={10}
-              maxLength={MAX_INSTRUCTION_RUNES}
-              focusAccent={true}
-              onChange={(v: string) => setInstr(v)}
-            />
           </Column>
 
           <Show when={() => errText() !== ""}>
@@ -241,7 +258,6 @@ function NewGroupDialog(props: { store: BotsStore }) {
 
   const [name, setName] = createSignal("")
   const [picked, setPicked] = createSignal<string[]>([])
-  const [owner, setOwner] = createSignal("")
   const [creating, setCreating] = createSignal(false)
   const [errText, setErrText] = createSignal("")
 
@@ -252,7 +268,6 @@ function NewGroupDialog(props: { store: BotsStore }) {
       const draft = props.store.takeGroupDraft()
       setName(draft?.name || "")
       setPicked(draft?.picked ? [...draft.picked] : [])
-      setOwner(draft?.owner || "")
       setCreating(false)
       setErrText("")
     }
@@ -263,18 +278,13 @@ function NewGroupDialog(props: { store: BotsStore }) {
     sortedBotIDs(props.store.bots(), props.store.metaOf, ""),
   )
 
-  const effectiveOwner = () => {
-    const list = picked()
-    if (owner() && list.includes(owner())) return owner()
-    return list.length > 0 ? list[0] : ""
-  }
+  // 不填名称时群名就是成员的名字，边选边在输入框里看到。
+  const autoName = () => picked().map((id) => props.store.botName(id)).join(c().nameSeparator)
 
   const togglePick = (id: string) => {
     const cur = picked()
     if (cur.includes(id)) {
-      const next = cur.filter((x) => x !== id)
-      setPicked(next)
-      if (owner() === id) setOwner("")
+      setPicked(cur.filter((x) => x !== id))
     } else {
       setPicked([...cur, id])
     }
@@ -285,7 +295,7 @@ function NewGroupDialog(props: { store: BotsStore }) {
     props.store.saveGroupDraft({
       name: name(),
       picked: [...picked()],
-      owner: owner(),
+      owner: "",
     })
     props.store.closeNewGroup()
     props.store.openNewBot()
@@ -300,7 +310,7 @@ function NewGroupDialog(props: { store: BotsStore }) {
     setCreating(true)
     setErrText("")
     void props.store
-      .createGroup(name().trim(), picked(), effectiveOwner())
+      .createGroup(name().trim(), picked(), picked()[0])
       .then(() => {
         setCreating(false)
         props.store.closeNewGroup()
@@ -311,48 +321,47 @@ function NewGroupDialog(props: { store: BotsStore }) {
       })
   }
 
-  const ownerOptionsJson = () =>
-    JSON.stringify(
-      picked().map((id) => ({
-        id,
-        label: props.store.botName(id) || id,
-      })),
-    )
-
   return (
     <PlumeDialog
       key="bots-newgroup-dlg"
       open={() => props.store.newGroupOpen()}
       title={() => c().newGroup}
-      width={500}
+      width={480}
       flush={true}
       cancelDisabled={() => creating()}
       onClose={close}
     >
-      <Column style={() => ({ width: "fill", background: th().settingsBg })}>
-        <Column style={{ width: "fill", padding: [20, 20, 0, 20], gap: 16 }}>
+      <Column style={{ width: "fill" }}>
+        <Column style={{ width: "fill", padding: [20, 20, 0, 20], gap: 18 }}>
           <Text style={() => ({ fontSize: 15, fontWeight: 500, color: th().ink })}>
             {() => c().newGroup}
           </Text>
 
-          <PlumeSectionBlock>
-            <PlumeSettingRow icon="messages-square" title={() => c().groupNameLabel}>
-              <Box style={{ width: 220 }}>
-                <PlumeTextField
-                  key="bots-newgroup-name"
-                  value={() => name()}
-                  label={() => c().groupNameLabel}
-                  placeholder={() => c().groupNamePlaceholder}
-                  autoFocus={true}
-                  onChange={(v: string) => setName(v)}
-                  onSubmit={create}
-                />
-              </Box>
-            </PlumeSettingRow>
-          </PlumeSectionBlock>
+          <PlumeTextField
+            key="bots-newgroup-name"
+            value={() => name()}
+            label={() => c().groupNameLabel}
+            placeholder={() => autoName() || c().groupNamePlaceholder}
+            height={36}
+            autoFocus={true}
+            onChange={(v: string) => setName(v)}
+            onSubmit={create}
+          />
 
-          <PlumeSectionBlock title={() => c().groupPickMembers}>
-            <Column style={{ width: "fill", padding: [4, 4], gap: 2 }}>
+          <Column style={{ width: "fill", gap: 8 }}>
+            <Text style={() => ({ fontSize: 13.5, fontWeight: 500, color: th().ink })}>
+              {() => c().groupPickMembers}
+            </Text>
+            <Column
+              style={() => ({
+                width: "fill",
+                padding: 4,
+                gap: 2,
+                radius: th().rCard,
+                borderWidth: 1,
+                borderColor: th().line,
+              })}
+            >
               <PlumeScrollView key="bots-newgroup-list" style={{ maxHeight: 240 }}>
                 <Column style={{ width: "fill", gap: 2 }}>
                   <For each={() => botIds()} keyFn={(id) => id}>
@@ -364,11 +373,12 @@ function NewGroupDialog(props: { store: BotsStore }) {
                           onClick={() => togglePick(id)}
                           style={() => ({
                             width: "fill",
-                            padding: [6, 12],
+                            padding: [6, 10],
                             gap: 10,
                             radius: th().rBtn,
                             align: "center",
                             cursor: "pointer",
+                            hover: { background: withAlpha(th().ink, th().dark ? 0.06 : 0.035) },
                           })}
                         >
                           <BotAvatar avatar={() => b()?.avatar || "fox"} size={24} />
@@ -376,11 +386,6 @@ function NewGroupDialog(props: { store: BotsStore }) {
                             <Text style={() => ({ fontSize: 13.5, color: th().ink })}>
                               {() => b()?.name || id}
                             </Text>
-                            <Show when={() => effectiveOwner() === id}>
-                              <Text style={() => ({ fontSize: 12, color: th().inkMuted })}>
-                                {() => c().groupOwner}
-                              </Text>
-                            </Show>
                           </Row>
                           <Box
                             style={() => ({
@@ -396,7 +401,7 @@ function NewGroupDialog(props: { store: BotsStore }) {
                             })}
                           >
                             <Show when={isPicked}>
-                              <PlumeIcon name="check" size={11} color={() => th().accentText} />
+                              <PlumeIcon name="check" size={11} color="#ffffff" />
                             </Show>
                           </Box>
                         </Row>
@@ -410,11 +415,12 @@ function NewGroupDialog(props: { store: BotsStore }) {
                 onClick={startNewAgentFromGroup}
                 style={() => ({
                   width: "fill",
-                  padding: [6, 12],
+                  padding: [6, 10],
                   gap: 10,
                   radius: th().rBtn,
                   align: "center",
                   cursor: "pointer",
+                  hover: { background: withAlpha(th().ink, th().dark ? 0.06 : 0.035) },
                 })}
               >
                 <Box
@@ -435,27 +441,7 @@ function NewGroupDialog(props: { store: BotsStore }) {
                 </Text>
               </Row>
             </Column>
-          </PlumeSectionBlock>
-
-          <PlumeSectionBlock>
-            <PlumeSettingRow
-              icon="user"
-              title={() => c().groupOwner}
-              detail={() => c().groupOwnerHint}
-            >
-              <PlumeSelect
-                key="bots-newgroup-owner"
-                label={() => c().groupOwner}
-                value={effectiveOwner}
-                placeholder={() => c().groupOwnerPickFirst}
-                options={() => ownerOptionsJson()}
-                width={160}
-                disabled={() => picked().length === 0 || creating()}
-                dimDisabled={false}
-                onChange={(v: string) => setOwner(v)}
-              />
-            </PlumeSettingRow>
-          </PlumeSectionBlock>
+          </Column>
 
           <Show when={() => errText() !== ""}>
             <Text style={() => ({ fontSize: 12, color: th().danger, padding: [0, 4] })}>

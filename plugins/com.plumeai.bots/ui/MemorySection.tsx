@@ -4,6 +4,7 @@ import {
   PlumeCard,
   PlumeHost,
   PlumeIconButton,
+  PlumeInlineConfirm,
   PlumeSectionHeader,
   PlumeSwitch,
   PlumeTextField,
@@ -28,6 +29,7 @@ export function MemorySection(props: { store: BotsStore; botId: () => string }) 
   const [editing, setEditing] = createSignal<number>(NO_EDIT)
   const [adding, setAdding] = createSignal(false)
   const [draft, setDraft] = createSignal("")
+  const [forgetting, setForgetting] = createSignal("")
 
   let loadedFor = ""
 
@@ -35,6 +37,7 @@ export function MemorySection(props: { store: BotsStore; botId: () => string }) 
     const m = (res?.memory || res || {}) as Partial<MemoryState>
     setEnabled(m.enabled !== undefined ? Boolean(m.enabled) : true)
     setEntries(Array.isArray(m.entries) ? m.entries.map(String) : [])
+    setForgetting("")
     setReady(true)
   }
 
@@ -188,101 +191,94 @@ export function MemorySection(props: { store: BotsStore; botId: () => string }) 
             {() => c().memoryHint}
           </Text>
 
-          <PlumeCard key={`bots-mem-card-${props.botId()}`} variant="settings" padX={4} padY={4}>
-            <Column style={{ width: "fill", gap: 2 }}>
-              <Show when={() => ready() && entries().length === 0 && !adding()}>
-                <Box style={{ padding: 8 }}>
-                  <Text style={() => ({ fontSize: 13.5, color: th().inkFaint })}>
-                    {() => c().memoryEmpty}
-                  </Text>
-                </Box>
-              </Show>
-
-              <For
-                each={() => entries().map((text, index) => ({ index, text }))}
-                keyFn={(row) => `${row.index}:${row.text}`}
-              >
-                {(row) => {
-                  const isEditing = () => editing() === row.index
-                  const [rowHover, setRowHover] = createSignal(false)
-                  return (
-                    <Column style={{ width: "fill" }}>
-                      <Show when={isEditing}>
-                        {renderInlineEditor(`bots-mem-edit-${props.botId()}-${row.index}`)}
-                      </Show>
-                      <Show when={() => !isEditing()}>
-                        <Row
-                          onHover={(h: boolean) => setRowHover(h)}
-                          style={() => ({
-                            width: "fill",
-                            padding: [6, 8],
-                            gap: 8,
-                            radius: th().rBtn,
-                            align: "start",
-                            background: rowHover() ? th().cardHover : "transparent",
-                          })}
-                        >
-                          <Text
-                            style={() => ({
-                              grow: 1,
-                              minWidth: 0,
-                              fontSize: 13.5,
-                              lineHeight: 1.5,
-                              padding: [2, 0],
-                              color: th().ink,
-                            })}
+          <Show when={() => entries().length > 0 || adding()}>
+            <PlumeCard key={`bots-mem-card-${props.botId()}`} variant="settings" padX={4} padY={4}>
+              <Column style={{ width: "fill", gap: 2 }}>
+                <For
+                  each={() => entries().map((text, index) => ({ index, text }))}
+                  keyFn={(row) => `${row.index}:${row.text}`}
+                >
+                  {(row) => {
+                    const isEditing = () => editing() === row.index
+                    const [rowHover, setRowHover] = createSignal(false)
+                    // 点文字就地改，不必先找编辑按钮。
+                    const startEdit = () => {
+                      if (!editable()) return
+                      setAdding(false)
+                      setForgetting("")
+                      setEditing(row.index)
+                      setDraft(row.text)
+                    }
+                    return (
+                      <Column style={{ width: "fill" }}>
+                        <Show when={isEditing}>
+                          {renderInlineEditor(`bots-mem-edit-${props.botId()}-${row.index}`)}
+                        </Show>
+                        <Show when={() => !isEditing()}>
+                          <PlumeInlineConfirm
+                            key={`bots-mem-cfm-${row.index}-${row.text}`}
+                            open={() => forgetting() === row.text}
+                            question={() => c().memoryForgetAsk}
+                            confirmLabel={() => c().commonDelete}
+                            cancelLabel={() => c().commonCancel}
+                            rowExit={true}
+                            padX={8}
+                            onCancel={() => setForgetting("")}
+                            onConfirm={() => runOp("delete", { index: row.index, old: row.text })}
                           >
-                            {row.text}
-                          </Text>
-                          <Row
-                            style={() => ({
-                              gap: 2,
-                              noShrink: true,
-                              align: "center",
-                              opacity: rowHover() ? 1 : 0,
-                            })}
-                          >
-                            <PlumeIconButton
-                              key={`bots-mem-editbtn-${row.index}`}
-                              icon="pencil"
-                              label={() => c().memoryEdit}
-                              tooltip={() => c().memoryEdit}
-                              tone="ghost"
-                              size={24}
-                              iconSize={13}
-                              disabled={() => !editable()}
-                              onClick={() => {
-                                setAdding(false)
-                                setEditing(row.index)
-                                setDraft(row.text)
-                              }}
-                            />
-                            <PlumeIconButton
-                              key={`bots-mem-delbtn-${row.index}`}
-                              icon="trash-2"
-                              label={() => c().commonDelete}
-                              tooltip={() => c().commonDelete}
-                              tone="danger-hover"
-                              size={24}
-                              iconSize={13}
-                              disabled={() => !editable()}
-                              onClick={() =>
-                                runOp("delete", { index: row.index, old: row.text })
-                              }
-                            />
-                          </Row>
-                        </Row>
-                      </Show>
-                    </Column>
-                  )
-                }}
-              </For>
+                            <Row
+                              onHover={(h: boolean) => setRowHover(h)}
+                              style={() => ({
+                                width: "fill",
+                                padding: [6, 8],
+                                gap: 8,
+                                radius: th().rBtn,
+                                align: "start",
+                                background: rowHover() ? th().cardHover : "transparent",
+                              })}
+                            >
+                              <Box
+                                onClick={startEdit}
+                                style={() => ({ grow: 1, minWidth: 0, cursor: editable() ? "text" : "default" })}
+                              >
+                                <Text
+                                  style={() => ({
+                                    fontSize: 13.5,
+                                    lineHeight: 1.5,
+                                    padding: [2, 0],
+                                    color: th().ink,
+                                  })}
+                                >
+                                  {row.text}
+                                </Text>
+                              </Box>
+                              <Row style={() => ({ noShrink: true, align: "center", opacity: rowHover() ? 1 : 0 })}>
+                                <PlumeIconButton
+                                  key={`bots-mem-delbtn-${row.index}`}
+                                  icon="trash-2"
+                                  label={() => c().commonDelete}
+                                  tooltip={() => c().commonDelete}
+                                  tone="danger-hover"
+                                  size={24}
+                                  iconSize={13}
+                                  disabled={() => !editable()}
+                                  onClick={() => setForgetting(row.text)}
+                                />
+                              </Row>
+                            </Row>
+                          </PlumeInlineConfirm>
+                        </Show>
+                      </Column>
+                    )
+                  }}
+                </For>
 
-              <Show when={() => adding()}>
-                {renderInlineEditor(`bots-mem-add-${props.botId()}`)}
-              </Show>
-            </Column>
-          </PlumeCard>
+                <Show when={() => adding()}>
+                  {renderInlineEditor(`bots-mem-add-${props.botId()}`)}
+                </Show>
+              </Column>
+            </PlumeCard>
+          </Show>
 
           <Row style={{ width: "fill" }}>
             <PlumeButton

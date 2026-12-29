@@ -278,6 +278,7 @@ export function GroupConfigForm(props: { store: BotsStore; groupId: () => string
                                 borderRadius: th().rBtn,
                                 alignItems: "center",
                                 cursor: "pointer",
+                                hover: { background: withAlpha(th().ink, th().dark ? 0.06 : 0.035) },
                               })}
                             >
                               <BotAvatar avatar={() => b()?.avatar || "fox"} size={22} />
@@ -322,7 +323,6 @@ export function GroupConfigForm(props: { store: BotsStore; groupId: () => string
                         return fmt(c().groupRemoveAsk, { name: nm, group: g.name })
                       }
                       const removeTooltip = () => {
-                        if (!canRemoveMember()) return c().groupMinMembers
                         const g = group()
                         const nm = b()?.name || botId
                         if (g) {
@@ -381,17 +381,20 @@ export function GroupConfigForm(props: { store: BotsStore; groupId: () => string
                                 }}
                               </Text>
                             </Column>
-                            <PlumeIconButton
-                              key={`bots-gcfg-rm-${botId}`}
-                              icon="x"
-                              label={removeTooltip}
-                              tooltip={removeTooltip}
-                              tone="danger-hover"
-                              size={26}
-                              iconSize={13}
-                              disabled={() => !canRemoveMember() || busy()}
-                              onClick={() => setConfirmKey(confirmToken)}
-                            />
+                            {/* 只剩最少人数时移不掉，就不摆一个点不动的按钮。 */}
+                            <Show when={canRemoveMember}>
+                              <PlumeIconButton
+                                key={`bots-gcfg-rm-${botId}`}
+                                icon="x"
+                                label={removeTooltip}
+                                tooltip={removeTooltip}
+                                tone="danger-hover"
+                                size={26}
+                                iconSize={13}
+                                disabled={() => busy()}
+                                onClick={() => setConfirmKey(confirmToken)}
+                              />
+                            </Show>
                           </Row>
                         </PlumeInlineConfirm>
                       )
@@ -531,6 +534,7 @@ export function GroupConfigForm(props: { store: BotsStore; groupId: () => string
                                 borderRadius: th().rBtn,
                                 alignItems: "center",
                                 cursor: "pointer",
+                                hover: { background: withAlpha(th().ink, th().dark ? 0.06 : 0.035) },
                               })}
                             >
                               <PlumeIcon name="folder-closed" size={14} tone="muted" />

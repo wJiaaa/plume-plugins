@@ -1,7 +1,7 @@
 {
   "manifestVersion": 2,
   "id": "com.plumeai.bots",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "displayName": "拍档",
   "description": "创建带小动物头像的拍档，私聊或拉进群里协作；每个拍档有独立的指令、模型、权限、记忆与技能。",
   "category": "collaboration",
@@ -145,58 +145,58 @@
   "uiAssets": [
     {
       "path": "ui/Avatars.tsx",
-      "sha256": "75cac0625f5a560d8a09ee69f71a57ca6b48e0e10af105fb7ffbb45bfac84d14",
-      "size": 6512
+      "sha256": "e1e5aecaf7ac2f840acb72c219d44dd6e21a3ba9671cbdc7476caeb226bb653e",
+      "size": 6553
     },
     {
       "path": "ui/BotConfigForm.tsx",
-      "sha256": "d7a3dba52aaf30126cb79b6907f1e5f050718b56d0fdf5a19a7bcec026998e8a",
-      "size": 13814
+      "sha256": "4d52f69d73bbbf014bfbe229dc2417e8e5e9eb0e6cceff1c196ac723a70e4ca1",
+      "size": 13993
     },
     {
       "path": "ui/BotsDialogs.tsx",
-      "sha256": "390ae8df608272cc91cb72c887124fa9fd34307660a061e2dc5d7ddda294e97a",
-      "size": 19420
+      "sha256": "5acdf8e0e192a9d9e8f56bbfd4781ad1588f950514485269f1874218e03302ae",
+      "size": 19262
     },
     {
       "path": "ui/BotsHeader.tsx",
-      "sha256": "3c2251450f52b5013620e336bf0d414ca77828a817c634f45963545effc9650e",
-      "size": 4196
+      "sha256": "2cd19b4c3f3b5cefdbd7be81dbb784888d66714f3f67b663d4bbd29c50e4c149",
+      "size": 3943
     },
     {
       "path": "ui/BotsPage.tsx",
-      "sha256": "1745f6e063af8cfa4767f6366203f513696c7848a98d62e26265e3e289858a67",
-      "size": 13269
+      "sha256": "df771f9b2766b569580a584fb5a5f9c1f7e59cc7c14d6d731d513aa8b0e0de2f",
+      "size": 13571
     },
     {
       "path": "ui/BotsSidebar.tsx",
-      "sha256": "2438d77bd61b608a69351d798143d331d5b5afe7aabbdb04701b7065f0f180d4",
-      "size": 19503
+      "sha256": "5767e3e13d732d004cb41458fd916955a05a80ade0e9b7eed735e222f01207d8",
+      "size": 19459
     },
     {
       "path": "ui/GroupComposer.tsx",
-      "sha256": "7da0c957dfa142fbb29f3259bdf77110465e838d06e58d0e5469c4632a37f9d9",
-      "size": 6464
+      "sha256": "4ac3eda2116f6a1ffeb80841dffc4a97421873e2843f9ee788d45fbfc96d5aef",
+      "size": 8033
     },
     {
       "path": "ui/GroupConfigForm.tsx",
-      "sha256": "64f6496de9f91a622a31268c334d1051b829378b912157ce37b79198ab4f47ae",
-      "size": 27697
+      "sha256": "626f6e092325b3d20b9b302393e7567e92d213eb862b5692daa3e646cf0dbe9a",
+      "size": 28026
     },
     {
       "path": "ui/GroupTimeline.tsx",
-      "sha256": "d366e5ea1ce257ccd9c2b18e95191733abe9c720f74075fd7ac351c57d6385b5",
-      "size": 25006
+      "sha256": "97505ee208462a8601b3358e67928975b8927fe740b6d523e90e29feeeb19143",
+      "size": 27838
     },
     {
       "path": "ui/MemorySection.tsx",
-      "sha256": "075e02bdfce40c1980a1c9952fd848ee6cbbcab4a7b8d0982444ac48a9408338",
-      "size": 10562
+      "sha256": "a4b8de0611bf179f4ba2cbc0edbe2de52209e92806820b76c4632d0f384ffe1d",
+      "size": 10835
     },
     {
       "path": "ui/SkillsSection.tsx",
-      "sha256": "013368b58bd179b94a8b817701a2cbfa825e18d4134399f910b83300f4b93ad3",
-      "size": 24655
+      "sha256": "374c8ac13d70ae5a919baee060779df985cd522452621f1d79c2d75a58cb4c9d",
+      "size": 24210
     },
     {
       "path": "ui/avatars/bear.png",
@@ -280,23 +280,23 @@
     },
     {
       "path": "ui/i18n.ts",
-      "sha256": "e8b53d12680cf91b6788956be81fc59b998b9bc420349a45bc2c64d5968b1dcb",
-      "size": 24313
+      "sha256": "bc6da9726a1335e215550ed892b4b68e11204fd1be37ace27a0932bafa7123c9",
+      "size": 27467
     },
     {
       "path": "ui/store.ts",
-      "sha256": "d4c5b83bb51d254b2d2f1d7db4da6d65bbb174d9a97b72381e5b39a4c2f2d8b8",
-      "size": 33521
+      "sha256": "cbbde388ade8022eda53c3fde28c8dc1613b1b579bf158ebc46b27a915fdc595",
+      "size": 34536
     },
     {
       "path": "ui/theme.ts",
-      "sha256": "e134c0f9768a0985f28f3e5f0679ab2eaceed3711bf2e3c8a60484ca591a3fac",
-      "size": 10459
+      "sha256": "af3be0f4bb8e0765104473957b5044f66aab6699bf91347fe24a06327c30110d",
+      "size": 11087
     },
     {
       "path": "ui/types.ts",
-      "sha256": "61dcb6272ed986c2e3459b78246ff7cd5fd14a8ecd1410babae5a862b4f4e56d",
-      "size": 6078
+      "sha256": "b55686c538c433949bbcf28e6b73f6737cc90b631815eeb3a13cf1f854dfd929",
+      "size": 6251
     }
   ]
 }

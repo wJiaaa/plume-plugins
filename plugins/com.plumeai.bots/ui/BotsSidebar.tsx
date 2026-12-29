@@ -15,6 +15,7 @@ import { createBotsStore } from "./store"
 import {
   archivedGroupIDs,
   botStatus,
+  groupStatus,
   plainLine,
   sortedBotIDs,
   sortedGroupIDs,
@@ -62,6 +63,9 @@ export default function BotsSidebar() {
   }
 
   const groupSecondLine = (g: GroupRecord): string => {
+    const st = groupStatus(g, store.metaOf)
+    if (st === "waiting") return c().statusAwaiting
+    if (st === "running") return c().statusReplying
     if (g.lastText) {
       const txt = plainLine(g.lastText)
       if (!g.lastAuthor || g.lastAuthor === "user") {
@@ -181,11 +185,7 @@ export default function BotsSidebar() {
 
   return (
     <Column
-      style={() => ({
-        width: "fill",
-        height: "fill",
-        backgroundColor: th().bgRail,
-      })}
+      style={{ width: "fill", height: "fill" }}
     >
       <Column style={{ width: "fill", padding: [0, 10, 4, 10], gap: 6, noShrink: true }}>
         <Row
@@ -206,43 +206,37 @@ export default function BotsSidebar() {
             {() => c().newAgent}
           </Text>
         </Row>
-        <Row
-          style={() => ({
-            width: "fill",
-            height: 30,
-            padding: [0, 8],
-            gap: 6,
-            align: "center",
-            radius: th().rBtn,
-            background: withAlpha(th().ink, th().dark ? 0.08 : 0.035),
-          })}
-        >
-          <PlumeTextField
-            key="bots-sb-search"
-            value={() => query()}
-            label={() => c().searchPlaceholder}
-            placeholder={() => c().searchPlaceholder}
-            prefixIcon="search"
-            fontSize={12.5}
-            inline={true}
-            clearable={true}
-            onChange={(v: string) => setQuery(v)}
-            onClear={() => setQuery("")}
-            onEscape={() => setQuery("")}
-          />
-        </Row>
+        <Show when={hasAny}>
+          <Row
+            style={() => ({
+              width: "fill",
+              height: 30,
+              padding: [0, 8],
+              gap: 6,
+              align: "center",
+              radius: th().rBtn,
+              background: withAlpha(th().ink, th().dark ? 0.08 : 0.035),
+            })}
+          >
+            <PlumeTextField
+              key="bots-sb-search"
+              value={() => query()}
+              label={() => c().searchPlaceholder}
+              placeholder={() => c().searchPlaceholder}
+              prefixIcon="search"
+              fontSize={12.5}
+              inline={true}
+              clearable={true}
+              onChange={(v: string) => setQuery(v)}
+              onClear={() => setQuery("")}
+              onEscape={() => setQuery("")}
+            />
+          </Row>
+        </Show>
       </Column>
 
       <PlumeScrollView key="bots-sb-scroll" edgeFade={true} topInset={4} bottomInset={4} style={{ flexGrow: 1, minHeight: 0 }}>
         <Column style={{ width: "fill", padding: [6, 10, 8, 10], gap: 2 }}>
-          <Show when={() => store.loaded() && !hasAny()}>
-            <Box style={{ padding: 16, alignItems: "center" }}>
-              <Text style={() => ({ fontSize: 12.5, color: th().inkFaint })}>
-                {() => c().sidebarEmpty}
-              </Text>
-            </Box>
-          </Show>
-
           <Show when={() => hasAny() && query().trim() !== "" && !hasMatches()}>
             <Box style={{ padding: 16, alignItems: "center" }}>
               <Text style={() => ({ fontSize: 12.5, color: th().inkFaint })}>
@@ -375,7 +369,8 @@ export default function BotsSidebar() {
                       }}
                       status={() => {
                         const g = rec()
-                        return g && store.unreadGroup(g) ? "unread" : "idle"
+                        if (!g) return "idle"
+                        return toListRowStatus(groupStatus(g, store.metaOf), store.unreadGroup(g))
                       }}
                       updatedAt={() => {
                         const g = rec()

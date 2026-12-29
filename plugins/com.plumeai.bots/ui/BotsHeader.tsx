@@ -104,13 +104,6 @@ export function BotsHeaderBar(props: { store: BotsStore }) {
           >
             {() => selGroup()?.name || ""}
           </Text>
-          <Text style={() => ({ fontSize: 12, color: th().inkMuted, noShrink: true })}>
-            {() =>
-              fmt(c().groupMembers, {
-                count: (selGroup()?.members || []).length,
-              })
-            }
-          </Text>
           <Spacer />
           <PlumeIconButton
             key="bots-hdr-cfg-grp"
