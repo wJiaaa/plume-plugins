@@ -61,6 +61,9 @@ export interface ThemeTokens {
   bubble: string
   line: string
   lineSoft: string
+  // 弹窗底色比页面亮，深色下页面描边会看不见，弹窗里改用这两个。
+  lineDialog: string
+  ringEmpty: string
   ink: string
   inkSub: string
   inkMuted: string
@@ -95,6 +98,8 @@ export const defaultTheme: ThemeTokens = {
   bubble: "#f1f3f6",
   line: "#e5e7eb",
   lineSoft: "#eef0f3",
+  lineDialog: "#e5e7eb",
+  ringEmpty: "#9ca3af",
   ink: "#111827",
   inkSub: "#374151",
   inkMuted: "#6b7280",
@@ -134,6 +139,10 @@ export function useTheme(): () => ThemeTokens {
       bubble: cur.bubbleUserBg || cur.cardHover || cur.elevated || defaultTheme.bubble,
       line: cur.line || defaultTheme.line,
       lineSoft: cur.lineSoft || cur.line || defaultTheme.lineSoft,
+      lineDialog: cur.dark
+        ? withAlpha(cur.ink || "#ffffff", 0.16)
+        : cur.line || defaultTheme.lineDialog,
+      ringEmpty: withAlpha(cur.inkFaint || defaultTheme.ringEmpty, 0.7),
       ink: cur.ink || defaultTheme.ink,
       inkSub: cur.ink || defaultTheme.inkSub,
       inkMuted: cur.inkMuted || defaultTheme.inkMuted,

@@ -181,7 +181,7 @@ function NewBotDialog(props: { store: BotsStore }) {
                       justify: "center",
                       cursor: "pointer",
                       borderWidth: 1,
-                      borderColor: starter() === s.id ? th().accent : th().line,
+                      borderColor: starter() === s.id ? th().accent : th().lineDialog,
                       background: starter() === s.id ? withAlpha(th().accent, 0.08) : "transparent",
                       hover: { background: withAlpha(th().ink, th().dark ? 0.07 : 0.04) },
                     })}
@@ -359,7 +359,7 @@ function NewGroupDialog(props: { store: BotsStore }) {
                 gap: 2,
                 radius: th().rCard,
                 borderWidth: 1,
-                borderColor: th().line,
+                borderColor: th().lineDialog,
               })}
             >
               <PlumeScrollView key="bots-newgroup-list" style={{ maxHeight: 240 }}>
@@ -393,7 +393,7 @@ function NewGroupDialog(props: { store: BotsStore }) {
                               height: 18,
                               radius: 9,
                               borderWidth: 1.5,
-                              borderColor: isPicked() ? th().accent : th().line,
+                              borderColor: isPicked() ? th().accent : th().ringEmpty,
                               background: isPicked() ? th().accent : "transparent",
                               align: "center",
                               justify: "center",
@@ -429,7 +429,7 @@ function NewGroupDialog(props: { store: BotsStore }) {
                     height: 24,
                     radius: 12,
                     borderWidth: 1,
-                    borderColor: th().line,
+                    borderColor: th().lineDialog,
                     align: "center",
                     justify: "center",
                   })}

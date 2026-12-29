@@ -155,8 +155,8 @@
     },
     {
       "path": "ui/BotsDialogs.tsx",
-      "sha256": "5acdf8e0e192a9d9e8f56bbfd4781ad1588f950514485269f1874218e03302ae",
-      "size": 19262
+      "sha256": "5ada269bac801cc806d018feb0823fd87b3f727a7c30bd6d6b3a7542c1fe899b",
+      "size": 19285
     },
     {
       "path": "ui/BotsHeader.tsx",
@@ -290,8 +290,8 @@
     },
     {
       "path": "ui/theme.ts",
-      "sha256": "af3be0f4bb8e0765104473957b5044f66aab6699bf91347fe24a06327c30110d",
-      "size": 11087
+      "sha256": "37ab3bfd0ad77fdc32c901f93899bd2d60b06568aa2d9d8df8d525ba1a82527c",
+      "size": 11468
     },
     {
       "path": "ui/types.ts",
