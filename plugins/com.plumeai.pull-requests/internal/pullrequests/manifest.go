@@ -10,7 +10,7 @@ import (
 
 const (
 	// PluginVersion 为外部市场插件发行版本号。
-	PluginVersion = "0.1.4"
+	PluginVersion = "0.1.5"
 
 	pageSlotOrder      = 30
 	settingsSlotOrder  = 30
@@ -24,8 +24,8 @@ const (
 	startPaneKindPR = "pull_request"
 )
 
-// PluginAPIRange 声明插件要求的宿主 v2.13 协议契约。
-var PluginAPIRange = pluginapi.V2_13Range
+// PluginAPIRange 声明插件要求的宿主 v2.15 协议契约。
+var PluginAPIRange = pluginapi.V2_15Range
 
 var platformMetas = map[Platform]PlatformMeta{
 	PlatformGitHub: {

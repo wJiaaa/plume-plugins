@@ -20,7 +20,7 @@ import (
 
 const (
 	PluginID       = "com.plumeai.acp-custom"
-	PluginVersion  = "0.1.0"
+	PluginVersion  = "0.1.1"
 	EngineID       = "acp-custom"
 	SettingsSlotID = "acp-custom-settings"
 

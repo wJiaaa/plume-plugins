@@ -1,0 +1,302 @@
+{
+  "manifestVersion": 2,
+  "id": "com.plumeai.bots",
+  "version": "0.1.0",
+  "displayName": "拍档",
+  "description": "创建带小动物头像的拍档，私聊或拉进群里协作；每个拍档有独立的指令、模型、权限、记忆与技能。",
+  "category": "collaboration",
+  "icon": "orbit",
+  "api": {
+    "major": 2,
+    "minMinor": 15,
+    "maxMinor": 15
+  },
+  "runtime": "native-bin",
+  "artifacts": {
+    "darwin-arm64": {
+      "path": "bin/darwin-arm64/plugin",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "size": 1
+    }
+  },
+  "activation": {
+    "mode": "onStartup",
+    "reason": "Serve the Partners page, header and sidebar and observe owned partner sessions without network calls on startup"
+  },
+  "observe": "owned",
+  "observeDrafts": true,
+  "capabilities": [
+    {
+      "name": "store.read",
+      "reason": "读取插件 KV 中的拍档、群组与私人记忆记录"
+    },
+    {
+      "name": "store.write",
+      "reason": "持久化保存拍档、群组与私人记忆记录"
+    },
+    {
+      "name": "sessions.subsession",
+      "reason": "创建并驱动拍档私聊与群组成员会话，等待并读取群聊回复"
+    },
+    {
+      "name": "sessions.read",
+      "scope": "owned",
+      "reason": "读取归属本插件的拍档与群组成员会话摘要与实时草稿增量"
+    },
+    {
+      "name": "sessions.write",
+      "scope": "owned-lifecycle",
+      "reason": "停止群组成员回复、归档已删除拍档与群组会话，以及同步跨会话来信权限策略"
+    },
+    {
+      "name": "ui.publish",
+      "reason": "向已挂载的拍档页面、页头与侧栏推送列表、群聊活动与实时会话运行态更新"
+    },
+    {
+      "name": "model.complete",
+      "reason": "在群聊未提及任何成员时，使用群主模型执行一次简短路由判断"
+    },
+    {
+      "name": "tools.sync",
+      "reason": "仅在存在至少一个拍档时向宿主动态登记 propose_skill 与 remember 工具"
+    }
+  ],
+  "roles": [
+    {
+      "id": "dm",
+      "duty": "You are a partner created by the user in Plume private chat. Follow your bound partner identity, custom instructions, and private memory; use propose_skill for reusable workflows and remember (never learn) for your own long-term memory.",
+      "personaPolicy": "replace",
+      "denyTools": [
+        "learn"
+      ],
+      "memoryAccess": "none",
+      "interactions": [
+        "ask_user"
+      ]
+    },
+    {
+      "id": "group-member",
+      "duty": "You are a partner collaborating inside a Plume group chat. Speak directly as yourself without prefixing your own name, coordinate via @mentions, follow your bound partner identity and private memory, and never use the core learn tool.",
+      "personaPolicy": "replace",
+      "denyTools": [
+        "learn"
+      ],
+      "memoryAccess": "none",
+      "interactions": [
+        "ask_user"
+      ]
+    }
+  ],
+  "interceptors": [
+    {
+      "hook": "model.context",
+      "phase": "before",
+      "order": 30
+    }
+  ],
+  "uiSlots": [
+    {
+      "kind": "page",
+      "id": "bots",
+      "presentation": "tsx",
+      "entry": "ui/BotsPage.tsx",
+      "title": "拍档",
+      "description": "个人 AI 拍档与多成员群聊协作",
+      "icon": "orbit",
+      "handlesOwnedSessionLinks": true,
+      "defaultNavSlot": "shortcut_list",
+      "order": 45,
+      "locales": {
+        "en": {
+          "title": "Partners",
+          "description": "Personal AI partners and multi-partner group chats"
+        }
+      }
+    },
+    {
+      "kind": "page_header",
+      "id": "bots-header",
+      "pageId": "bots",
+      "presentation": "tsx",
+      "entry": "ui/BotsHeader.tsx",
+      "title": "拍档",
+      "icon": "orbit",
+      "locales": {
+        "en": {
+          "title": "Partners"
+        }
+      }
+    },
+    {
+      "kind": "page_sidebar",
+      "id": "bots-sidebar",
+      "pageId": "bots",
+      "presentation": "tsx",
+      "entry": "ui/BotsSidebar.tsx",
+      "title": "拍档",
+      "icon": "orbit",
+      "locales": {
+        "en": {
+          "title": "Partners"
+        }
+      }
+    }
+  ],
+  "uiAssets": [
+    {
+      "path": "ui/Avatars.tsx",
+      "sha256": "75cac0625f5a560d8a09ee69f71a57ca6b48e0e10af105fb7ffbb45bfac84d14",
+      "size": 6512
+    },
+    {
+      "path": "ui/BotConfigForm.tsx",
+      "sha256": "d7a3dba52aaf30126cb79b6907f1e5f050718b56d0fdf5a19a7bcec026998e8a",
+      "size": 13814
+    },
+    {
+      "path": "ui/BotsDialogs.tsx",
+      "sha256": "390ae8df608272cc91cb72c887124fa9fd34307660a061e2dc5d7ddda294e97a",
+      "size": 19420
+    },
+    {
+      "path": "ui/BotsHeader.tsx",
+      "sha256": "3c2251450f52b5013620e336bf0d414ca77828a817c634f45963545effc9650e",
+      "size": 4196
+    },
+    {
+      "path": "ui/BotsPage.tsx",
+      "sha256": "1745f6e063af8cfa4767f6366203f513696c7848a98d62e26265e3e289858a67",
+      "size": 13269
+    },
+    {
+      "path": "ui/BotsSidebar.tsx",
+      "sha256": "2438d77bd61b608a69351d798143d331d5b5afe7aabbdb04701b7065f0f180d4",
+      "size": 19503
+    },
+    {
+      "path": "ui/GroupComposer.tsx",
+      "sha256": "7da0c957dfa142fbb29f3259bdf77110465e838d06e58d0e5469c4632a37f9d9",
+      "size": 6464
+    },
+    {
+      "path": "ui/GroupConfigForm.tsx",
+      "sha256": "64f6496de9f91a622a31268c334d1051b829378b912157ce37b79198ab4f47ae",
+      "size": 27697
+    },
+    {
+      "path": "ui/GroupTimeline.tsx",
+      "sha256": "d366e5ea1ce257ccd9c2b18e95191733abe9c720f74075fd7ac351c57d6385b5",
+      "size": 25006
+    },
+    {
+      "path": "ui/MemorySection.tsx",
+      "sha256": "075e02bdfce40c1980a1c9952fd848ee6cbbcab4a7b8d0982444ac48a9408338",
+      "size": 10562
+    },
+    {
+      "path": "ui/SkillsSection.tsx",
+      "sha256": "013368b58bd179b94a8b817701a2cbfa825e18d4134399f910b83300f4b93ad3",
+      "size": 24655
+    },
+    {
+      "path": "ui/avatars/bear.png",
+      "sha256": "212a0b7368b2794e555c11903e5d2c3fe4530bf39c99cdd6e0c522a48df542b3",
+      "size": 38897
+    },
+    {
+      "path": "ui/avatars/cat.png",
+      "sha256": "f80fd296d9d3efb3386a3b4049ca777bc1337c20d829ef838d8082752503e3bb",
+      "size": 44376
+    },
+    {
+      "path": "ui/avatars/deer.png",
+      "sha256": "6785efdeada9409cb1bb37929f92c093dd7b83183dd2de07732789f65446279c",
+      "size": 43004
+    },
+    {
+      "path": "ui/avatars/duck.png",
+      "sha256": "e9ba5be8190627b498348b79ebb43666badbe02bd9874acd1a6c8ca6d9a4eef9",
+      "size": 37955
+    },
+    {
+      "path": "ui/avatars/fox.png",
+      "sha256": "992aa663929d86158da3f8ec7d31e73e7219f903e27e4f78e13244c6f0a89741",
+      "size": 42647
+    },
+    {
+      "path": "ui/avatars/hedgehog.png",
+      "sha256": "6c3d24bc4a58e604db92d2dece4c0a79d4fa7dfd69408c1af266c5fb1fa312f1",
+      "size": 48546
+    },
+    {
+      "path": "ui/avatars/koala.png",
+      "sha256": "555d1dca37abca4ed99c3330e280df4e0dab416056e6da2c87ac1e46475ac563",
+      "size": 42942
+    },
+    {
+      "path": "ui/avatars/otter.png",
+      "sha256": "2efdac036db9ec328737075127dc74cf17a874131b51f3ba7d127dea2354af05",
+      "size": 41667
+    },
+    {
+      "path": "ui/avatars/owl.png",
+      "sha256": "f7462e17673efad9817c46bc1bb92edce975fa100ee7757ae7690461d79757cd",
+      "size": 45683
+    },
+    {
+      "path": "ui/avatars/panda.png",
+      "sha256": "0a802001c8ce3a9690644fb0ba5f70aebe6e78623f423fd367ba1f9950783800",
+      "size": 41080
+    },
+    {
+      "path": "ui/avatars/penguin.png",
+      "sha256": "5b0c844835b700e322800d33173f6a8a58a6dffa634707c9025bbe3ff64963ea",
+      "size": 38893
+    },
+    {
+      "path": "ui/avatars/rabbit.png",
+      "sha256": "d56ce5bebd5e8c0753a801ff38b5d4485dfe97121d430c0429fab04f1d04e213",
+      "size": 40298
+    },
+    {
+      "path": "ui/avatars/sheep.png",
+      "sha256": "bdf811c6d598643b5cc8f8a3231c3c9ac035f314393827df1b909e7f071b44ba",
+      "size": 42439
+    },
+    {
+      "path": "ui/avatars/shiba.png",
+      "sha256": "df2236800c443b2aaee076244ea1e4c2ded97ba6f3659e30bca5b58f1ad7d13f",
+      "size": 42883
+    },
+    {
+      "path": "ui/avatars/squirrel.png",
+      "sha256": "1d92a6a2a627552a3acd97861e8d19e910841b4d8075e57a110b7d08c4f2e86d",
+      "size": 40425
+    },
+    {
+      "path": "ui/avatars/whale.png",
+      "sha256": "950a7c677a6fbb79b6326f21367b4167d533c66637b4e0bbf843d942b8ee869f",
+      "size": 38047
+    },
+    {
+      "path": "ui/i18n.ts",
+      "sha256": "e8b53d12680cf91b6788956be81fc59b998b9bc420349a45bc2c64d5968b1dcb",
+      "size": 24313
+    },
+    {
+      "path": "ui/store.ts",
+      "sha256": "d4c5b83bb51d254b2d2f1d7db4da6d65bbb174d9a97b72381e5b39a4c2f2d8b8",
+      "size": 33521
+    },
+    {
+      "path": "ui/theme.ts",
+      "sha256": "e134c0f9768a0985f28f3e5f0679ab2eaceed3711bf2e3c8a60484ca591a3fac",
+      "size": 10459
+    },
+    {
+      "path": "ui/types.ts",
+      "sha256": "61dcb6272ed986c2e3459b78246ff7cd5fd14a8ecd1410babae5a862b4f4e56d",
+      "size": 6078
+    }
+  ]
+}

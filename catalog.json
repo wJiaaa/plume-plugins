@@ -402,6 +402,54 @@
       "license": "MIT"
     },
     {
+      "id": "com.plumeai.image",
+      "kind": "plugin",
+      "source": "./plugins/com.plumeai.image",
+      "author": "Plume",
+      "category": "工具",
+      "keywords": [
+        "image",
+        "image-generation",
+        "image_generate",
+        "ai-art",
+        "edit",
+        "annotate",
+        "lightbox",
+        "media",
+        "生图",
+        "AI生图",
+        "绘图",
+        "改图",
+        "图片生成"
+      ],
+      "homepage": "https://github.com/wJiaaa/plume-plugins/tree/main/plugins/com.plumeai.image",
+      "license": "MIT"
+    },
+    {
+      "id": "com.plumeai.bots",
+      "kind": "plugin",
+      "source": "./plugins/com.plumeai.bots",
+      "author": "Plume",
+      "category": "协作",
+      "keywords": [
+        "bots",
+        "partners",
+        "collab",
+        "group-chat",
+        "multi-agent",
+        "memory",
+        "skills",
+        "拍档",
+        "协作",
+        "群聊",
+        "多智能体",
+        "长期记忆",
+        "技能"
+      ],
+      "homepage": "https://github.com/wJiaaa/plume-plugins/tree/main/plugins/com.plumeai.bots",
+      "license": "MIT"
+    },
+    {
       "id": "arxiv",
       "kind": "connector",
       "source": "./connectors/arxiv"
