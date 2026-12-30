@@ -63,6 +63,7 @@ func TestRunMCPStdioBridgeJSON202SessionAndNoProxyNoRedirect(t *testing.T) {
 	var mu sync.Mutex
 	var seenSessions []string
 	var seenAuths []string
+	notified := make(chan struct{}, 1)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		seenAuths = append(seenAuths, r.Header.Get("Authorization"))
@@ -84,6 +85,7 @@ func TestRunMCPStdioBridgeJSON202SessionAndNoProxyNoRedirect(t *testing.T) {
 			_, _ = io.WriteString(w, "{\n  \"jsonrpc\": \"2.0\",\n  \"id\": 1,\n  \"result\": {\"ok\": true}\n}\n")
 		case "notifications/initialized":
 			w.WriteHeader(http.StatusAccepted)
+			notified <- struct{}{}
 		case "sse_attempt":
 			// 模拟错误返回 SSE，桥接器严禁原样写到 stdout。
 			w.Header().Set("Content-Type", "text/event-stream")
@@ -132,6 +134,12 @@ func TestRunMCPStdioBridgeJSON202SessionAndNoProxyNoRedirect(t *testing.T) {
 
 	// 2. notifications/initialized -> HTTP 202，不产生 stdout 行，且携带 Mcp-Session-Id。
 	_, _ = io.WriteString(inW, `{"jsonrpc":"2.0","method":"notifications/initialized"}`+"\n")
+	// 通知没有响应行可等，而关闭 stdin 会取消在途请求，所以要先确认它已送达。
+	select {
+	case <-notified:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for notifications/initialized to reach server")
+	}
 	// 3. sse_attempt -> 不得把 event:/data: 写到 stdout，而应返回标准 JSON-RPC 错误。
 	_, _ = io.WriteString(inW, `{"jsonrpc":"2.0","id":2,"method":"sse_attempt"}`+"\n")
 	line2 := readLine()
