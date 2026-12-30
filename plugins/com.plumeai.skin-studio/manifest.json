@@ -6,8 +6,8 @@
   "description": "给 Plume 换装：配色皮肤、背景图和首页布景。自带 12 套配色和 7 套布景，冬日、新年、春节会按日子自动换上；还能让 AI 照你说的做一套，或者导入别人做的。",
   "api": {
     "major": 2,
-    "minMinor": 13,
-    "maxMinor": 13
+    "minMinor": 15,
+    "maxMinor": 15
   },
   "runtime": "native-bin",
   "artifacts": {

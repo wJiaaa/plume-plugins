@@ -74,7 +74,7 @@ func New(opts Options) (*Service, error) {
 		id.Version = DefaultVersion
 	}
 	if id.API == (pluginapi.VersionRange{}) {
-		id.API = pluginapi.V2_13Range
+		id.API = pluginapi.V2_15Range
 	}
 	debounce := opts.FlushDebounce
 	if debounce <= 0 {

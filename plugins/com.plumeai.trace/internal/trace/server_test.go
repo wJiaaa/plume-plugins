@@ -331,7 +331,7 @@ func TestManifestV212AndNoSubagentSourceInUI(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseManifest: %v", err)
 	}
-	if m.ID != PluginID || m.Version != DefaultVersion || m.API != pluginapi.V2_13Range {
+	if m.ID != PluginID || m.Version != DefaultVersion || m.API != pluginapi.V2_15Range {
 		t.Fatalf("unexpected manifest identity: id=%q ver=%q api=%+v", m.ID, m.Version, m.API)
 	}
 	uiRaw, err := os.ReadFile(filepath.Join(pluginDir, "ui", "i18n.ts"))

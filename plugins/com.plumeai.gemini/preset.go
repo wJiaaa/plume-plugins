@@ -16,7 +16,7 @@ import (
 
 const (
 	PluginID         = "com.plumeai.gemini"
-	PluginVersion    = "0.1.7"
+	PluginVersion    = "0.1.8"
 	EngineID         = "gemini"
 	SettingsSlotID   = "gemini-settings"
 	GeminiMinVersion = "0.68.0"
@@ -77,7 +77,7 @@ func BuildConfig(opts acpruntime.Options) acpruntime.Config {
 		Identity: pluginapi.Identity{
 			ID:      PluginID,
 			Version: PluginVersion,
-			API:     pluginapi.V2_13Range,
+			API:     pluginapi.V2_15Range,
 		},
 		ToolConcurrency:    acpruntime.DefaultToolConcurrency,
 		SettingsSlotID:     SettingsSlotID,

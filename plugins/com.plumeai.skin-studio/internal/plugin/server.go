@@ -49,7 +49,7 @@ type Plugin struct {
 	lastState     pluginapi.AppearanceStateResponse
 }
 
-// New 构造并注册换肤工坊 v2.13 原生插件服务端。
+// New 构造并注册换肤工坊 v2.15 原生插件服务端。
 func New(opts Options) (*Plugin, error) {
 	p := &Plugin{
 		lib:    NewLibrary(opts.Clock),
@@ -58,7 +58,7 @@ func New(opts Options) (*Plugin, error) {
 	srv := pluginsdk.New(pluginapi.Identity{
 		ID:      PluginID,
 		Version: PluginVersion,
-		API:     pluginapi.V2_13Range,
+		API:     pluginapi.V2_15Range,
 	})
 	if err := srv.OnStarted(func(ctx context.Context, h *pluginsdk.Host) { p.scenes.run(ctx, h, sceneRecheckEvery) }); err != nil {
 		return nil, err

@@ -1,13 +1,13 @@
 {
   "manifestVersion": 2,
   "id": "com.plumeai.acp-custom",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "displayName": "Custom ACP",
   "description": "Connect any standard ACP-compatible CLI agent by configuring its command, arguments, environment variables, and authentication method.",
   "api": {
     "major": 2,
-    "minMinor": 13,
-    "maxMinor": 13
+    "minMinor": 15,
+    "maxMinor": 15
   },
   "runtime": "native-bin",
   "artifacts": {

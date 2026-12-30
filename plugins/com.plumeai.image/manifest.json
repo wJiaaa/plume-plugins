@@ -1,0 +1,201 @@
+{
+  "manifestVersion": 2,
+  "id": "com.plumeai.image",
+  "version": "0.1.0",
+  "displayName": "AI 生图",
+  "description": "在对话内通过 image_generate 生成图片，并支持基于对话历史图或工作区参考图的轻量改图、实时点阵画布与多图灯箱。",
+  "category": "workspace",
+  "icon": "images",
+  "api": {
+    "major": 2,
+    "minMinor": 15,
+    "maxMinor": 15
+  },
+  "runtime": "native-bin",
+  "artifacts": {
+    "darwin-arm64": {
+      "path": "bin/darwin-arm64/plugin",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "size": 1
+    }
+  },
+  "activation": {
+    "mode": "onDemand",
+    "reason": "Activate on demand when image_generate is invoked in conversation"
+  },
+  "capabilities": [
+    {
+      "name": "model.image",
+      "reason": "调用宿主图像生成管线，插件不接触原始 API 密钥"
+    },
+    {
+      "name": "media.rw",
+      "reason": "读写与列举会话媒体元数据，并写入成图资产元数据与衍生血缘"
+    },
+    {
+      "name": "workspace.read",
+      "reason": "读取工作区参考图并执行严格的图片魔数与尺寸校验"
+    },
+    {
+      "name": "approval.request",
+      "reason": "访问工作区外或敏感参考图路径前请求用户显式审批"
+    },
+    {
+      "name": "sessions.read",
+      "reason": "读取会话所属项目名称与用户原话作为成图资产标题元数据"
+    },
+    {
+      "name": "clipboard.write",
+      "reason": "将对话卡片中的图片复制到系统剪贴板"
+    },
+    {
+      "name": "files.export",
+      "reason": "经用户手势确认后将图片另存为或在系统文件管理器中定位"
+    },
+    {
+      "name": "ui.host_action",
+      "reason": "将图片附加到对话草稿框或在宿主文件预览标签页中打开图片"
+    }
+  ],
+  "tools": [
+    {
+      "name": "image_generate",
+      "title": "Generate Image",
+      "description": "Generate or edit images via the configured image model. Results render directly in an interactive card with preview, edit, and download buttons—do not upscale, save workspace copies, or emit download links unless explicitly requested. Reference earlier images with #1, #2 (newest first), media:// refs, or workspace paths; media:// refs are managed handles for image_generate or Markdown links (never ls/read/glob/grep).",
+      "readOnly": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "prompt": {
+            "type": "string",
+            "description": "Detailed visual prompt or edit instruction."
+          },
+          "images": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Optional reference/source images for editing: use #1, #2 for images from this conversation (newest first), media:// refs, or workspace file paths."
+          },
+          "references": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Alias for images: reference/source images for editing."
+          },
+          "count": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 4,
+            "description": "Number of images to generate (1-4, default 1)."
+          },
+          "aspect_ratio": {
+            "type": "string",
+            "description": "Aspect ratio such as 1:1, 16:9, 9:16, 4:3, 3:4, 3:2, 2:3."
+          },
+          "quality": {
+            "type": "string",
+            "enum": [
+              "low",
+              "medium",
+              "high",
+              "max"
+            ]
+          },
+          "background": {
+            "type": "string",
+            "enum": [
+              "opaque",
+              "transparent"
+            ]
+          },
+          "model": {
+            "type": "string",
+            "description": "Optional override image model ID."
+          }
+        },
+        "required": [
+          "prompt"
+        ]
+      }
+    }
+  ],
+  "uiSlots": [
+    {
+      "kind": "tool_card",
+      "id": "image-card",
+      "presentation": "tsx",
+      "entry": "ui/ImageCard.tsx",
+      "title": "AI 生图",
+      "icon": "images",
+      "tools": [
+        "image_generate"
+      ],
+      "order": 40,
+      "locales": {
+        "en": {
+          "title": "Image Generation"
+        }
+      }
+    },
+    {
+      "kind": "tool_line",
+      "id": "image-tool-line",
+      "title": "生成图片",
+      "tools": [
+        "image_generate"
+      ],
+      "toolLine": {
+        "tool": "image_generate",
+        "verb": "Generate image",
+        "verbByLang": {
+          "zh": "生成图片"
+        },
+        "targetExpr": "args.prompt"
+      },
+      "locales": {
+        "en": {
+          "title": "Generate image"
+        }
+      }
+    }
+  ],
+  "uiAssets": [
+    {
+      "path": "ui/ImageCard.tsx",
+      "sha256": "0423125b6ac1efbb63056835db4d5637f4540bb9b85f13b6ad1db661438dc27b",
+      "size": 29784
+    },
+    {
+      "path": "ui/dotMatrix.ts",
+      "sha256": "a9cc0cffcdf8ff62fe6a69de3872a764b992b7fdb7351a5208c899fe167a1556",
+      "size": 5720
+    },
+    {
+      "path": "ui/i18n.ts",
+      "sha256": "8a88861c5678a489775b251888ef31c7088bb884ffcd8f1dba8c2f55e29f7a94",
+      "size": 3698
+    },
+    {
+      "path": "ui/model.ts",
+      "sha256": "4369c87fb6a2f0ada13e1732a0e8b37eb1361b37241e8e54417b6b328a8e9c60",
+      "size": 19430
+    },
+    {
+      "path": "ui/rpc.ts",
+      "sha256": "e702c59a56121116a30e29bbb666a6ca190d3e9496d40d35da8ff76061728f41",
+      "size": 2406
+    },
+    {
+      "path": "ui/theme.ts",
+      "sha256": "f3bf238b6360749c956ab068780556488e3e6a85331f0a80266b2247222322c5",
+      "size": 2482
+    },
+    {
+      "path": "ui/types.ts",
+      "sha256": "f8b84c9568b95f8e088c99e3e1478b9b1a9e8b9c865fad4eb29571b385ed4dae",
+      "size": 3411
+    }
+  ]
+}

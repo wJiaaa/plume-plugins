@@ -372,7 +372,7 @@ func TestServiceOnShutdownClosesActiveLSPBeforeOK(t *testing.T) {
 		}
 	}
 
-	// 1. Hello handshake negotiates v2.13.
+	// 1. Hello handshake negotiates v2.15.
 	writeReq("h:1", pluginapi.OpHello, 2000, pluginapi.HelloRequest{
 		PluginID:       PluginID,
 		PluginVersion:  DefaultVersion,
@@ -385,8 +385,8 @@ func TestServiceOnShutdownClosesActiveLSPBeforeOK(t *testing.T) {
 		t.Fatalf("hello failed: frame=%+v err=%v", helloFrame, err)
 	}
 	hr, err := pluginapi.DecodeHelloResponse(helloFrame.Body)
-	if err != nil || hr.Selected.Major != 2 || hr.Selected.Minor != 13 {
-		t.Fatalf("expected v2.13 negotiated, got %+v err=%v", hr, err)
+	if err != nil || hr.Selected.Major != 2 || hr.Selected.Minor != 15 {
+		t.Fatalf("expected v2.15 negotiated, got %+v err=%v", hr, err)
 	}
 
 	// 2. Invoke lsp read tool to start a live language server child process.

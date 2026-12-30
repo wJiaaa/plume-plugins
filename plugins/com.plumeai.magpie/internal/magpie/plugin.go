@@ -98,7 +98,7 @@ func New(opts Options) (*Plugin, error) {
 	srv := pluginsdk.New(pluginapi.Identity{
 		ID:      PluginID,
 		Version: PluginVersion,
-		API:     pluginapi.V2_13Range,
+		API:     pluginapi.V2_15Range,
 	})
 	p := &Plugin{
 		server:       srv,

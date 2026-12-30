@@ -19,7 +19,7 @@ import (
 
 const (
 	PluginID                 = "com.plumeai.qwen"
-	PluginVersion            = "0.1.7"
+	PluginVersion            = "0.1.8"
 	EngineID                 = "qwen"
 	SettingsSlotID           = "qwen-settings"
 	QwenListModelsMinVersion = "1.0.0"
@@ -396,7 +396,7 @@ func BuildConfig(opts acpruntime.Options) acpruntime.Config {
 		Identity: pluginapi.Identity{
 			ID:      PluginID,
 			Version: PluginVersion,
-			API:     pluginapi.V2_13Range,
+			API:     pluginapi.V2_15Range,
 		},
 		ToolConcurrency:    acpruntime.DefaultToolConcurrency,
 		SettingsSlotID:     SettingsSlotID,

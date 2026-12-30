@@ -124,7 +124,7 @@ func (k kvAdapter) Delete(ctx context.Context, key string) error {
 	return h.Store().Delete(ctx, key)
 }
 
-// NewServer 构造并注册通用自定义 ACP 插件的 v2.13 pluginsdk.Server。
+// NewServer 构造并注册通用自定义 ACP 插件的 v2.15 pluginsdk.Server。
 func NewServer(opts Options) (*pluginsdk.Server, *Plugin, error) {
 	id := pluginapi.Identity{
 		ID:      PluginID,
