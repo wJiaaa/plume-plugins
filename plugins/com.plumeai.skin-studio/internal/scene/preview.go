@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"image"
 	"image/color"
-	"image/draw"
 	"image/png"
 	"strconv"
 	"strings"
@@ -60,7 +59,20 @@ func Preview(spec *uischema.HomeBackdropSpec) ([]byte, error) {
 		inks[ink.Key[0]] = ink
 	}
 
-	out := image.NewRGBA(image.Rect(0, 0, previewW, previewH))
+	// 像素画只有几十种颜色，用调色板图存：一个点一个字节，压缩比全彩快得多。
+	out := image.NewPaletted(image.Rect(0, 0, previewW, previewH), color.Palette{color.NRGBA{}})
+	index := map[color.NRGBA]uint8{}
+	indexOf := func(ink color.NRGBA) uint8 {
+		i, ok := index[ink]
+		if !ok && len(out.Palette) < 256 {
+			i = uint8(len(out.Palette))
+			out.Palette = append(out.Palette, ink)
+			index[ink] = i
+		} else if !ok {
+			i = uint8(out.Palette.Index(ink))
+		}
+		return i
+	}
 	for i, dark := range []bool{false, true} {
 		page, card, quiet := color.NRGBA{255, 255, 255, 255}, color.NRGBA{236, 236, 238, 255}, color.NRGBA{222, 222, 226, 255}
 		if dark {
@@ -68,8 +80,21 @@ func Preview(spec *uischema.HomeBackdropSpec) ([]byte, error) {
 		}
 		top := i * (homeH + homeCard + previewGap)
 		fill := func(b box, ink color.NRGBA) {
-			z := previewZoom
-			draw.Draw(out, image.Rect(b.x0*z, (top+b.y0)*z, b.x1*z, (top+b.y1)*z), image.NewUniform(ink), image.Point{}, draw.Over)
+			z, solid := previewZoom, ink.A == 255
+			var i uint8
+			if solid {
+				i = indexOf(ink)
+			}
+			r := image.Rect(b.x0*z, (top+b.y0)*z, b.x1*z, (top+b.y1)*z).Intersect(out.Rect)
+			for y := r.Min.Y; y < r.Max.Y; y++ {
+				row := out.Pix[out.PixOffset(r.Min.X, y):out.PixOffset(r.Max.X, y)]
+				for x := range row {
+					if !solid {
+						i = indexOf(over(out.Palette[row[x]], ink))
+					}
+					row[x] = i
+				}
+			}
 		}
 		fill(box{0, 0, homeW, homeH + homeCard}, page)
 		fill(box{cardX0, homeH, cardX1, homeH + 48}, card)
@@ -117,6 +142,14 @@ func Preview(spec *uischema.HomeBackdropSpec) ([]byte, error) {
 }
 
 // hexColor 读 #RGB、#RRGGBB 或 #RRGGBBAA；写法在校验时已经查过。
+// over 把半透明的 ink 叠在 under 上，结果不透明。
+func over(under color.Color, ink color.NRGBA) color.NRGBA {
+	ur, ug, ub, _ := under.RGBA()
+	r, g, b, a := ink.RGBA()
+	mix := func(u, i uint32) uint8 { return uint8((u*(0xffff-a)/0xffff + i) >> 8) }
+	return color.NRGBA{mix(ur, r), mix(ug, g), mix(ub, b), 255}
+}
+
 func hexColor(s string) color.NRGBA {
 	s = strings.TrimPrefix(s, "#")
 	if len(s) == 3 {
