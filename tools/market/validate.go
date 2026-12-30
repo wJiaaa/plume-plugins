@@ -21,6 +21,7 @@ import (
 	"strings"
 
 	"github.com/wJiaaa/plume/pkg/pluginapi"
+	"github.com/wJiaaa/plume/pkg/uischema"
 )
 
 var pngSig = []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}
@@ -234,6 +235,9 @@ func validatePluginEntry(dir, expectedID string, strictI18n bool, report, warn f
 	for _, assetErr := range validatePluginUIAssets(dir, m) {
 		report(where, assetErr)
 	}
+	for _, ruleErr := range validateToolLineRules(m) {
+		report(where, ruleErr)
+	}
 
 	if violations, err := checkPluginI18n(dir); err != nil {
 		report(where, fmt.Sprintf("i18n 扫描失败：%v", err))
@@ -245,6 +249,26 @@ func validatePluginEntry(dir, expectedID string, strictI18n bool, report, warn f
 		emit(where, fmt.Sprintf("发现 %d 处未走词表的硬编码中文（例如 %s:%d: %q；传 --strict-i18n 可设为硬门禁）",
 			len(violations), violations[0].File, violations[0].Line, violations[0].Snippet))
 	}
+}
+
+// validateToolLineRules 用宿主同一套规则核验工具行声明。ParseManifest 不检查规则内容，宿主加载时又会丢掉不合规的规则，
+// 所以要在上架前拦下来。
+func validateToolLineRules(m pluginapi.Manifest) []string {
+	var errs []string
+	for _, slot := range m.UISlots {
+		if slot.Kind != pluginapi.UISlotToolLine || len(slot.ToolLine) == 0 {
+			continue
+		}
+		var rule uischema.ToolLineRule
+		err := json.Unmarshal(slot.ToolLine, &rule)
+		if err == nil {
+			err = rule.Validate()
+		}
+		if err != nil {
+			errs = append(errs, fmt.Sprintf("uiSlots[%s].toolLine 不合规：%v", slot.ID, err))
+		}
+	}
+	return errs
 }
 
 func validateSkillEntry(dir, id string, report func(where, msg string)) {

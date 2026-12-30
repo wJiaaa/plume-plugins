@@ -1,7 +1,7 @@
 {
   "manifestVersion": 2,
   "id": "com.plumeai.code-index",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "displayName": "索引库",
   "description": "20 语言纯磁盘工作区符号索引 + 5 语言 LSP 语义导航、跨文件重命名与写后实时错误诊断",
   "category": "workspace",
@@ -247,7 +247,9 @@
         "verbByLang": {
           "zh": "查询语言服务"
         },
-        "targetExpr": "args.symbol || args.query || args.path"
+        "targetExpr": "args.symbol",
+        "pathExpr": "args.path",
+        "detailExpr": "args.query"
       }
     },
     {
@@ -263,7 +265,9 @@
         "verbByLang": {
           "zh": "重命名符号"
         },
-        "targetExpr": "args.symbol || args.new_name || args.path"
+        "targetExpr": "args.symbol",
+        "pathExpr": "args.path",
+        "detailExpr": "args.new_name"
       }
     }
   ],

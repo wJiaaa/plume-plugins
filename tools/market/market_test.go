@@ -810,3 +810,20 @@ func TestValidateV212CallbacksObserveDraftsAndVersionGate(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateToolLineRulesRejectsUnsupportedExpr(t *testing.T) {
+	manifestWith := func(expr string) pluginapi.Manifest {
+		return pluginapi.Manifest{UISlots: []pluginapi.UISlotDecl{{
+			Kind:     pluginapi.UISlotToolLine,
+			ID:       "demo-line",
+			ToolLine: json.RawMessage(`{"tool":"demo","verb":"Demo","targetExpr":"` + expr + `"}`),
+		}}}
+	}
+	if errs := validateToolLineRules(manifestWith("args.symbol")); len(errs) != 0 {
+		t.Fatalf("合规规则不应报错：%v", errs)
+	}
+	errs := validateToolLineRules(manifestWith("args.symbol || args.path"))
+	if len(errs) != 1 || !strings.Contains(errs[0], "demo-line") {
+		t.Fatalf("不支持的 || 写法应被拦下，实际：%v", errs)
+	}
+}

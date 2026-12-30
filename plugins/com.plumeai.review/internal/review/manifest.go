@@ -79,7 +79,7 @@ func buildBriefToolLineRaw() json.RawMessage {
 		Tool:       BriefToolName,
 		Verb:       manifestBriefVerbEN,
 		VerbByLang: map[string]string{"zh": manifestBriefVerbZH},
-		TargetExpr: "details.relPath || args.background",
+		TargetExpr: "args.background",
 	})
 	if err != nil {
 		panic("review: marshal tool_line rule: " + err.Error())
