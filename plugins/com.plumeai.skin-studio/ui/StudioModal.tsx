@@ -5,14 +5,13 @@ import {
   Text,
   Spacer,
   Show,
-  For,
   createSignal,
   createMemo,
 } from "mygo/ui"
 import {
   PlumeHost,
-  PlumeButton,
   PlumeIconButton,
+  PlumePopover,
   PlumeSegmented,
   PlumeCallout,
   PlumeScrollView,
@@ -22,12 +21,10 @@ import {
 import {
   copyForLocale,
   type StudioSnapshot,
-  type StudioSkinCardData,
-  type StudioStaticSkinData,
 } from "./i18n"
-import { SkinCard, StaticSkinCard, SaveCurrentCard } from "./SkinCard"
 import { BackdropSection } from "./BackdropSection"
-import { PAD_STYLE, SceneSection } from "./SceneSection"
+import { SceneSection } from "./SceneSection"
+import { SkinSection } from "./SkinSection"
 import { SubDialogs, type DeleteTarget, type SubDialogKind } from "./SubDialogs"
 
 const emptySnapshot: StudioSnapshot = {
@@ -45,14 +42,6 @@ const emptySnapshot: StudioSnapshot = {
   scenes: [],
 }
 
-type GalleryEntry =
-  | { kind: "studio"; key: string; skin: StudioSkinCardData }
-  | { kind: "static"; key: string; skin: StudioStaticSkinData }
-  | { kind: "save"; key: string }
-
-const themeByIdx = ["system", "light", "dark"] as const
-const GRID_COLS = 4
-
 function readPointerCursorSignal(): () => boolean {
   try {
     const [sig] = useSignal<boolean>("pointerCursor")
@@ -62,9 +51,9 @@ function readPointerCursorSignal(): () => boolean {
   }
 }
 
-// 换肤工坊原生 TSX 居中模态窗入口：对齐旧版极简层级（顶栏仅标题+关闭、首页背景卡 → 首页布景 → 配色皮肤操作栏 → 系统外观 → 4 列预览画廊）。
+// 换肤工坊弹窗：布景、配色、背景图三页，一次只看一类；低频操作收进右上角「更多」。
 export default function StudioModal() {
-  PlumeHost.setModalStyle({ maxWidth: 660, maxHeight: 760, backdropStyle: "translucent" })
+  PlumeHost.setModalStyle({ maxWidth: 632, maxHeight: 556, backdropStyle: "translucent" })
 
   const [hostLocale] = useSignal<string>("locale")
   const pointerCursor = readPointerCursorSignal()
@@ -72,6 +61,8 @@ export default function StudioModal() {
   const [snap, setSnap] = createSignal<StudioSnapshot>(emptySnapshot)
   const [loaded, setLoaded] = createSignal(false)
   const [busy, setBusy] = createSignal(false)
+  const [tab, setTab] = createSignal(0)
+  const [moreOpen, setMoreOpen] = createSignal(false)
   const [errMsg, setErrMsg] = createSignal("")
 
   const [dialogKind, setDialogKind] = createSignal<SubDialogKind>("none")
@@ -187,91 +178,89 @@ export default function StudioModal() {
     }
   }
 
-  const systemThemeIdx = createMemo(() => {
-    if (!loaded()) return -1
-    const cur = snap()
-    if (cur.hasActiveSkin) return -1
-    const idx = themeByIdx.indexOf(cur.themeSource as (typeof themeByIdx)[number])
-    return idx >= 0 ? idx : -1
-  })
+  const moreItems = () => {
+    const items = [
+      { id: "ai", title: copy().aiDesign, icon: "sparkles" },
+      { id: "import", title: copy().importJson, icon: "clipboard-paste" },
+    ]
+    if (snap().hasActiveSkin) items.push({ id: "save", title: copy().saveCurrent, icon: "plus" })
+    return JSON.stringify(items)
+  }
 
-  const galleryRows = createMemo<GalleryEntry[][]>(() => {
-    const cur = snap()
-    const list: GalleryEntry[] = []
-    for (const s of cur.skins || []) {
-      list.push({ kind: "studio", key: `st-${s.id}`, skin: s })
+  const handleMore = (id: string) => {
+    setMoreOpen(false)
+    if (id === "ai") {
+      void runGestureAction("studio.aiDesign")
+      return
     }
-    for (const ext of cur.staticSkins || []) {
-      list.push({ kind: "static", key: `ext-${ext.id}`, skin: ext })
+    setDialogErr("")
+    setImportText("")
+    setSaveName("")
+    setDialogKind(id === "save" ? "save" : "import")
+  }
+
+  const handlePicked = (res: any) => {
+    if (!res || res.status === "canceled") return
+    if (res.status !== "ok" || !res.imageRef) {
+      setErrMsg(String(res.error || "backdrop import failed"))
+      return
     }
-    if (cur.hasActiveSkin) {
-      list.push({ kind: "save", key: "save-current-card" })
-    }
-    const rows: GalleryEntry[][] = []
-    for (let i = 0; i < list.length; i += GRID_COLS) {
-      rows.push(list.slice(i, i + GRID_COLS))
-    }
-    return rows
-  })
+    void runGestureAction("studio.setBackdrop", { imageRef: String(res.imageRef) })
+  }
 
   return (
     <Box style={{ width: "fill", height: "fill", background: "background", overflow: "clip" }}>
       <Column style={{ width: "fill", height: "fill" }}>
-        {/* 顶栏：极简标题 + 关闭按钮，与旧版原生模态窗完全对齐 */}
-        <Row
-          style={{
-            width: "fill",
-            height: 48,
-            padding: [0, 10, 0, 16],
-            gap: 8,
-            align: "center",
-            borderWidth: [0, 0, 1, 0],
-            borderColor: "border",
-          }}
-        >
-          <Text style={{ fontSize: 15, fontWeight: "semibold" }}>
-            {() => copy().title}
-          </Text>
+        <Row style={{ width: "fill", padding: [16, 16, 0, 24], gap: 4, align: "center" }}>
+          <Text style={{ fontSize: 16, fontWeight: "semibold" }}>{() => copy().title}</Text>
           <Spacer />
+          <PlumePopover
+            key="studio-more"
+            open={moreOpen}
+            label={() => copy().more}
+            placement="bottom"
+            align="end"
+            width={208}
+            items={moreItems}
+            style={{ noShrink: true }}
+            onClose={() => setMoreOpen(false)}
+            onSelect={handleMore}
+          >
+            <PlumeIconButton
+              key="studio-more-btn"
+              icon="more-horizontal"
+              label={() => copy().more}
+              tone="muted"
+              size={28}
+              iconSize={16}
+              onClick={() => setMoreOpen(!moreOpen())}
+            />
+          </PlumePopover>
           <PlumeIconButton
             icon="close"
             label={() => copy().close}
-            tooltip={() => copy().close}
             tone="muted"
             size={28}
-            iconSize={14}
+            iconSize={16}
             onClick={() => PlumeHost.closeModal()}
           />
         </Row>
+        <Row style={{ width: "fill", padding: [16, 24, 0, 24] }}>
+          <PlumeSegmented
+            key="studio-tabs"
+            labels={() => copy().tabs}
+            selected={tab}
+            fillWidth={false}
+            onChange={(idx: number) => setTab(idx)}
+          />
+        </Row>
 
-        {/* 主体可滚动区：严格沿用旧版顺序（首页背景与质感 → 首页布景 → 配色皮肤操作栏 → 系统外观 → 4 列预览画廊） */}
-        <PlumeScrollView key="studio-modal-scroll" topInset={6} bottomInset={12}>
-          <Column style={{ width: "fill", padding: [14, 16, 18, 16], gap: 12 }}>
+        <PlumeScrollView key={() => `studio-page-${tab()}`} topInset={4} bottomInset={8} edgeFade>
+          <Column style={{ width: "fill", padding: [16, 20, 24, 20], gap: 16 }}>
             <Show when={errMsg() !== ""}>
               <PlumeCallout tone="danger" icon="alert-circle" text={errMsg} />
             </Show>
-
-            <BackdropSection
-              copy={copy}
-              cursor={cursor}
-              backdrop={() => snap().backdrop}
-              skinHasBackdrop={() => snap().skinHasBackdrop}
-              grain={() => snap().grain}
-              busy={busy}
-              onPickResult={(res: any) => {
-                if (!res || res.status === "canceled") return
-                if (res.status !== "ok" || !res.imageRef) {
-                  setErrMsg(String(res.error || "backdrop import failed"))
-                  return
-                }
-                void runGestureAction("studio.setBackdrop", { imageRef: String(res.imageRef) })
-              }}
-              onClear={() => { void runGestureAction("studio.setBackdrop", { clear: true }) }}
-              onUpdateBackdrop={(patch) => { void runGestureAction("studio.setBackdrop", patch) }}
-              onToggleGrain={(enabled) => { void runGestureAction("studio.setGrain", { enabled }) }}
-            />
-
-            <Show when={(snap().scenes || []).length > 0}>
+            <Show when={loaded() && tab() === 0}>
               <SceneSection
                 copy={copy}
                 cursor={cursor}
@@ -283,117 +272,35 @@ export default function StudioModal() {
                 onAskDelete={(sc) => askDelete("scene", sc)}
               />
             </Show>
-
-            {/* 配色皮肤分节标题 + 操作按钮 */}
-            <Row style={{ width: "fill", align: "center", gap: 8 }}>
-              <Text style={{ fontSize: 13, fontWeight: "semibold" }}>
-                {() => copy().skinsSection}
-              </Text>
-              <Spacer />
-              <PlumeButton
-                text={() => copy().aiDesign}
-                icon="paintbrush"
-                tone="ghost"
-                size="sm"
-                disabled={() => busy()}
-                onClick={() => { void runGestureAction("studio.aiDesign") }}
+            <Show when={loaded() && tab() === 1}>
+              <SkinSection
+                copy={copy}
+                cursor={cursor}
+                busy={busy}
+                hasActiveSkin={() => snap().hasActiveSkin}
+                skins={() => snap().skins || []}
+                staticSkins={() => snap().staticSkins || []}
+                onReset={() => { void runGestureAction("studio.resetSkin") }}
+                onApply={(id) => { void runGestureAction("studio.applySkin", { id }) }}
+                onSelectStatic={(id) => { void runGestureAction("studio.selectStaticSkin", { id }) }}
+                onCopy={(id) => { void runCopy("studio.copySkin", id) }}
+                onAskDelete={(sk) => askDelete("skin", sk)}
               />
-              <PlumeButton
-                text={() => copy().importJson}
-                icon="clipboard-paste"
-                tone="ghost"
-                size="sm"
-                disabled={() => busy()}
-                onClick={() => {
-                  setDialogErr("")
-                  setImportText("")
-                  setDialogKind("import")
-                }}
-              />
-              <PlumeButton
-                text={() => copy().resetSkin}
-                icon="rotate-ccw"
-                tone="ghost"
-                size="sm"
-                disabled={() => busy() || !snap().hasActiveSkin}
-                onClick={() => { void runGestureAction("studio.resetSkin") }}
-              />
-            </Row>
-
-            {/* 系统外观三态分段器 */}
-            <Row style={{ width: "fill", align: "center", gap: 12, wrap: true }}>
-              <Text style={{ fontSize: 12, color: "textMuted" }}>
-                {() => copy().systemThemeLabel}
-              </Text>
-              <PlumeSegmented
-                key="studio-sys-theme"
-                labels={() => copy().systemThemeLabels}
-                selected={systemThemeIdx}
-                fillWidth={false}
-                onChange={(idx: number) => {
-                  const chosen = themeByIdx[idx]
-                  if (chosen) void runGestureAction("studio.setSystemTheme", { themeSource: chosen })
-                }}
-              />
-            </Row>
-
-            {/* 4 列 GPU Canvas 皮肤预览画廊 + 末尾虚线「保存当前外观」卡 */}
-            <Show
-              when={loaded()}
-              fallback={
-                <Column style={{ width: "fill", padding: 32, align: "center" }}>
-                  <Text style={{ fontSize: 12.5, color: "textMuted" }}>{() => copy().loading}</Text>
-                </Column>
-              }
-            >
-              <Column style={{ width: "fill", gap: 10 }}>
-                <For each={galleryRows()}>
-                  {(row) => (
-                    <Row style={{ width: "fill", gap: 10, align: "stretch" }}>
-                      {row.map((entry) => {
-                        if (entry.kind === "save") {
-                          return (
-                            <SaveCurrentCard
-                              copy={copy}
-                              cursor={cursor}
-                              busy={busy}
-                              onOpenSave={() => {
-                                setDialogErr("")
-                                setSaveName("")
-                                setDialogKind("save")
-                              }}
-                            />
-                          )
-                        }
-                        if (entry.kind === "studio") {
-                          return (
-                            <SkinCard
-                              skin={entry.skin}
-                              copy={copy}
-                              cursor={cursor}
-                              busy={busy}
-                              onApply={(id) => { void runGestureAction("studio.applySkin", { id }) }}
-                              onCopy={(id) => { void runCopy("studio.copySkin", id) }}
-                              onAskDelete={(sk) => askDelete("skin", sk)}
-                            />
-                          )
-                        }
-                        return (
-                          <StaticSkinCard
-                            skin={entry.skin}
-                            copy={copy}
-                            cursor={cursor}
-                            busy={busy}
-                            onSelect={(id) => { void runGestureAction("studio.selectStaticSkin", { id }) }}
-                          />
-                        )
-                      })}
-                      {Array.from({ length: Math.max(0, GRID_COLS - row.length) }).map((_, padIdx) => (
-                        <Box key={`pad-${padIdx}`} style={PAD_STYLE} />
-                      ))}
-                    </Row>
-                  )}
-                </For>
+            </Show>
+            <Show when={loaded() && tab() === 2}>
+              <Column style={{ width: "fill", padding: [0, 4] }}>
+                <BackdropSection
+                  copy={copy}
+                  cursor={cursor}
+                  backdrop={() => snap().backdrop}
+                  skinHasBackdrop={() => snap().skinHasBackdrop}
+                  grain={() => snap().grain}
+                  busy={busy}
+                  onPickResult={handlePicked}
+                  onClear={() => { void runGestureAction("studio.setBackdrop", { clear: true }) }}
+                  onUpdateBackdrop={(patch) => { void runGestureAction("studio.setBackdrop", patch) }}
+                  onToggleGrain={(enabled) => { void runGestureAction("studio.setGrain", { enabled }) }}
+                />
               </Column>
             </Show>
           </Column>

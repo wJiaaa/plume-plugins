@@ -20,23 +20,23 @@
   "uiAssets": [
     {
       "path": "ui/BackdropSection.tsx",
-      "sha256": "dac2fb68fce6d717fe355ab390cb3a8fdd0fa39d4f9f08d19ee9cc05362ac63c",
-      "size": 8691
+      "sha256": "6aa38b7d9695c78aa2563c15427574f350c31be65914ba75ef5a6da9ec259db5",
+      "size": 7018
     },
     {
       "path": "ui/SceneSection.tsx",
-      "sha256": "ed136e88fc892fc5704247712558d39047b601dcfc90ebd35c6f13d73990af0a",
-      "size": 5660
+      "sha256": "57cbb35fa4b2a3c29050083afffe91841668ffaad0891ce91c3b870fc8a10386",
+      "size": 4419
     },
     {
-      "path": "ui/SkinCard.tsx",
-      "sha256": "6ce19012d94937c02173b63b257e4e5f1aa61aae26051d58867f78b44441c932",
-      "size": 9673
+      "path": "ui/SkinSection.tsx",
+      "sha256": "fbd7ececb06c016b50fb213e1ecb002f191ca1991c54753b50c80fbcc3da4c8a",
+      "size": 5792
     },
     {
       "path": "ui/StudioModal.tsx",
-      "sha256": "6e3c25148bb9bef78b89535143dbbcff5937807ee70e4e7ca2d551e1b81d53e6",
-      "size": 14242
+      "sha256": "96bd11b5335cb86bca403b2dceed13c7001d637e1a3b71080775a3d3bb77b069",
+      "size": 10356
     },
     {
       "path": "ui/SubDialogs.tsx",
@@ -44,9 +44,14 @@
       "size": 4635
     },
     {
+      "path": "ui/Tile.tsx",
+      "sha256": "b47735bb49e08d1edd0edf01547681373263221c79089e55767c060e8b26a7ca",
+      "size": 2679
+    },
+    {
       "path": "ui/i18n.ts",
-      "sha256": "2c2e044febacc6153f72a2f6774a772201ebc49288a27b4dcc143e34b0d0cdf6",
-      "size": 6909
+      "sha256": "f09e8b80bfc1bdcc28eda2f20aca6950e59bb516b4d9cb05f7b8234c1aa0c79c",
+      "size": 6126
     }
   ],
   "capabilities": [
@@ -131,7 +136,7 @@
         "verbByLang": {
           "zh": "更新配色皮肤"
         },
-        "targetExpr": "args.name || args.id || args.action"
+        "targetExpr": "args.name"
       },
       "locales": {
         "en": {

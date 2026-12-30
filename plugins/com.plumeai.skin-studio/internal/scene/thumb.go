@@ -11,8 +11,8 @@ import (
 
 const (
 	// ThumbW 与 ThumbH 是卡片画面的格数，一格画成一个点。
-	ThumbW = 148
-	ThumbH = 78
+	ThumbW = 184
+	ThumbH = 96
 )
 
 // ThumbInk 是卡片画面里的一种颜色和它的全部色块，色块按 "x,y,宽,高" 用空格连成一串。
