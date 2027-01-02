@@ -1,0 +1,128 @@
+{
+  "manifestVersion": 2,
+  "id": "com.plumeai.voice",
+  "version": "0.1.0",
+  "displayName": "语音",
+  "description": "AI 回复流式自然朗读（实时跟读高亮、隐藏概括图表与代码）、单词卡单词与例句极速发音、输入框实时语音转文字，开箱支持 OpenAI/硅基流动/Groq 云端 API 与本地 GPU 自部署。",
+  "category": "extension",
+  "icon": "volume-2",
+  "api": {
+    "major": 2,
+    "minMinor": 15,
+    "maxMinor": 15
+  },
+  "runtime": "native-bin",
+  "artifacts": {
+    "darwin-arm64": {
+      "path": "bin/darwin-arm64/plugin",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "size": 1
+    }
+  },
+  "activation": {
+    "mode": "onStartup",
+    "reason": "启用后在对话中自动注入隐藏口播概括指令，并就绪回复朗读、语音输入按钮与快捷键"
+  },
+  "interceptors": [
+    {
+      "hook": "model.context",
+      "phase": "before",
+      "order": 30
+    }
+  ],
+  "capabilities": [
+    {
+      "name": "audio.io",
+      "reason": "通过宿主原生音频通道流式播放 AI 回复语音并实时采集 16kHz 麦克风语音流"
+    },
+    {
+      "name": "sessions.read",
+      "reason": "按消息定位读取当前会话目标 AI 回复正文用于流式朗读"
+    },
+    {
+      "name": "settings.read",
+      "reason": "读取用户配置的 TTS/STT 服务地址、模型、音色、语速、语言与快捷键偏好"
+    },
+    {
+      "name": "settings.write",
+      "reason": "持久化保存用户的语音合成、语音识别与口播概括偏好"
+    },
+    {
+      "name": "secrets.seal",
+      "reason": "通过宿主插件隔离密钥库加密保存用户填写的 TTS 与 STT API Key"
+    },
+    {
+      "name": "secrets.unseal",
+      "reason": "发起流式语音合成或识别请求时实时解密用户配置的 API Key"
+    },
+    {
+      "name": "ui.publish",
+      "reason": "发布回复底栏朗读/暂停按钮、输入框右侧语音波形/收尾状态控件与原生设置页"
+    },
+    {
+      "name": "ui.host_action",
+      "reason": "将实时流式语音识别草稿以浅灰色插入当前输入框光标处并定稿，以及推送状态提示"
+    }
+  ],
+  "uiSlots": [
+    {
+      "kind": "native_settings",
+      "id": "voice-settings",
+      "title": "语音",
+      "description": "配置流式朗读（TTS）、实时语音转文字（STT）、快捷键与不可读内容口播概括",
+      "icon": "volume-2",
+      "locales": {
+        "en": {
+          "title": "Voice",
+          "description": "Configure streaming read-aloud (TTS), live speech-to-text (STT), shortcut, and spoken summaries"
+        }
+      }
+    },
+    {
+      "kind": "reply_action",
+      "id": "voice-tts",
+      "title": "朗读回复",
+      "icon": "volume-2",
+      "order": 20,
+      "locales": {
+        "en": {
+          "title": "Read aloud"
+        }
+      }
+    },
+    {
+      "kind": "composer_item",
+      "id": "voice-input",
+      "title": "录制音频",
+      "icon": "mic",
+      "placement": "trailing",
+      "shortcut": "Ctrl+M",
+      "order": 10,
+      "locales": {
+        "en": {
+          "title": "Record audio"
+        }
+      }
+    },
+    {
+      "kind": "reply_transform",
+      "id": "hide-speak-closed",
+      "replyTransform": {
+        "id": "hide-speak-closed",
+        "match": "(?s)[ \\t]*\\n?<plume-speak>.*?</plume-speak>[ \\t]*",
+        "replace": "",
+        "scope": "prose"
+      }
+    },
+    {
+      "kind": "reply_transform",
+      "id": "hide-speak-streaming",
+      "replyTransform": {
+        "id": "hide-speak-streaming",
+        "match": "(?s)[ \\t]*\\n?<plume-s(?:p(?:e(?:a(?:k(?:>.*)?)?)?)?)?$",
+        "replace": "",
+        "scope": "prose"
+      }
+    }
+  ]
+}

@@ -1,0 +1,85 @@
+# Plume Voice 本地 / 私有 NVIDIA GPU 双引擎 Docker Compose 编排
+# 要求：Linux 或 Windows WSL2，已安装 Docker + NVIDIA Container Toolkit，且通过 `python3 deploy/check_hardware.py` 硬件准入检查。
+#
+# 常用命令：
+#   1. 先体检：  python3 deploy/check_hardware.py
+#   2. 复制配置：cp deploy/server/.env.example deploy/server/.env
+#   3. 启动全套：docker compose -f deploy/docker-compose.yml up -d --build
+#   4. 轻量档仅启 STT：docker compose -f deploy/docker-compose.yml up -d --build plume-voice-stt
+#   5. 轻量档仅启 TTS：docker compose -f deploy/docker-compose.yml up -d --build plume-voice-tts
+
+services:
+  plume-voice-stt:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        PIP_INDEX_URL: ${PIP_INDEX_URL:-https://pypi.org/simple}
+    container_name: plume-voice-stt
+    restart: unless-stopped
+    env_file:
+      - path: ./server/.env
+        required: false
+    environment:
+      STT_HOST: 0.0.0.0
+      STT_PORT: 8092
+      STT_MODEL: ${STT_MODEL:-Qwen/Qwen3-ASR-1.7B}
+      HF_ENDPOINT: ${HF_ENDPOINT:-}
+      HF_HOME: /models-cache
+    ports:
+      - "${STT_PORT:-8092}:8092"
+    volumes:
+      - voice_models_cache:/models-cache
+    command: ["python", "/app/stt_server.py"]
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8092/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 120s
+
+  plume-voice-tts:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        PIP_INDEX_URL: ${PIP_INDEX_URL:-https://pypi.org/simple}
+    container_name: plume-voice-tts
+    restart: unless-stopped
+    env_file:
+      - path: ./server/.env
+        required: false
+    environment:
+      TTS_HOST: 0.0.0.0
+      TTS_PORT: 8091
+      TTS_MODEL: ${TTS_MODEL:-openbmb/VoxCPM2}
+      HF_ENDPOINT: ${HF_ENDPOINT:-}
+      HF_HOME: /models-cache
+    ports:
+      - "${TTS_PORT:-8091}:8091"
+    volumes:
+      - voice_models_cache:/models-cache
+    command: ["python", "/app/tts_server.py"]
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8091/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 120s
+
+volumes:
+  voice_models_cache:
