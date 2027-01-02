@@ -35,7 +35,7 @@ func sceneHarness(t *testing.T, now *time.Time) (*Plugin, *plugintest.Harness, *
 		plugintest.WithCapabilityHandler(pluginapi.CapAppearanceRead, fake.handleRead),
 		plugintest.WithCapabilityHandler(pluginapi.CapAppearanceWrite, fake.handleWrite),
 		plugintest.WithCapabilityHandler(pluginapi.CapClipboardWrite, fake.handleClipboard))
-	if err := h.MountUI(pluginapi.UIMountRequest{SurfaceID: sceneSurf, SlotID: SceneSlotID, Kind: pluginapi.UISlotHomeBackdrop}); err != nil {
+	if err := h.MountUI(pluginapi.UIMountRequest{SurfaceID: sceneSurf, SlotID: SceneSlotID, Kind: pluginapi.UISlotHomeBackdrop, MountSeq: 1}); err != nil {
 		t.Fatal(err)
 	}
 	return p, h, fake

@@ -151,8 +151,6 @@ func buildManifest(id pluginapi.Identity) pluginapi.Manifest {
 			Mode:   pluginapi.ActivationOnStartup,
 			Reason: "Serve the Partners page, header and sidebar and observe owned partner sessions without network calls on startup",
 		},
-		Observe:       pluginapi.StewardObserveOwned,
-		ObserveDrafts: true,
 		Capabilities: []pluginapi.CapabilityGrant{
 			{
 				Name:   pluginapi.CapStoreRead,
@@ -170,6 +168,11 @@ func buildManifest(id pluginapi.Identity) pluginapi.Manifest {
 				Name:   pluginapi.CapSessionsRead,
 				Scope:  "owned",
 				Reason: capReasonSessionsRead,
+			},
+			{
+				Name:   pluginapi.CapSessionObserve,
+				Scope:  "owned-drafts",
+				Reason: capReasonSessionObserve,
 			},
 			{
 				Name:   pluginapi.CapSessionsWrite,

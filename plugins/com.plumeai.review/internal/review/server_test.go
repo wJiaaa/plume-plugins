@@ -657,6 +657,7 @@ func TestSettingsPersistenceLocaleSwitchAndPreviewHostActions(t *testing.T) {
 		SurfaceID: "ext:com.plumeai.review:settings",
 		SlotID:    settingsDocID,
 		Kind:      pluginapi.UISlotNativeSettings,
+		MountSeq:  1,
 	}); err != nil {
 		t.Fatalf("MountUI(native_settings) failed: %v", err)
 	}

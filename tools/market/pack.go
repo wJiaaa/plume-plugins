@@ -384,12 +384,6 @@ func collectManifestPermissions(m pluginapi.Manifest) []string {
 	for _, c := range m.Capabilities {
 		add(string(c.Name))
 	}
-	if m.Observe == "all" {
-		add("observe:all")
-	}
-	if m.Manage == "sessions" {
-		add("manage:sessions")
-	}
 	return out
 }
 

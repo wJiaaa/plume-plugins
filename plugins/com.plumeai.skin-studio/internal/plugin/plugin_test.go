@@ -328,7 +328,7 @@ func TestSkinStudioEndToEndFooterTSXModalRPCToolAndCommand(t *testing.T) {
 
 	// 1. 声明式侧栏底槽保持完全不变（64 KiB 上限、12 预设 + 外部静态皮肤、三态主题分段器）。
 	if err := h.MountUI(pluginapi.UIMountRequest{
-		SurfaceID: footerSurf, SlotID: FooterSlotID, Kind: pluginapi.UISlotSidebarFooter,
+		SurfaceID: footerSurf, SlotID: FooterSlotID, Kind: pluginapi.UISlotSidebarFooter, MountSeq: 1,
 	}); err != nil {
 		t.Fatalf("MountUI footer failed: %v", err)
 	}

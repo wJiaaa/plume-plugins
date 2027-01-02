@@ -796,10 +796,8 @@ func TestValidateV212CallbacksObserveDraftsAndVersionGate(t *testing.T) {
   "artifacts": {
     "darwin-arm64": {"path": "bin/darwin-arm64/plugin", "sha256": "` + sha + `"}
   },
-  "observe": "all",
-  "observeDrafts": true,
   "capabilities": [
-    {"name": "session.observe.all"},
+    {"name": "session.observe", "scope": "all-drafts"},
     {"name": "sessions.read"},
     {"name": "alarms.manage"}
   ],

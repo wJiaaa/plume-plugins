@@ -2,19 +2,20 @@
 package bots
 
 const (
-	botsTitleZH            = "拍档"
-	botsTitleEN            = "Partners"
-	botsDescriptionZH      = "创建带小动物头像的拍档，私聊或拉进群里协作；每个拍档有独立的指令、模型、权限、记忆与技能。"
-	botsPageDescZH         = "个人 AI 拍档与多成员群聊协作"
-	botsPageDescEN         = "Personal AI partners and multi-partner group chats"
-	capReasonStoreRead     = "读取插件 KV 中的拍档、群组与私人记忆记录"
-	capReasonStoreWrite    = "持久化保存拍档、群组与私人记忆记录"
-	capReasonSubsessions   = "创建并驱动拍档私聊与群组成员会话，等待并读取群聊回复"
-	capReasonSessionsRead  = "读取归属本插件的拍档与群组成员会话摘要与实时草稿增量"
-	capReasonSessionsWrite = "停止群组成员回复、归档已删除拍档与群组会话，以及同步跨会话来信权限策略"
-	capReasonUIPublish     = "向已挂载的拍档页面、页头与侧栏推送列表、群聊活动与实时会话运行态更新"
-	capReasonModelComplete = "在群聊未提及任何成员时，使用群主模型执行一次简短路由判断"
-	capReasonToolsSync     = "仅在存在至少一个拍档时向宿主动态登记 propose_skill 与 remember 工具"
+	botsTitleZH             = "拍档"
+	botsTitleEN             = "Partners"
+	botsDescriptionZH       = "创建带小动物头像的拍档，私聊或拉进群里协作；每个拍档有独立的指令、模型、权限、记忆与技能。"
+	botsPageDescZH          = "个人 AI 拍档与多成员群聊协作"
+	botsPageDescEN          = "Personal AI partners and multi-partner group chats"
+	capReasonStoreRead      = "读取插件 KV 中的拍档、群组与私人记忆记录"
+	capReasonStoreWrite     = "持久化保存拍档、群组与私人记忆记录"
+	capReasonSubsessions    = "创建并驱动拍档私聊与群组成员会话，等待并读取群聊回复"
+	capReasonSessionsRead   = "读取归属本插件的拍档与群组成员会话摘要与实时草稿增量"
+	capReasonSessionObserve = "订阅归属本插件的拍档与群组成员会话实时运行态与草稿流式增量"
+	capReasonSessionsWrite  = "停止群组成员回复、归档已删除拍档与群组会话，以及同步跨会话来信权限策略"
+	capReasonUIPublish      = "向已挂载的拍档页面、页头与侧栏推送列表、群聊活动与实时会话运行态更新"
+	capReasonModelComplete  = "在群聊未提及任何成员时，使用群主模型执行一次简短路由判断"
+	capReasonToolsSync      = "仅在存在至少一个拍档时向宿主动态登记 propose_skill 与 remember 工具"
 
 	// everyoneNameZH 是提及解析中中文「@所有人」的写法。
 	everyoneNameZH = "所有人"

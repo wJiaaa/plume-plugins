@@ -127,8 +127,8 @@ func TestManifestDeclaresPageSidebarAndScopedCapabilities(t *testing.T) {
 		m.UISlots[2].Kind != pluginapi.UISlotPageSidebar || m.UISlots[2].ID != SidebarSlotID || m.UISlots[2].PageID != RailPageID {
 		t.Fatalf("槽位声明异常: %+v", m.UISlots)
 	}
-	if m.Observe != pluginapi.StewardObserveOwned || !m.ObserveDrafts {
-		t.Fatalf("拍档清单应声明 observe=owned 与 observeDrafts=true: observe=%q drafts=%v", m.Observe, m.ObserveDrafts)
+	if obs, drafts := pluginapi.ResolveSessionObserve(m.Capabilities); obs != pluginapi.SessionObserveOwned || !drafts {
+		t.Fatalf("拍档清单应声明 session.observe=owned-drafts: observe=%q drafts=%v", obs, drafts)
 	}
 	if page := m.UISlots[0]; page.DefaultNavSlot != pluginapi.NavSlotShortcutList || page.NavPlacement != "" {
 		t.Fatalf("入口应默认出现在快捷列表、且不锁定位置，用户可以挪走: %+v", page)

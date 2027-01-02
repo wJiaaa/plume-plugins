@@ -23,8 +23,6 @@
     "mode": "onStartup",
     "reason": "Serve the Partners page, header and sidebar and observe owned partner sessions without network calls on startup"
   },
-  "observe": "owned",
-  "observeDrafts": true,
   "capabilities": [
     {
       "name": "store.read",
@@ -42,6 +40,11 @@
       "name": "sessions.read",
       "scope": "owned",
       "reason": "读取归属本插件的拍档与群组成员会话摘要与实时草稿增量"
+    },
+    {
+      "name": "session.observe",
+      "scope": "owned-drafts",
+      "reason": "订阅归属本插件的拍档与群组成员会话实时运行态与草稿流式增量"
     },
     {
       "name": "sessions.write",

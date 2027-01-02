@@ -469,8 +469,8 @@ func TestDiskManifestV214SchemaAndAssetsIntegrity(t *testing.T) {
 	if m.ID != PluginID || m.Version != DefaultVersion || m.Runtime != pluginapi.RuntimeNativeBin {
 		t.Fatalf("manifest 身份与后端常量不一致: id=%q version=%q runtime=%q", m.ID, m.Version, m.Runtime)
 	}
-	if m.Observe != pluginapi.StewardObserveOwned || !m.ObserveDrafts {
-		t.Fatalf("manifest observe 配置异常: observe=%q drafts=%v", m.Observe, m.ObserveDrafts)
+	if obs, drafts := pluginapi.ResolveSessionObserve(m.Capabilities); obs != pluginapi.SessionObserveOwned || !drafts {
+		t.Fatalf("manifest session.observe 配置异常: observe=%q drafts=%v", obs, drafts)
 	}
 	if len(m.UISlots) != 3 || !m.UISlots[0].HandlesOwnedSessionLinks {
 		t.Fatalf("manifest uiSlots 必须包含 page(handlesOwnedSessionLinks)+page_header+page_sidebar: %+v", m.UISlots)
