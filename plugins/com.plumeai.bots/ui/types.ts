@@ -181,6 +181,12 @@ export interface GroupDraft {
   owner: string
 }
 
+// ComposerInsert 是一次“往输入框光标处插入文字并聚焦”的请求，seq 每次加一。
+export interface ComposerInsert {
+  text: string
+  seq: number
+}
+
 export interface RequestFocus {
   sessionId: string
   seq: number

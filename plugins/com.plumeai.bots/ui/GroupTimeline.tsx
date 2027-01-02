@@ -218,7 +218,48 @@ export function GroupTimeline(props: {
             padding: 32,
           }}
         >
-          <Text style={() => ({ fontSize: 13.5, color: th().inkMuted })}>
+          <Row style={{ gap: 6, align: "center", justify: "center", wrap: true, maxWidth: 480 }}>
+            <For
+              each={() => {
+                const g = props.store.groupById(props.groupId())
+                return g ? props.store.groupBots(g).map((b) => b.id) : []
+              }}
+              keyFn={(id) => id}
+            >
+              {(id) => (
+                <Column
+                  onClick={() => props.conv().mention(id)}
+                  style={() => ({
+                    width: 92,
+                    padding: [12, 8, 10, 8],
+                    gap: 8,
+                    align: "center",
+                    radius: th().rCard,
+                    cursor: "pointer",
+                    hover: { background: withAlpha(th().ink, th().dark ? 0.06 : 0.035) },
+                  })}
+                >
+                  <BotAvatar
+                    avatar={() => props.store.botById(id)?.avatar || "fox"}
+                    size={44}
+                    keyPrefix={`bots-gempty-${id}`}
+                  />
+                  <Text
+                    style={() => ({
+                      fontSize: 12.5,
+                      color: th().ink,
+                      singleLine: true,
+                      maxWidth: 76,
+                      textAlign: "center",
+                    })}
+                  >
+                    {() => props.store.botName(id)}
+                  </Text>
+                </Column>
+              )}
+            </For>
+          </Row>
+          <Text style={() => ({ fontSize: 13, color: th().inkMuted, marginTop: 14 })}>
             {() => c().groupEmpty}
           </Text>
         </Column>
@@ -503,6 +544,18 @@ export function GroupTimeline(props: {
                               text={m.text}
                               actionRow={true}
                             />
+                            <Show when={() => Boolean(authorBot())}>
+                              <PlumeIconButton
+                                key={`${key}-reply`}
+                                icon="reply"
+                                label={() => fmt(c().replyTo, { name: authorBot()?.name || "" })}
+                                tooltip={() => fmt(c().replyTo, { name: authorBot()?.name || "" })}
+                                tone="ghost"
+                                size={24}
+                                iconSize={13}
+                                onClick={() => props.conv().mention(m.author)}
+                              />
+                            </Show>
                           </PlumeActionRow>
                         </Show>
                       </Column>
@@ -526,7 +579,7 @@ export function GroupTimeline(props: {
                         keyPrefix={`${key}-av`}
                       />
                       <Column style={{ flexGrow: 1, minWidth: 0, gap: 4 }}>
-                        <Row style={{ gap: 8, alignItems: "center" }}>
+                        <Row style={{ width: "fill", gap: 8, alignItems: "center", minHeight: 24 }}>
                           <Text
                             style={() => ({
                               fontSize: 13.5,
@@ -555,6 +608,17 @@ export function GroupTimeline(props: {
                               {() => live().activity || c().jobRunning}
                             </Text>
                           </Show>
+                          <Spacer />
+                          <PlumeIconButton
+                            key={`${key}-stop`}
+                            icon="stop"
+                            label={() => fmt(c().stopOne, { name: b()?.name || c().formerMember })}
+                            tooltip={() => fmt(c().stopOne, { name: b()?.name || c().formerMember })}
+                            tone="ghost"
+                            size={24}
+                            iconSize={11}
+                            onClick={() => props.conv().stop(job.botId)}
+                          />
                         </Row>
 
                         <Show when={() => !isWaiting() && Boolean(sid() && (job.startedAt || 0) > 0)}>

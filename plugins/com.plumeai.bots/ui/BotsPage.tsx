@@ -4,13 +4,12 @@ import {
   PlumeChatPane,
   PlumeChatSlot,
   PlumeDialog,
-  PlumeEmptyState,
   PlumeHost,
   PlumeRequests,
   onEvent,
   useSignal,
 } from "mygo/go"
-import { BotAvatar } from "./Avatars"
+import { AvatarPile, BotAvatar } from "./Avatars"
 import { BotConfigForm } from "./BotConfigForm"
 import { BotsDialogs } from "./BotsDialogs"
 import { BotsHeaderBar } from "./BotsHeader"
@@ -22,6 +21,9 @@ import { SkillDraftCard } from "./SkillsSection"
 import { createBotsStore } from "./store"
 import { projectTitle, useLocale, useTheme } from "./theme"
 import { TAB_CHAT, TAB_CONFIG, isGroupID } from "./types"
+
+// 空页面上打招呼的三张脸。
+const EMPTY_FACES = ["rabbit", "fox", "panda"]
 
 export default function BotsPage() {
   const th = useTheme()
@@ -223,15 +225,20 @@ export default function BotsPage() {
             justifyContent: "center",
           }}
         >
-          <PlumeEmptyState
-            key="bots-empty"
-            icon="orbit"
-            iconSize={32}
-            title={() => c().emptyTitle}
-            actionLabel={() => c().newAgent}
-            actionTone="primary"
-            onAction={() => store.openNewBot()}
-          />
+          <Column style={{ align: "center", gap: 18, padding: 24 }}>
+            <AvatarPile avatars={() => EMPTY_FACES} size={56} ringWidth={3} ringColor={() => th().bg} />
+            <Text style={() => ({ fontSize: 15, fontWeight: 500, color: th().ink, textAlign: "center" })}>
+              {() => c().emptyTitle}
+            </Text>
+            <PlumeButton
+              key="bots-empty-new"
+              text={() => c().newAgent}
+              icon="plus"
+              tone="primary"
+              size="xl"
+              onClick={() => store.openNewBot()}
+            />
+          </Column>
         </Box>
       </Show>
 
@@ -271,11 +278,9 @@ export default function BotsPage() {
                   <Text style={() => ({ fontSize: 16, fontWeight: 600, color: th().ink })}>
                     {() => activeBot()?.name || ""}
                   </Text>
-                  <Show when={() => Boolean(activeBot()?.description)}>
-                    <Text style={() => ({ fontSize: 13, color: th().inkMuted, maxWidth: 420, textAlign: "center" })}>
-                      {() => activeBot()?.description || ""}
-                    </Text>
-                  </Show>
+                  <Text style={() => ({ fontSize: 13, color: th().inkMuted, maxWidth: 420, textAlign: "center" })}>
+                    {() => activeBot()?.description || c().chatEmpty}
+                  </Text>
                 </Column>
               </PlumeChatSlot>
               <PlumeChatSlot name="aboveComposer">

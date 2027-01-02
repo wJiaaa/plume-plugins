@@ -20,7 +20,7 @@ const (
 	// SessionOwnerID 为拍档私聊与群组成员会话的默认归属标识。
 	SessionOwnerID = PluginID
 	// DefaultVersion 为当前发行版本号，必须与 manifest.json 中 version 保持一致。
-	DefaultVersion = "0.1.1"
+	DefaultVersion = "0.2.1"
 
 	// PageEntryPath 为拍档独立页 TSX 入口路径。
 	PageEntryPath = "ui/BotsPage.tsx"

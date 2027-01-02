@@ -34,7 +34,7 @@ export function BotAvatar(props: {
         width={props.size - rw * 2}
         height={props.size - rw * 2}
         fit="cover"
-        fallbackIcon="bot"
+        fallbackIcon="user"
         fallbackIconSize={Math.max(12, Math.round(props.size * 0.55))}
       />
     </Box>
@@ -45,6 +45,7 @@ export function AvatarPile(props: {
   avatars: () => string[]
   size: number
   ringColor?: () => string
+  ringWidth?: number
   maxShown?: number
 }) {
   const th = useTheme()
@@ -62,7 +63,7 @@ export function AvatarPile(props: {
             <BotAvatar
               avatar={() => item.av}
               size={props.size}
-              ringWidth={1.5}
+              ringWidth={props.ringWidth || 1.5}
               ringColor={() => (props.ringColor ? props.ringColor() : th().bg)}
             />
           </Box>

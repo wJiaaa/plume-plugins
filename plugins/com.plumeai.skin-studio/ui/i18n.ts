@@ -51,6 +51,14 @@ export interface StudioBackdropState {
   inChat: boolean
 }
 
+export interface StudioSceneData {
+  id: string
+  name: string
+  builtin: boolean
+  active: boolean
+  thumb?: { light: string; dark: string; blocks: string }[]
+}
+
 export interface StudioSnapshot {
   locale: string
   themeSource: string
@@ -63,36 +71,37 @@ export interface StudioSnapshot {
   backdrop: StudioBackdropState | null
   skins: StudioSkinCardData[]
   staticSkins: StudioStaticSkinData[]
+  scenes: StudioSceneData[]
 }
 
 export interface StudioCopy {
   title: string
   close: string
-  skinsSection: string
-  systemThemeLabel: string
-  systemThemeLabels: string
+  tabs: string
+  more: string
+  skinDefault: string
   aiDesign: string
   importJson: string
   saveCurrent: string
-  resetSkin: string
   copyJson: string
   deleteSkin: string
-  externalBadge: string
-  backdropSection: string
   backdropUpload: string
   backdropDropHint: string
   backdropPreview: string
+  backdropReplace: string
   backdropClear: string
   backdropFit: string
   backdropFitLabels: string
   backdropOpacity: string
   backdropEffect: string
   backdropEffects: { id: string; label: string }[]
-  backdropPlacement: string
   backdropOnNewChat: string
   backdropInChat: string
   backdropGrain: string
   backdropSkinOverrides: string
+  sceneOff: string
+  copyScene: string
+  deleteScene: string
   saveTitle: string
   saveDesc: string
   saveNameLabel: string
@@ -112,25 +121,23 @@ export interface StudioCopy {
 const zhCopy: StudioCopy = {
   title: "换肤工坊",
   close: "关闭",
-  skinsSection: "配色皮肤",
-  systemThemeLabel: "系统外观",
-  systemThemeLabels: "跟随系统,浅色,深色",
-  aiDesign: "AI 设计",
-  importJson: "导入 JSON",
-  saveCurrent: "保存当前外观",
-  resetSkin: "恢复默认",
-  copyJson: "复制配色 JSON",
-  deleteSkin: "删除自定义皮肤",
-  externalBadge: "外部",
-  backdropSection: "首页背景与质感",
-  backdropUpload: "选择背景图",
-  backdropDropHint: "拖放 PNG / JPG / WebP 图片到此处设置全局背景",
-  backdropPreview: "预览背景原图",
-  backdropClear: "清除背景",
-  backdropFit: "铺放方式",
+  tabs: "布景,配色,背景图",
+  more: "更多",
+  skinDefault: "默认",
+  aiDesign: "让 AI 设计一套",
+  importJson: "导入",
+  saveCurrent: "保存当前配色",
+  copyJson: "复制配色",
+  deleteSkin: "删除",
+  backdropUpload: "选择图片",
+  backdropDropHint: "把图片拖到这里，支持 PNG、JPG、WebP",
+  backdropPreview: "查看原图",
+  backdropReplace: "换一张",
+  backdropClear: "移除",
+  backdropFit: "铺放",
   backdropFitLabels: "铺满,平铺",
-  backdropOpacity: "背景浓度",
-  backdropEffect: "背景滤镜",
+  backdropOpacity: "浓度",
+  backdropEffect: "滤镜",
   backdropEffects: [
     { id: "none", label: "原图" },
     { id: "dither", label: "抖动像素" },
@@ -140,22 +147,24 @@ const zhCopy: StudioCopy = {
     { id: "grid", label: "网格" },
     { id: "haze", label: "雾化" },
   ],
-  backdropPlacement: "显示位置",
-  backdropOnNewChat: "新对话页显示",
-  backdropInChat: "对话中显示",
-  backdropGrain: "无偏色磨砂颗粒",
-  backdropSkinOverrides: "当前激活的皮肤自带专属背景，将优先于全局背景图生效。",
-  saveTitle: "保存当前外观",
-  saveDesc: "将当前激活的配色方案另存为自定义作品，便于随时切换或复制分享。",
-  saveNameLabel: "皮肤名称",
-  saveNamePlaceholder: "输入皮肤名称（最多 80 字）",
+  backdropOnNewChat: "在首页显示",
+  backdropInChat: "在对话里显示",
+  backdropGrain: "磨砂颗粒",
+  backdropSkinOverrides: "现在这套配色自带背景，换成别的配色后才会显示这张图。",
+  sceneOff: "无",
+  copyScene: "复制布景",
+  deleteScene: "删除",
+  saveTitle: "保存当前配色",
+  saveDesc: "存成自己的一套，之后可以随时换回来。",
+  saveNameLabel: "名字",
+  saveNamePlaceholder: "给它起个名字",
   saveConfirm: "保存",
-  importTitle: "导入配色 JSON",
-  importDesc: "粘贴符合换肤工坊格式的皮肤 JSON，校验颜色与文字对比度通过后将立即保存并应用。",
-  importPlaceholder: "粘贴包含 name、base、colors 的 JSON 文本…",
-  importConfirm: "导入并应用",
-  deleteTitle: "删除自定义皮肤",
-  deleteDesc: (name) => `确定删除自定义皮肤「${name}」吗？该操作不可撤销。`,
+  importTitle: "导入",
+  importDesc: "粘贴别人分享的配色或布景，检查通过后马上换上。",
+  importPlaceholder: "在这里粘贴…",
+  importConfirm: "导入",
+  deleteTitle: "删除配色",
+  deleteDesc: (name) => `「${name}」删除后找不回来。`,
   deleteConfirm: "删除",
   cancel: "取消",
   loading: "加载中…",
@@ -164,24 +173,22 @@ const zhCopy: StudioCopy = {
 const enCopy: StudioCopy = {
   title: "Skin Studio",
   close: "Close",
-  skinsSection: "Color Skins",
-  systemThemeLabel: "System theme",
-  systemThemeLabels: "System,Light,Dark",
-  aiDesign: "Design with AI",
-  importJson: "Import JSON",
-  saveCurrent: "Save current look",
-  resetSkin: "Reset",
-  copyJson: "Copy skin JSON",
-  deleteSkin: "Delete custom skin",
-  externalBadge: "External",
-  backdropSection: "Backdrop & Texture",
+  tabs: "Scenes,Colors,Background",
+  more: "More",
+  skinDefault: "Default",
+  aiDesign: "Design one with AI",
+  importJson: "Import",
+  saveCurrent: "Save current colors",
+  copyJson: "Copy colors",
+  deleteSkin: "Delete",
   backdropUpload: "Choose image",
-  backdropDropHint: "Drop a PNG / JPG / WebP image here to set the global backdrop",
-  backdropPreview: "Preview backdrop image",
-  backdropClear: "Clear",
+  backdropDropHint: "Drop an image here. PNG, JPG or WebP.",
+  backdropPreview: "View image",
+  backdropReplace: "Replace",
+  backdropClear: "Remove",
   backdropFit: "Fit",
   backdropFitLabels: "Cover,Tile",
-  backdropOpacity: "Opacity",
+  backdropOpacity: "Strength",
   backdropEffect: "Filter",
   backdropEffects: [
     { id: "none", label: "Original" },
@@ -192,22 +199,24 @@ const enCopy: StudioCopy = {
     { id: "grid", label: "Grid" },
     { id: "haze", label: "Haze" },
   ],
-  backdropPlacement: "Placement",
-  backdropOnNewChat: "Show on new chat",
-  backdropInChat: "Show in chat",
-  backdropGrain: "Neutral film grain",
-  backdropSkinOverrides: "The active skin provides its own backdrop, which overrides the global image.",
-  saveTitle: "Save Current Look",
-  saveDesc: "Save the currently active palette as a custom skin in your library.",
-  saveNameLabel: "Skin name",
-  saveNamePlaceholder: "Enter a name (max 80 chars)",
+  backdropOnNewChat: "Show on home",
+  backdropInChat: "Show in chats",
+  backdropGrain: "Film grain",
+  backdropSkinOverrides: "These colors come with their own background. Your image shows once you pick other colors.",
+  sceneOff: "None",
+  copyScene: "Copy scene",
+  deleteScene: "Delete",
+  saveTitle: "Save current colors",
+  saveDesc: "Keep this look so you can switch back anytime.",
+  saveNameLabel: "Name",
+  saveNamePlaceholder: "Give it a name",
   saveConfirm: "Save",
-  importTitle: "Import Skin JSON",
-  importDesc: "Paste a Skin Studio JSON object. Valid skins are saved and applied immediately.",
-  importPlaceholder: "Paste JSON containing name, base, and colors…",
-  importConfirm: "Import & Apply",
-  deleteTitle: "Delete Custom Skin",
-  deleteDesc: (name) => `Delete custom skin "${name}"? This action cannot be undone.`,
+  importTitle: "Import",
+  importDesc: "Paste colors or a scene someone shared. It’s applied once it passes the checks.",
+  importPlaceholder: "Paste here…",
+  importConfirm: "Import",
+  deleteTitle: "Delete colors",
+  deleteDesc: (name) => `“${name}” will be gone for good.`,
   deleteConfirm: "Delete",
   cancel: "Cancel",
   loading: "Loading…",

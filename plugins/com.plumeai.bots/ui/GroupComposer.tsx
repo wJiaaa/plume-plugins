@@ -5,6 +5,7 @@ import {
   PlumeComposerSlot,
   PlumeComposerToolButton,
   PlumeHost,
+  PlumeModelSelect,
   PlumeRequests,
 } from "mygo/go"
 import { copyOf, fmt } from "./i18n"
@@ -80,23 +81,36 @@ export function GroupComposer(props: {
     }
   })
 
+  // 输入框里 @ 到了谁；“所有人”返回全部成员。
+  const mentioned = createMemo<{ everyone: boolean; ids: string[] }>(() => {
+    const g = group()
+    const text = props.conv().draft()
+    if (!g || !text.includes("@")) return { everyone: false, ids: [] }
+    const bots = props.store.groupBots(g)
+    if (text.includes("@" + c().everyoneMention) || text.toLowerCase().includes("@everyone")) {
+      return { everyone: true, ids: bots.map((b) => b.id) }
+    }
+    return {
+      everyone: false,
+      ids: bots.filter((b) => b.name && text.includes("@" + b.name)).map((b) => b.id),
+    }
+  })
+
+  // 只有一个拍档会回复时，可以就地换它的模型。
+  const soloBot = () => {
+    const m = mentioned()
+    return !m.everyone && m.ids.length === 1 ? props.store.botById(m.ids[0]) : undefined
+  }
+
   const replyHint = createMemo(() => {
     const g = group()
     if (!g) return ""
-    const text = props.conv().draft()
-    if (!text.trim()) return ""
-    const everyoneTag = "@" + c().everyoneMention
-    if (text.includes(everyoneTag) || text.toLowerCase().includes("@everyone")) {
-      return c().hintEveryone
-    }
-    const picked: string[] = []
-    for (const b of props.store.groupBots(g)) {
-      if (b.name && text.includes("@" + b.name)) {
-        picked.push(b.name)
-      }
-    }
-    if (picked.length > 0) {
-      return fmt(c().hintWillReply, { names: picked.join(c().nameSeparator) })
+    if (!props.conv().draft().trim()) return ""
+    const m = mentioned()
+    if (m.everyone) return c().hintEveryone
+    if (m.ids.length > 0) {
+      const names = m.ids.map((id) => props.store.botName(id)).join(c().nameSeparator)
+      return fmt(c().hintWillReply, { names })
     }
     const ownerName = props.store.botName(g.owner)
     return ownerName ? fmt(c().hintOwner, { name: ownerName }) : ""
@@ -147,6 +161,10 @@ export function GroupComposer(props: {
           headerSlot={true}
           headerShown={() => props.conv().atts().length > 0}
           leadingSlot={true}
+          trailingSlot={true}
+          insertText={() => props.conv().insert().text}
+          insertSeq={() => props.conv().insert().seq}
+          focusSeq={() => props.conv().insert().seq}
           mentions={() => mentionsJson()}
           mentionsLabel={() => c().groupFieldMembers}
           canSend={() =>
@@ -180,17 +198,34 @@ export function GroupComposer(props: {
               onClick={pickFiles}
             />
           </PlumeComposerSlot>
+          <PlumeComposerSlot name="trailing">
+            <Row style={{ align: "center", gap: 6, minWidth: 0 }}>
+              <Show when={() => replyHint() !== ""}>
+                <Text style={() => ({ fontSize: 12, color: th().inkFaint, singleLine: true, maxWidth: 260 })}>
+                  {replyHint}
+                </Text>
+              </Show>
+              <Show when={() => Boolean(soloBot())}>
+                <PlumeModelSelect
+                  key={`bots-gmodel-${props.groupId()}`}
+                  compact={true}
+                  preferTop={true}
+                  align="end"
+                  noEngines={true}
+                  value={() => soloBot()?.model || ""}
+                  onSelect={(next: string) => {
+                    const b = soloBot()
+                    if (b && next && next !== b.model) void props.store.patchBot({ id: b.id, model: next })
+                  }}
+                />
+              </Show>
+            </Row>
+          </PlumeComposerSlot>
         </PlumeComposer>
 
         <Show when={() => props.conv().sendErr() !== ""}>
           <Text style={() => ({ fontSize: 12, color: th().danger, paddingLeft: 6 })}>
             {() => fmt(c().sendFailed, { error: props.conv().sendErr() })}
-          </Text>
-        </Show>
-
-        <Show when={() => props.conv().sendErr() === "" && replyHint() !== ""}>
-          <Text style={() => ({ fontSize: 11.5, color: th().inkFaint, paddingLeft: 6 })}>
-            {replyHint}
           </Text>
         </Show>
       </Column>

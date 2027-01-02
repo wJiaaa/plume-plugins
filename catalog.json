@@ -163,7 +163,15 @@
         "换肤工坊",
         "皮肤",
         "主题",
-        "背景图"
+        "背景图",
+        "布景",
+        "首页背景",
+        "节日",
+        "春节",
+        "圣诞",
+        "像素画",
+        "scene",
+        "festival"
       ],
       "homepage": "https://github.com/wJiaaa/plume-plugins/tree/main/plugins/com.plumeai.skin-studio",
       "license": "MIT"

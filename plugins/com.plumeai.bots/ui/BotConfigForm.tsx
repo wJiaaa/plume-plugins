@@ -216,6 +216,8 @@ export function BotConfigForm(props: { store: BotsStore; botId: () => string }) 
 
   const instrCount = () => charCount(instr())
   const instrOver = () => instrCount() > MAX_INSTRUCTION_RUNES
+  // 字数平时用不上，快到上限才显示。
+  const instrNearLimit = () => instrCount() > MAX_INSTRUCTION_RUNES * 0.9
 
   return (
     <Column
@@ -331,6 +333,7 @@ export function BotConfigForm(props: { store: BotsStore; botId: () => string }) 
                 }
                 selected={() => permIdx()}
                 compact={true}
+                fillWidth={false}
                 onChange={(idx: number) => {
                   if (!permAllowed(permValue(idx), globalPerm())) {
                     setPermIdx(lastPerm)
@@ -362,23 +365,23 @@ export function BotConfigForm(props: { store: BotsStore; botId: () => string }) 
           </PlumeSectionBlock>
 
           <Column style={{ width: "100%", gap: 8 }}>
-            <PlumeSectionHeader title={() => c().fieldInstructions}>
+            <PlumeSectionHeader title={() => c().purposeTitle}>
               <Text
                 style={() => ({
                   fontSize: 12,
                   color: instrOver() ? th().danger : th().inkFaint,
                 })}
               >
-                {() => fmt(c().charCount, { count: instrCount() })}
+                {() => (instrNearLimit() ? `${instrCount()} / ${MAX_INSTRUCTION_RUNES}` : "")}
               </Text>
             </PlumeSectionHeader>
             <PlumeTextField
               key={`bots-cfg-instr-${props.botId()}`}
               value={() => instr()}
-              label={() => c().fieldInstructions}
+              label={() => c().purposeTitle}
               placeholder={() => c().instructionsPlaceholder}
               multiline={true}
-              minHeight={200}
+              minHeight={104}
               maxLines={18}
               maxLength={MAX_INSTRUCTION_RUNES}
               cardBg={true}

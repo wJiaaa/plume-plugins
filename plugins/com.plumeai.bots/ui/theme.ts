@@ -61,6 +61,9 @@ export interface ThemeTokens {
   bubble: string
   line: string
   lineSoft: string
+  // 弹窗底色比页面亮，深色下页面描边会看不见，弹窗里改用这两个。
+  lineDialog: string
+  ringEmpty: string
   ink: string
   inkSub: string
   inkMuted: string
@@ -95,6 +98,8 @@ export const defaultTheme: ThemeTokens = {
   bubble: "#f1f3f6",
   line: "#e5e7eb",
   lineSoft: "#eef0f3",
+  lineDialog: "#e5e7eb",
+  ringEmpty: "#9ca3af",
   ink: "#111827",
   inkSub: "#374151",
   inkMuted: "#6b7280",
@@ -122,8 +127,8 @@ export function useTheme(): () => ThemeTokens {
     const cur = sig()
     if (!cur || !cur.bg) return defaultTheme
     return {
-      bg: cur.bg,
-      bgSoft: cur.shell || cur.cardHover || defaultTheme.bgSoft,
+      bg: cur.shell || cur.bg,
+      bgSoft: cur.cardHover || defaultTheme.bgSoft,
       bgRail: cur.sidebar || cur.shell || defaultTheme.bgRail,
       card: cur.card || defaultTheme.card,
       cardHover: cur.cardHover || defaultTheme.cardHover,
@@ -134,6 +139,10 @@ export function useTheme(): () => ThemeTokens {
       bubble: cur.bubbleUserBg || cur.cardHover || cur.elevated || defaultTheme.bubble,
       line: cur.line || defaultTheme.line,
       lineSoft: cur.lineSoft || cur.line || defaultTheme.lineSoft,
+      lineDialog: cur.dark
+        ? withAlpha(cur.ink || "#ffffff", 0.16)
+        : cur.line || defaultTheme.lineDialog,
+      ringEmpty: withAlpha(cur.inkFaint || defaultTheme.ringEmpty, 0.7),
       ink: cur.ink || defaultTheme.ink,
       inkSub: cur.ink || defaultTheme.inkSub,
       inkMuted: cur.inkMuted || defaultTheme.inkMuted,
@@ -267,6 +276,23 @@ export function botStatus(b: BotRecord, m: SessionMeta): "idle" | "running" | "w
     return "waiting"
   }
   return st
+}
+
+// 群的状态看成员：有人等批准最要紧，其次是有人在回复。回复没成的提示在群里就地显示，左栏不重复。
+export function groupStatus(
+  g: GroupRecord,
+  metaOf: (sessionId: string) => SessionMeta,
+): "idle" | "running" | "waiting" {
+  let running = false
+  for (const m of g.members || []) {
+    for (const sid of [m.sessionId || "", ...(m.sessions || []).map((s) => s.sessionId)]) {
+      if (!sid) continue
+      const st = statusOf(metaOf(sid))
+      if (st === "waiting") return "waiting"
+      if (st === "running") running = true
+    }
+  }
+  return running ? "running" : "idle"
 }
 
 export function toListRowStatus(

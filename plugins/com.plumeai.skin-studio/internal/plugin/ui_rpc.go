@@ -8,6 +8,7 @@ import (
 	"math"
 	"strings"
 
+	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.skin-studio/internal/scene"
 	"github.com/wJiaaa/plume-plugins/plugins/com.plumeai.skin-studio/internal/skin"
 	"github.com/wJiaaa/plume/pkg/pluginapi"
 	"github.com/wJiaaa/plume/pkg/pluginsdk"
@@ -76,6 +77,7 @@ type StudioSnapshot struct {
 	Backdrop        *StudioBackdropState   `json:"backdrop"`
 	Skins           []StudioSkinCard       `json:"skins"`
 	StaticSkins     []StudioStaticSkinCard `json:"staticSkins"`
+	Scenes          []StudioSceneCard      `json:"scenes"`
 }
 
 type gestureArgsBase struct {
@@ -238,9 +240,13 @@ func BuildStudioSnapshot(locale string, st pluginapi.AppearanceStateResponse, li
 func (p *Plugin) handleUIRPC(ctx context.Context, req pluginapi.UIRPCRequest, h *pluginsdk.Host) (pluginapi.UIRPCResponse, error) {
 	p.bindHost(h)
 	p.lib.EnsureLoaded(ctx, h)
+	p.scenes.ensureLoaded(ctx, h)
 	msg := MessagesFor(h.Locale())
 
-	switch strings.TrimSpace(req.Method) {
+	switch method := strings.TrimSpace(req.Method); method {
+	case "studio.setScene", "studio.deleteScene", "studio.copyScene":
+		return p.handleSceneRPC(ctx, method, req, h)
+
 	case "studio.state":
 		st, err := h.Appearance().State(ctx)
 		if err != nil {
@@ -380,6 +386,17 @@ func (p *Plugin) handleUIRPC(ctx context.Context, req pluginapi.UIRPCRequest, h 
 		var args importJSONArgs
 		if err := decodeRPCArgs(req.Args, &args); err != nil {
 			return pluginapi.UIRPCResponse{}, err
+		}
+		if scene.LooksLikeScene(args.RawJSON) {
+			parsed, err := scene.Parse(args.RawJSON)
+			if err == nil {
+				_, err = p.scenes.add(ctx, h, parsed)
+			}
+			if err != nil {
+				return pluginapi.UIRPCResponse{}, fmt.Errorf("%s", msg.SceneErrorText(err))
+			}
+			p.notifyToast(ctx, h, msg.ToastImported, "success")
+			return p.currentSnapshotResponse(h)
 		}
 		parsed, err := skin.ParseSkinJSON(args.RawJSON)
 		if err != nil {
@@ -587,6 +604,7 @@ func (p *Plugin) publishModalEvent(ctx context.Context, h *pluginsdk.Host) error
 
 func (p *Plugin) marshalSnapshot(locale string, st pluginapi.AppearanceStateResponse) (json.RawMessage, error) {
 	snap := BuildStudioSnapshot(locale, st, p.lib.All())
+	snap.Scenes = p.scenes.cards(MessagesFor(locale))
 	return json.Marshal(snap)
 }
 

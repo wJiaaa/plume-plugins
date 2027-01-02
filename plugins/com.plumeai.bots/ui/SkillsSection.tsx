@@ -424,12 +424,6 @@ export function SkillsSection(props: { store: BotsStore; botId: () => string }) 
         </Column>
       </Show>
 
-      <Show when={() => loaded() && skills().length === 0}>
-        <Text style={() => ({ fontSize: 13.5, lineHeight: 1.5, color: th().inkFaint, padding: [0, 4] })}>
-          {() => c().skillsEmpty}
-        </Text>
-      </Show>
-
       <Show when={() => skills().length > 0}>
         <Column style={{ width: "fill", gap: 8 }}>
           <For each={() => skillRows()} keyFn={(pair) => pair.key}>
@@ -490,7 +484,7 @@ export function SkillsSection(props: { store: BotsStore; botId: () => string }) 
                 key="bots-skill-name"
                 value={() => editName()}
                 label={() => c().skillNameLabel}
-                placeholder="weekly-report"
+                placeholder={() => c().skillNamePlaceholder}
                 height={34}
                 autoFocus={true}
                 invalid={() => nameProblem()}
@@ -516,26 +510,22 @@ export function SkillsSection(props: { store: BotsStore; botId: () => string }) 
               value={() => editDesc()}
               label={() => c().skillDescLabel}
               placeholder={() => c().skillDescPlaceholder}
+              height={34}
               onChange={(v: string) => setEditDesc(v)}
               onSubmit={saveEditor}
             />
 
-            <Column style={{ width: "fill", gap: 8 }}>
-              <Text style={() => ({ fontSize: 13.5, fontWeight: 500, color: th().ink })}>
-                {() => c().skillContentLabel}
-              </Text>
-              <PlumeTextField
-                key="bots-skill-content"
-                value={() => editContent()}
-                label={() => c().skillContentLabel}
-                placeholder={() => c().skillContentPlaceholder}
-                multiline={true}
-                minHeight={160}
-                maxLines={14}
-                focusAccent={true}
-                onChange={(v: string) => setEditContent(v)}
-              />
-            </Column>
+            <PlumeTextField
+              key="bots-skill-content"
+              value={() => editContent()}
+              label={() => c().skillContentLabel}
+              placeholder={() => c().skillContentPlaceholder}
+              multiline={true}
+              minHeight={160}
+              maxLines={14}
+              focusAccent={true}
+              onChange={(v: string) => setEditContent(v)}
+            />
 
             <Show when={() => editErr() !== ""}>
               <Text style={() => ({ fontSize: 12, color: th().danger })}>{() => editErr()}</Text>

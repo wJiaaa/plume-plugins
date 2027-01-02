@@ -235,22 +235,8 @@ func validatePluginEntry(dir, expectedID string, strictI18n bool, report, warn f
 	for _, assetErr := range validatePluginUIAssets(dir, m) {
 		report(where, assetErr)
 	}
-	for _, slot := range m.UISlots {
-		if slot.Kind != pluginapi.UISlotToolLine {
-			continue
-		}
-		if len(bytes.TrimSpace(slot.ToolLine)) == 0 {
-			report(where, fmt.Sprintf("tool_line 槽位 %q 缺少 toolLine 规则定义", slot.ID))
-			continue
-		}
-		var rule uischema.ToolLineRule
-		if err := json.Unmarshal(slot.ToolLine, &rule); err != nil {
-			report(where, fmt.Sprintf("tool_line 槽位 %q 解析失败：%v", slot.ID, err))
-			continue
-		}
-		if err := rule.Validate(); err != nil {
-			report(where, fmt.Sprintf("tool_line 槽位 %q 校验失败：%v", slot.ID, err))
-		}
+	for _, ruleErr := range validateToolLineRules(m) {
+		report(where, ruleErr)
 	}
 
 	if violations, err := checkPluginI18n(dir); err != nil {
@@ -263,6 +249,30 @@ func validatePluginEntry(dir, expectedID string, strictI18n bool, report, warn f
 		emit(where, fmt.Sprintf("发现 %d 处未走词表的硬编码中文（例如 %s:%d: %q；传 --strict-i18n 可设为硬门禁）",
 			len(violations), violations[0].File, violations[0].Line, violations[0].Snippet))
 	}
+}
+
+// validateToolLineRules 用宿主同一套规则核验工具行声明。ParseManifest 不检查规则内容，宿主加载时又会丢掉不合规的规则，
+// 所以要在上架前拦下来。
+func validateToolLineRules(m pluginapi.Manifest) []string {
+	var errs []string
+	for _, slot := range m.UISlots {
+		if slot.Kind != pluginapi.UISlotToolLine {
+			continue
+		}
+		if len(bytes.TrimSpace(slot.ToolLine)) == 0 {
+			errs = append(errs, fmt.Sprintf("uiSlots[%s].toolLine 缺少规则定义", slot.ID))
+			continue
+		}
+		var rule uischema.ToolLineRule
+		err := json.Unmarshal(slot.ToolLine, &rule)
+		if err == nil {
+			err = rule.Validate()
+		}
+		if err != nil {
+			errs = append(errs, fmt.Sprintf("uiSlots[%s].toolLine 不合规：%v", slot.ID, err))
+		}
+	}
+	return errs
 }
 
 func validateSkillEntry(dir, id string, report func(where, msg string)) {
