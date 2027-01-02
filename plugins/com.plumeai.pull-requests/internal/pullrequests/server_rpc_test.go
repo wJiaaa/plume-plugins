@@ -2,13 +2,17 @@
 package pullrequests
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -199,5 +203,143 @@ func TestPRSelectBroadcastDetailPatchActionAndReadTool(t *testing.T) {
 	})
 	if err != nil || toolOut.Result.IsError || !strings.Contains(toolOut.Result.Content, "Add PlumeDiff") {
 		t.Fatalf("read_pull_request failed: res=%+v err=%v", toolOut.Result, err)
+	}
+}
+
+func TestQueryRepoHeadReadsLocalGitDirAndWorktree(t *testing.T) {
+	// 1. 普通 .git 目录（从子目录向上查找）
+	repoRoot := t.TempDir()
+	dotGit := filepath.Join(repoRoot, ".git")
+	if err := os.MkdirAll(filepath.Join(repoRoot, "sub", "dir"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(dotGit, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dotGit, "HEAD"), []byte("ref: refs/heads/feat/chat-pane\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitCfg := "[core]\n\trepositoryformatversion = 0\n[remote \"origin\"]\n\turl = git@github.com:acme/plume.git\n"
+	if err := os.WriteFile(filepath.Join(dotGit, "config"), []byte(gitCfg), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	svc := NewService(nil)
+	info, ok := svc.QueryRepoHead(context.Background(), nil, filepath.Join(repoRoot, "sub", "dir"))
+	if !ok || info.Branch != "feat/chat-pane" || info.OriginURL != "git@github.com:acme/plume.git" {
+		t.Fatalf("unexpected normal repo head: ok=%v info=%+v", ok, info)
+	}
+
+	// 2. Git worktree（.git 文件指向 worktree gitdir + commondir 指向公共 config）
+	wtRoot := t.TempDir()
+	wtGitDir := filepath.Join(dotGit, "worktrees", "wt-1")
+	if err := os.MkdirAll(wtGitDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wtGitDir, "HEAD"), []byte("ref: refs/heads/fix/worktree\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wtGitDir, "commondir"), []byte("../..\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wtRoot, ".git"), []byte("gitdir: "+wtGitDir+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	wtInfo, ok := svc.QueryRepoHead(context.Background(), nil, wtRoot)
+	if !ok || wtInfo.Branch != "fix/worktree" || wtInfo.OriginURL != "git@github.com:acme/plume.git" {
+		t.Fatalf("unexpected worktree repo head: ok=%v info=%+v", ok, wtInfo)
+	}
+
+	// 3. 非 Git 目录静默返回 false
+	if _, ok := svc.QueryRepoHead(context.Background(), nil, t.TempDir()); ok {
+		t.Fatal("expected non-git dir to return ok=false")
+	}
+}
+
+func TestPRAssistantSessionEnsureRecoverAndLaunch(t *testing.T) {
+	srv, manifest := NewServer(pluginapi.Identity{})
+	var hasRead, hasSub, hasGit bool
+	for _, c := range manifest.Capabilities {
+		switch c.Name {
+		case pluginapi.CapSessionsRead:
+			hasRead = true
+		case pluginapi.CapSessionsSubsession:
+			hasSub = true
+		case pluginapi.CapWorkspaceGit:
+			hasGit = true
+		}
+	}
+	if !hasRead || !hasSub || hasGit {
+		t.Fatalf("unexpected PR capabilities: read=%v sub=%v git=%v", hasRead, hasSub, hasGit)
+	}
+
+	var (
+		mu       sync.Mutex
+		sessions = map[string]struct {
+			owner    string
+			archived bool
+		}{}
+		launchCalls int
+	)
+	h := plugintest.New(t, srv,
+		plugintest.WithAllCapabilities(),
+		plugintest.WithCapabilityHandler(pluginapi.CapSessionsRead, func(_ context.Context, req pluginapi.CapabilityRequest) (pluginapi.CapabilityResult, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			switch req.Action {
+			case "list":
+				var list []map[string]any
+				for id, st := range sessions {
+					list = append(list, map[string]any{"id": id, "owner": st.owner, "archived": st.archived})
+				}
+				raw, _ := json.Marshal(map[string]any{"sessions": list})
+				return pluginapi.CapabilityResult{Data: raw}, nil
+			case "get":
+				var in struct {
+					SessionID string `json:"sessionId"`
+				}
+				_ = json.Unmarshal(req.Payload, &in)
+				st, ok := sessions[in.SessionID]
+				if !ok {
+					return pluginapi.CapabilityResult{}, pluginapi.NewError(pluginapi.CodeNotFound, "not found")
+				}
+				raw, _ := json.Marshal(map[string]any{"session": map[string]any{"id": in.SessionID, "owner": st.owner, "archived": st.archived}})
+				return pluginapi.CapabilityResult{Data: raw}, nil
+			default:
+				return pluginapi.CapabilityResult{}, pluginapi.NewError(pluginapi.CodeInvalidArgument, "unexpected action")
+			}
+		}),
+		plugintest.WithCapabilityHandler(pluginapi.CapSessionsSubsession, func(_ context.Context, req pluginapi.CapabilityRequest) (pluginapi.CapabilityResult, error) {
+			var in pluginapi.SubsessionLaunchRequest
+			_ = json.Unmarshal(req.Payload, &in)
+			if in.Owner != PluginID || in.StartTurn {
+				return pluginapi.CapabilityResult{}, pluginapi.NewError(pluginapi.CodeInvalidArgument, "unexpected launch params")
+			}
+			mu.Lock()
+			launchCalls++
+			sid := fmt.Sprintf("pr-sess-%d", launchCalls)
+			sessions[sid] = struct {
+				owner    string
+				archived bool
+			}{owner: PluginID, archived: false}
+			mu.Unlock()
+			raw, _ := json.Marshal(pluginapi.SubsessionLaunchResponse{OK: true, SessionID: sid})
+			return pluginapi.CapabilityResult{Data: raw}, nil
+		}),
+	)
+
+	resp1, err := h.CallUIRPC(pluginapi.UIRPCRequest{SurfaceID: RailPageID, Method: rpcPRAssistantEnsure, Args: json.RawMessage(`{}`)})
+	if err != nil {
+		t.Fatalf("pr.assistant.ensure #1: %v", err)
+	}
+	if !strings.Contains(string(resp1.Result), `"assistantSessionId":"pr-sess-1"`) {
+		t.Fatalf("unexpected ensure #1 result: %s", resp1.Result)
+	}
+
+	// 二次调用应复用已持久化且活跃的归属会话，不再重复创建。
+	resp2, err := h.CallUIRPC(pluginapi.UIRPCRequest{SurfaceID: RailPageID, Method: rpcPRAssistantEnsure, Args: json.RawMessage(`{}`)})
+	if err != nil || !strings.Contains(string(resp2.Result), `"assistantSessionId":"pr-sess-1"`) || launchCalls != 1 {
+		t.Fatalf("expected reuse of pr-sess-1 (launches=%d), got %s err=%v", launchCalls, resp2.Result, err)
 	}
 }

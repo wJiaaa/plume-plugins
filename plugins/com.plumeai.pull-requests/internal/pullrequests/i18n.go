@@ -29,6 +29,7 @@ type prTexts struct {
 	english            bool
 	envTitle           string
 	startPaneTitle     string
+	assistantTitle     string
 	noAccountsHint     string
 	noPRsHint          string
 	openPageBtn        string
@@ -61,6 +62,7 @@ func textsForLocale(locale string) prTexts {
 			english:            true,
 			envTitle:           "Pull Requests",
 			startPaneTitle:     "Pull Requests",
+			assistantTitle:     "PR Review Assistant",
 			noAccountsHint:     "No code hosting accounts connected yet. Add an account in Settings > Plugins > Pull Requests.",
 			noPRsHint:          "No pull requests match the current filter.",
 			openPageBtn:        "Open Pull Requests",
@@ -87,6 +89,7 @@ func textsForLocale(locale string) prTexts {
 		english:            false,
 		envTitle:           "拉取请求",
 		startPaneTitle:     "拉取请求",
+		assistantTitle:     "PR 审查助手",
 		noAccountsHint:     "尚未连接代码托管账号，请在「设置 › 插件 › 拉取请求」中添加账号。",
 		noPRsHint:          "当前筛选条件下没有匹配的拉取请求。",
 		openPageBtn:        "打开拉取请求",

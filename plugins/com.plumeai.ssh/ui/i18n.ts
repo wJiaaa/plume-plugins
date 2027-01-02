@@ -107,6 +107,7 @@ export interface SSHStateSnapshot {
   collapsedGroups: string[]
   assistantOpen?: boolean
   assistantWidth?: number
+  assistantSessionId?: string
   sftpHeight?: number
 }
 

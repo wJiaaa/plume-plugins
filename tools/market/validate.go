@@ -21,6 +21,7 @@ import (
 	"strings"
 
 	"github.com/wJiaaa/plume/pkg/pluginapi"
+	"github.com/wJiaaa/plume/pkg/uischema"
 )
 
 var pngSig = []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}
@@ -233,6 +234,23 @@ func validatePluginEntry(dir, expectedID string, strictI18n bool, report, warn f
 
 	for _, assetErr := range validatePluginUIAssets(dir, m) {
 		report(where, assetErr)
+	}
+	for _, slot := range m.UISlots {
+		if slot.Kind != pluginapi.UISlotToolLine {
+			continue
+		}
+		if len(bytes.TrimSpace(slot.ToolLine)) == 0 {
+			report(where, fmt.Sprintf("tool_line 槽位 %q 缺少 toolLine 规则定义", slot.ID))
+			continue
+		}
+		var rule uischema.ToolLineRule
+		if err := json.Unmarshal(slot.ToolLine, &rule); err != nil {
+			report(where, fmt.Sprintf("tool_line 槽位 %q 解析失败：%v", slot.ID, err))
+			continue
+		}
+		if err := rule.Validate(); err != nil {
+			report(where, fmt.Sprintf("tool_line 槽位 %q 校验失败：%v", slot.ID, err))
+		}
 	}
 
 	if violations, err := checkPluginI18n(dir); err != nil {

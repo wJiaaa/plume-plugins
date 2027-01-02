@@ -695,6 +695,44 @@ export function copyForLocale(_: string): Copy { return { title: "Hi" } }
 			t.Fatalf("expected undeclared ui file error, got %v", problems)
 		}
 	})
+
+	t.Run("removed PlumeChatPane scopeKey prop rejected", func(t *testing.T) {
+		panelSrc := `import { PlumeChatPane } from "mygo/go"` + "\nexport default function P() { return <PlumeChatPane scopeKey=\"ops\" /> }\n"
+		root := writeTSXPluginRepo(t, map[string]string{
+			"ui/Panel.tsx": panelSrc,
+		}, []pluginapi.AssetDigest{
+			{Path: "ui/Panel.tsx", SHA256: sha256HexBytes([]byte(panelSrc)), Size: int64(len(panelSrc))},
+		}, defaultSlots)
+		problems, _, _, err := validateRepository(root, false)
+		if err != nil {
+			t.Fatalf("validateRepository err: %v", err)
+		}
+		joined := strings.Join(problems, "\n")
+		if !strings.Contains(joined, "scopeKey") {
+			t.Fatalf("expected removed scopeKey error, got %v", problems)
+		}
+	})
+
+	t.Run("invalid tool_line targetExpr with logical OR rejected", func(t *testing.T) {
+		panelSrc := `import { Text } from "mygo/ui"` + "\nexport default function P() { return <Text>ok</Text> }\n"
+		badSlots := `[
+    {"kind": "panel", "id": "main", "presentation": "tsx", "entry": "ui/Panel.tsx", "title": "Panel"},
+    {"kind": "tool_line", "id": "demo-line", "title": "Demo", "tools": ["demo"], "toolLine": {"tool": "demo", "verb": "Run demo", "targetExpr": "args.a || args.b"}}
+  ]`
+		root := writeTSXPluginRepo(t, map[string]string{
+			"ui/Panel.tsx": panelSrc,
+		}, []pluginapi.AssetDigest{
+			{Path: "ui/Panel.tsx", SHA256: sha256HexBytes([]byte(panelSrc)), Size: int64(len(panelSrc))},
+		}, badSlots)
+		problems, _, _, err := validateRepository(root, false)
+		if err != nil {
+			t.Fatalf("validateRepository err: %v", err)
+		}
+		joined := strings.Join(problems, "\n")
+		if !strings.Contains(joined, "demo-line") || !strings.Contains(joined, "unsafe segment") {
+			t.Fatalf("expected invalid tool_line targetExpr error, got %v", problems)
+		}
+	})
 }
 
 func sha256HexBytes(b []byte) string {

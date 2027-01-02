@@ -49,7 +49,7 @@ function statusBadgeTone(st: RunStatus): string {
 }
 
 export default function HookRunsModal() {
-  PlumeHost.setModalStyle({ maxWidth: 680, maxHeight: 640, backdropStyle: "standard" })
+  PlumeHost.setModalStyle({ maxWidth: 680, maxHeight: 640, backdropStyle: "default" })
 
   const [hostLocale] = useSignal<string>("locale")
   const [hostSessionId] = useSignal<string>("sessionId")

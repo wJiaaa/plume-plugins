@@ -2,11 +2,12 @@
 package pullrequests
 
 const (
-	rpcPRList   = "pr.list"
-	rpcPRDetail = "pr.detail"
-	rpcPRPatch  = "pr.patch"
-	rpcPRAction = "pr.action"
-	rpcPRSelect = "pr.select"
+	rpcPRList            = "pr.list"
+	rpcPRDetail          = "pr.detail"
+	rpcPRPatch           = "pr.patch"
+	rpcPRAction          = "pr.action"
+	rpcPRSelect          = "pr.select"
+	rpcPRAssistantEnsure = "pr.assistant.ensure"
 
 	eventPRUpdated  = "pr.updated"
 	eventPRSelected = "pr.selected"
@@ -76,18 +77,19 @@ type PRListRequest struct {
 
 // PRListResponse 描述 pr.list 分页检索响应。
 type PRListResponse struct {
-	Items          []PRItem          `json:"items"`
-	Total          int               `json:"total"`
-	Offset         int               `json:"offset"`
-	Limit          int               `json:"limit"`
-	HasMore        bool              `json:"hasMore"`
-	NextCursor     string            `json:"nextCursor,omitempty"`
-	Unread         int               `json:"unread"`
-	Filters        []string          `json:"filters,omitempty"`
-	EmptyHint      string            `json:"emptyHint,omitempty"`
-	SelectedItemID string            `json:"selectedItemId,omitempty"`
-	AccountErrors  map[string]string `json:"accountErrors,omitempty"`
-	FetchedAtUnix  int64             `json:"fetchedAtUnix,omitempty"`
+	Items              []PRItem          `json:"items"`
+	Total              int               `json:"total"`
+	Offset             int               `json:"offset"`
+	Limit              int               `json:"limit"`
+	HasMore            bool              `json:"hasMore"`
+	NextCursor         string            `json:"nextCursor,omitempty"`
+	Unread             int               `json:"unread"`
+	Filters            []string          `json:"filters,omitempty"`
+	EmptyHint          string            `json:"emptyHint,omitempty"`
+	SelectedItemID     string            `json:"selectedItemId,omitempty"`
+	AssistantSessionID string            `json:"assistantSessionId,omitempty"`
+	AccountErrors      map[string]string `json:"accountErrors,omitempty"`
+	FetchedAtUnix      int64             `json:"fetchedAtUnix,omitempty"`
 }
 
 // PRFile 描述详情中单个变更文件的元数据与可选内联补丁。
@@ -178,14 +180,15 @@ type PRActionRequest struct {
 
 // PRActionResponse 描述 pr.action 动作执行响应。
 type PRActionResponse struct {
-	OK            bool   `json:"ok"`
-	Message       string `json:"message,omitempty"`
-	RefreshList   bool   `json:"refreshList,omitempty"`
-	RefreshDetail bool   `json:"refreshDetail,omitempty"`
-	Unread        *bool  `json:"unread,omitempty"`
-	PromptText    string `json:"promptText,omitempty"`
-	OpenURL       string `json:"openUrl,omitempty"`
-	DraftText     string `json:"draftText,omitempty"`
+	OK                 bool   `json:"ok"`
+	Message            string `json:"message,omitempty"`
+	RefreshList        bool   `json:"refreshList,omitempty"`
+	RefreshDetail      bool   `json:"refreshDetail,omitempty"`
+	Unread             *bool  `json:"unread,omitempty"`
+	PromptText         string `json:"promptText,omitempty"`
+	OpenURL            string `json:"openUrl,omitempty"`
+	DraftText          string `json:"draftText,omitempty"`
+	AssistantSessionID string `json:"assistantSessionId,omitempty"`
 }
 
 // PRSelectRequest 描述 pr.select 跨表面（侧栏 -> 主页）选中同步请求。

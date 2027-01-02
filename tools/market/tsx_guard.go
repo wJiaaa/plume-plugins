@@ -425,7 +425,9 @@ func inspectTSXJSXTag(relPath, src string, ltPos int) (int, error) {
 		return ltPos + 1, nil
 	}
 	first := src[ltPos+1]
-	if first < 'a' || first > 'z' {
+	isLower := first >= 'a' && first <= 'z'
+	isUpper := first >= 'A' && first <= 'Z'
+	if !isLower && !isUpper {
 		return ltPos + 1, nil
 	}
 	endName := ltPos + 1
@@ -433,14 +435,30 @@ func inspectTSXJSXTag(relPath, src string, ltPos int) (int, error) {
 		endName++
 	}
 	tag := src[ltPos+1 : endName]
-	if _, blocked := forbiddenIntrinsicJSXTags[tag]; !blocked {
-		return endName, nil
-	}
 	if endName >= n {
 		return endName, nil
 	}
 	delim := src[endName]
 	if delim != ' ' && delim != '\t' && delim != '\r' && delim != '\n' && delim != '>' && delim != '/' {
+		return endName, nil
+	}
+	if isUpper {
+		if tag != "PlumeSlot" && tag != "PlumeChatPane" {
+			return endName, nil
+		}
+		tagEnd, selfClosing, valid := parseTSXJSXOpeningTagEnd(src, endName)
+		if !valid || (!selfClosing && !hasTSXClosingJSXTag(src, tagEnd, tag)) {
+			return endName, nil
+		}
+		if tag == "PlumeSlot" {
+			return tagEnd, fmt.Errorf("%w: %s uses removed v2.15 TSX component <PlumeSlot>", errForbiddenTSXAPI, relPath)
+		}
+		if hasTSXJSXProp(src[endName:tagEnd], "scopeKey") {
+			return tagEnd, fmt.Errorf("%w: %s uses removed <PlumeChatPane scopeKey=...> prop (use sessionId instead)", errForbiddenTSXAPI, relPath)
+		}
+		return endName, nil
+	}
+	if _, blocked := forbiddenIntrinsicJSXTags[tag]; !blocked {
 		return endName, nil
 	}
 	tagEnd, selfClosing, valid := parseTSXJSXOpeningTagEnd(src, endName)
@@ -451,6 +469,53 @@ func inspectTSXJSXTag(relPath, src string, ltPos int) (int, error) {
 		return tagEnd, fmt.Errorf("%w: %s uses forbidden built-in JSX tag <%s>", errForbiddenTSXAPI, relPath, tag)
 	}
 	return endName, nil
+}
+
+func hasTSXJSXProp(tagAttrs, want string) bool {
+	n := len(tagAttrs)
+	i := 0
+	braceDepth := 0
+	for i < n {
+		c := tagAttrs[i]
+		if c == '\'' || c == '"' {
+			i = skipTSXPlainQuoted(tagAttrs, i)
+			continue
+		}
+		if c == '`' {
+			i = skipTSXTemplateLiteral(tagAttrs, i)
+			continue
+		}
+		if braceDepth > 0 {
+			switch c {
+			case '{':
+				braceDepth++
+			case '}':
+				braceDepth--
+			}
+			i++
+			continue
+		}
+		if c == '{' {
+			braceDepth++
+			i++
+			continue
+		}
+		if isTSXIdentStart(c) {
+			start := i
+			for i < n && (isTSXIdentPart(tagAttrs[i]) || tagAttrs[i] == '-' || tagAttrs[i] == ':') {
+				i++
+			}
+			if tagAttrs[start:i] == want {
+				next := skipTSXSpaces(tagAttrs, i)
+				if next >= n || tagAttrs[next] == '=' || tagAttrs[next] == '>' || tagAttrs[next] == '/' || isTSXIdentStart(tagAttrs[next]) {
+					return true
+				}
+			}
+			continue
+		}
+		i++
+	}
+	return false
 }
 
 func parseTSXJSXOpeningTagEnd(src string, start int) (endPos int, selfClosing bool, valid bool) {

@@ -35,7 +35,7 @@ function entryTimeoutSec(entry: ResolvedHook): number {
 }
 
 export default function PendingHooksModal() {
-  PlumeHost.setModalStyle({ maxWidth: 580, maxHeight: 620, backdropStyle: "standard" })
+  PlumeHost.setModalStyle({ maxWidth: 580, maxHeight: 620, backdropStyle: "default" })
 
   const [hostLocale] = useSignal<string>("locale")
   const [hostSessionId] = useSignal<string>("sessionId")

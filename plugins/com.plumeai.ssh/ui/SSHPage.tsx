@@ -128,6 +128,9 @@ export default function SSHPage() {
   )
   const initAssistantOpen = Boolean(cachedSnap?.assistantOpen)
   const [chatOpen, setChatOpen] = createSignal(initAssistantOpen)
+  const [assistantSessionId, setAssistantSessionId] = createSignal(
+    typeof cachedSnap?.assistantSessionId === "string" ? cachedSnap.assistantSessionId : "",
+  )
   let persistedAssistantOpen = initAssistantOpen
   let assistantOpenEpoch = 0
   let inFlightAssistantOpen = 0
@@ -237,6 +240,9 @@ export default function SSHPage() {
     if (typeof snap.assistantWidth === "number" && snap.assistantWidth > 0) {
       setCustomAssistantWidth(snap.assistantWidth)
     }
+    if (typeof snap.assistantSessionId === "string" && snap.assistantSessionId.trim() !== "") {
+      setAssistantSessionId(snap.assistantSessionId.trim())
+    }
     if (typeof snap.sftpHeight === "number" && snap.sftpHeight > 0) {
       setCustomSftpHeight(snap.sftpHeight)
     }
@@ -249,6 +255,7 @@ export default function SSHPage() {
       pendingConnections: nextPending,
       activeConnectionId: activeId(),
       assistantOpen: persistedAssistantOpen,
+      assistantSessionId: assistantSessionId(),
     })
   }
 
@@ -412,6 +419,11 @@ export default function SSHPage() {
     if (typeof p?.assistantWidth === "number" && p.assistantWidth > 0) {
       setCustomAssistantWidth(p.assistantWidth)
     }
+    if (typeof p?.assistantSessionId === "string" && p.assistantSessionId.trim() !== "") {
+      const sid = p.assistantSessionId.trim()
+      setAssistantSessionId(sid)
+      patchSSHViewCache({ assistantSessionId: sid })
+    }
     if (typeof p?.sftpHeight === "number" && p.sftpHeight > 0) {
       setCustomSftpHeight(p.sftpHeight)
     }
@@ -443,6 +455,22 @@ export default function SSHPage() {
     void loadState()
   }, 0)
 
+  const ensureAssistantSession = async (): Promise<string> => {
+    const existing = assistantSessionId().trim()
+    if (existing) return existing
+    try {
+      const res = (await PlumeHost.rpc("ssh.assistant.ensure", {})) as { assistantSessionId?: string }
+      const sid = typeof res?.assistantSessionId === "string" ? res.assistantSessionId.trim() : ""
+      if (sid) {
+        setAssistantSessionId(sid)
+        patchSSHViewCache({ assistantSessionId: sid })
+      }
+      return sid
+    } catch {
+      return ""
+    }
+  }
+
   const commitAssistantOpen = (open: boolean) => {
     assistantOpenEpoch++
     inFlightAssistantOpen++
@@ -450,6 +478,9 @@ export default function SSHPage() {
     persistedAssistantOpen = open
     setChatOpen(open)
     patchSSHViewCache({ assistantOpen: open })
+    if (open && !assistantSessionId().trim()) {
+      void ensureAssistantSession()
+    }
     void PlumeHost.rpc("ssh.ui_prefs", { op: "set_assistant_open", assistantOpen: open })
       .catch(() => {})
       .finally(() => {
@@ -559,9 +590,11 @@ export default function SSHPage() {
     try {
       const tail = PlumeHost.captureTerminalTail(sess.connectionId, 200)
       const prompt = `SSH ${sess.hostName} (${sess.user}@${sess.addr}, session_id=${sess.connectionId}):\n\n\`\`\`text\n${tail}\n\`\`\``
+      const sid = assistantSessionId().trim() || (await ensureAssistantSession())
       const trySend = () => {
+        if (!sid) return false
         try {
-          return Boolean(PlumeHost.sendToChatPane("ssh-ops", prompt))
+          return Boolean(PlumeHost.sendToChatPane(sid, prompt))
         } catch {
           return false
         }
@@ -817,6 +850,7 @@ export default function SSHPage() {
       {/* 右栏：响应式 340/290px（<1080px 自动收窄）且支持拖拽持久化调宽的运维助手 */}
       <AssistantSidebarPane
         open={chatOpen}
+        sessionId={assistantSessionId}
         width={effectiveAssistantWidth}
         defaultWidth={defaultAssistantWidth}
         copy={copy}

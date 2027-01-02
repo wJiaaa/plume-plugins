@@ -5,6 +5,7 @@ import "strings"
 
 type copyBundle struct {
 	english             bool
+	assistantTitle      string
 	approvalTitle       string
 	approvalNotifTitle  string
 	approvalNotifStatus string
@@ -23,6 +24,7 @@ func copyForLocale(locale string) copyBundle {
 	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(locale)), "en") {
 		return copyBundle{
 			english:             true,
+			assistantTitle:      "SSH Ops Assistant",
 			approvalTitle:       "Approve remote SSH command",
 			approvalNotifTitle:  "SSH command awaiting approval",
 			approvalNotifStatus: "Review or edit before execution",
@@ -38,6 +40,7 @@ func copyForLocale(locale string) copyBundle {
 		}
 	}
 	return copyBundle{
+		assistantTitle:      "SSH 运维助手",
 		approvalTitle:       "确认执行远端 SSH 命令",
 		approvalNotifTitle:  "SSH 命令等待人工审批",
 		approvalNotifStatus: "请在执行前核对或编辑命令",

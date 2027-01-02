@@ -536,3 +536,214 @@ func TestPendingConnectBroadcastDedupAndCancel(t *testing.T) {
 		t.Fatalf("expected pendingConnections empty after cancel, got: %+v", got)
 	}
 }
+
+func TestSSHAssistantSessionLifecycle(t *testing.T) {
+	t.Run("recovers existing owned session then reuses it", func(t *testing.T) {
+		svc, err := New(Options{DataDir: t.TempDir()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(svc.Close)
+
+		var (
+			mu          sync.Mutex
+			kv          = map[string]json.RawMessage{}
+			launchCalls int
+		)
+		h := plugintest.New(t, svc.Server(),
+			plugintest.WithCapabilities(
+				pluginapi.CapStoreRead,
+				pluginapi.CapStoreWrite,
+				pluginapi.CapUIPublish,
+				pluginapi.CapUIHostAction,
+				pluginapi.CapSessionsRead,
+				pluginapi.CapSessionsSubsession,
+			),
+			plugintest.WithCapabilityHandler(pluginapi.CapStoreRead, func(_ context.Context, req pluginapi.CapabilityRequest) (pluginapi.CapabilityResult, error) {
+				var in struct {
+					Key string `json:"key"`
+				}
+				_ = json.Unmarshal(req.Payload, &in)
+				mu.Lock()
+				val, ok := kv[in.Key]
+				mu.Unlock()
+				if !ok {
+					return pluginapi.CapabilityResult{Data: json.RawMessage(`{"found":false}`)}, nil
+				}
+				raw, _ := json.Marshal(map[string]any{"found": true, "value": json.RawMessage(val)})
+				return pluginapi.CapabilityResult{Data: raw}, nil
+			}),
+			plugintest.WithCapabilityHandler(pluginapi.CapStoreWrite, func(_ context.Context, req pluginapi.CapabilityRequest) (pluginapi.CapabilityResult, error) {
+				var in struct {
+					Key   string          `json:"key"`
+					Value json.RawMessage `json:"value"`
+				}
+				_ = json.Unmarshal(req.Payload, &in)
+				mu.Lock()
+				kv[in.Key] = append(json.RawMessage(nil), in.Value...)
+				mu.Unlock()
+				return pluginapi.CapabilityResult{Data: json.RawMessage(`{"ok":true}`)}, nil
+			}),
+			plugintest.WithCapabilityHandler(pluginapi.CapSessionsRead, func(_ context.Context, req pluginapi.CapabilityRequest) (pluginapi.CapabilityResult, error) {
+				switch req.Action {
+				case "list":
+					return pluginapi.CapabilityResult{Data: json.RawMessage(`{"sessions":[{"id":"other-1","owner":"com.other","archived":false},{"id":"ssh-legacy-1","owner":"com.plumeai.ssh","archived":false}]}`)}, nil
+				case "get":
+					var in struct {
+						SessionID string `json:"sessionId"`
+					}
+					_ = json.Unmarshal(req.Payload, &in)
+					if in.SessionID == "ssh-legacy-1" {
+						return pluginapi.CapabilityResult{Data: json.RawMessage(`{"session":{"id":"ssh-legacy-1","owner":"com.plumeai.ssh","archived":false}}`)}, nil
+					}
+					return pluginapi.CapabilityResult{}, pluginapi.NewError(pluginapi.CodeNotFound, "not found")
+				default:
+					return pluginapi.CapabilityResult{}, pluginapi.NewError(pluginapi.CodeInvalidArgument, "unexpected action")
+				}
+			}),
+			plugintest.WithCapabilityHandler(pluginapi.CapSessionsSubsession, func(_ context.Context, _ pluginapi.CapabilityRequest) (pluginapi.CapabilityResult, error) {
+				mu.Lock()
+				launchCalls++
+				mu.Unlock()
+				return pluginapi.CapabilityResult{Data: json.RawMessage(`{"ok":true,"sessionId":"ssh-new-1"}`)}, nil
+			}),
+		)
+
+		stResp, err := h.CallUIRPC(pluginapi.UIRPCRequest{SurfaceID: "ssh", Method: "ssh.state", Args: json.RawMessage(`{}`)})
+		if err != nil {
+			t.Fatalf("ssh.state: %v", err)
+		}
+		if !strings.Contains(string(stResp.Result), `"assistantSessionId":"ssh-legacy-1"`) {
+			t.Fatalf("expected recovered assistantSessionId ssh-legacy-1, got %s", stResp.Result)
+		}
+		if launchCalls != 0 {
+			t.Fatalf("expected zero subsession launches when legacy owned session exists, got %d", launchCalls)
+		}
+	})
+
+	t.Run("launches owned session once when missing or archived", func(t *testing.T) {
+		svc, err := New(Options{DataDir: t.TempDir()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(svc.Close)
+
+		var (
+			mu       sync.Mutex
+			kv       = map[string]json.RawMessage{}
+			sessions = map[string]struct {
+				owner    string
+				archived bool
+			}{"ssh-old": {owner: PluginID, archived: true}}
+			launchCalls int
+		)
+		kv[UIPrefsKVKey] = json.RawMessage(`{"assistantSessionId":"ssh-old"}`)
+
+		h := plugintest.New(t, svc.Server(),
+			plugintest.WithCapabilities(
+				pluginapi.CapStoreRead,
+				pluginapi.CapStoreWrite,
+				pluginapi.CapUIPublish,
+				pluginapi.CapUIHostAction,
+				pluginapi.CapSessionsRead,
+				pluginapi.CapSessionsSubsession,
+			),
+			plugintest.WithCapabilityHandler(pluginapi.CapStoreRead, func(_ context.Context, req pluginapi.CapabilityRequest) (pluginapi.CapabilityResult, error) {
+				var in struct {
+					Key string `json:"key"`
+				}
+				_ = json.Unmarshal(req.Payload, &in)
+				mu.Lock()
+				val, ok := kv[in.Key]
+				mu.Unlock()
+				if !ok {
+					return pluginapi.CapabilityResult{Data: json.RawMessage(`{"found":false}`)}, nil
+				}
+				raw, _ := json.Marshal(map[string]any{"found": true, "value": json.RawMessage(val)})
+				return pluginapi.CapabilityResult{Data: raw}, nil
+			}),
+			plugintest.WithCapabilityHandler(pluginapi.CapStoreWrite, func(_ context.Context, req pluginapi.CapabilityRequest) (pluginapi.CapabilityResult, error) {
+				var in struct {
+					Key   string          `json:"key"`
+					Value json.RawMessage `json:"value"`
+				}
+				_ = json.Unmarshal(req.Payload, &in)
+				mu.Lock()
+				kv[in.Key] = append(json.RawMessage(nil), in.Value...)
+				mu.Unlock()
+				return pluginapi.CapabilityResult{Data: json.RawMessage(`{"ok":true}`)}, nil
+			}),
+			plugintest.WithCapabilityHandler(pluginapi.CapSessionsRead, func(_ context.Context, req pluginapi.CapabilityRequest) (pluginapi.CapabilityResult, error) {
+				mu.Lock()
+				defer mu.Unlock()
+				switch req.Action {
+				case "list":
+					var items []map[string]any
+					for id, st := range sessions {
+						items = append(items, map[string]any{"id": id, "owner": st.owner, "archived": st.archived})
+					}
+					raw, _ := json.Marshal(map[string]any{"sessions": items})
+					return pluginapi.CapabilityResult{Data: raw}, nil
+				case "get":
+					var in struct {
+						SessionID string `json:"sessionId"`
+					}
+					_ = json.Unmarshal(req.Payload, &in)
+					st, ok := sessions[in.SessionID]
+					if !ok {
+						return pluginapi.CapabilityResult{}, pluginapi.NewError(pluginapi.CodeNotFound, "not found")
+					}
+					raw, _ := json.Marshal(map[string]any{"session": map[string]any{"id": in.SessionID, "owner": st.owner, "archived": st.archived}})
+					return pluginapi.CapabilityResult{Data: raw}, nil
+				default:
+					return pluginapi.CapabilityResult{}, pluginapi.NewError(pluginapi.CodeInvalidArgument, "unexpected action")
+				}
+			}),
+			plugintest.WithCapabilityHandler(pluginapi.CapSessionsSubsession, func(_ context.Context, req pluginapi.CapabilityRequest) (pluginapi.CapabilityResult, error) {
+				var in pluginapi.SubsessionLaunchRequest
+				_ = json.Unmarshal(req.Payload, &in)
+				if in.Owner != PluginID || in.StartTurn {
+					return pluginapi.CapabilityResult{}, pluginapi.NewError(pluginapi.CodeInvalidArgument, "unexpected launch params")
+				}
+				mu.Lock()
+				launchCalls++
+				sid := fmt.Sprintf("ssh-created-%d", launchCalls)
+				sessions[sid] = struct {
+					owner    string
+					archived bool
+				}{owner: PluginID, archived: false}
+				mu.Unlock()
+				raw, _ := json.Marshal(pluginapi.SubsessionLaunchResponse{OK: true, SessionID: sid})
+				return pluginapi.CapabilityResult{Data: raw}, nil
+			}),
+		)
+
+		var wg sync.WaitGroup
+		results := make([]string, 4)
+		for i := range results {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				resp, rerr := h.CallUIRPC(pluginapi.UIRPCRequest{SurfaceID: "ssh", Method: "ssh.assistant.ensure", Args: json.RawMessage(`{}`)})
+				if rerr != nil {
+					t.Errorf("ssh.assistant.ensure[%d]: %v", idx, rerr)
+					return
+				}
+				var out struct {
+					AssistantSessionID string `json:"assistantSessionId"`
+				}
+				_ = json.Unmarshal(resp.Result, &out)
+				results[idx] = out.AssistantSessionID
+			}(i)
+		}
+		wg.Wait()
+		if launchCalls != 1 {
+			t.Fatalf("expected single concurrent launch, got %d", launchCalls)
+		}
+		for i, got := range results {
+			if got != "ssh-created-1" {
+				t.Fatalf("result[%d] = %q, want ssh-created-1", i, got)
+			}
+		}
+	})
+}

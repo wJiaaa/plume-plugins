@@ -27,16 +27,21 @@ func TestServiceSymbolToolAndUIRPCFlow(t *testing.T) {
 		plugintest.WithAllCapabilities(),
 		plugintest.WithCWD(wsA),
 		plugintest.WithSessionID("sess-1"),
+		plugintest.WithCapabilityHandler(pluginapi.CapProjectsList, func(_ context.Context, req pluginapi.CapabilityRequest) (pluginapi.CapabilityResult, error) {
+			if req.Action != "list" && req.Action != "" {
+				return pluginapi.CapabilityResult{}, pluginapi.NewError(pluginapi.CodeInvalidArgument, "unsupported projects.list action")
+			}
+			raw, _ := json.Marshal(pluginapi.ProjectsListResponse{
+				Projects: []pluginapi.ProjectInfo{
+					{ID: "p-a", Name: "Alpha", Path: wsA},
+					{ID: "p-b", Name: "Beta", Path: wsB},
+				},
+				Total: 2,
+			})
+			return pluginapi.CapabilityResult{Data: raw}, nil
+		}),
 		plugintest.WithCapabilityHandler(pluginapi.CapSessionsRead, func(_ context.Context, req pluginapi.CapabilityRequest) (pluginapi.CapabilityResult, error) {
 			switch req.Action {
-			case "projects":
-				raw, _ := json.Marshal(map[string]any{
-					"projects": []map[string]any{
-						{"id": "p-a", "name": "Alpha", "path": wsA},
-						{"id": "p-b", "name": "Beta", "path": wsB},
-					},
-				})
-				return pluginapi.CapabilityResult{Data: raw}, nil
 			case "active":
 				raw, _ := json.Marshal(pluginapi.ActiveSessionContext{
 					SessionID: "sess-1",
@@ -45,7 +50,7 @@ func TestServiceSymbolToolAndUIRPCFlow(t *testing.T) {
 				})
 				return pluginapi.CapabilityResult{Data: raw}, nil
 			default:
-				return pluginapi.CapabilityResult{}, pluginapi.NewError(pluginapi.CodeUnsupported, "unsupported action")
+				return pluginapi.CapabilityResult{}, pluginapi.NewError(pluginapi.CodeInvalidArgument, "unsupported sessions.read action")
 			}
 		}),
 	)
@@ -204,21 +209,26 @@ func TestBootstrapListsAllProjectsWithoutActiveSessionWorkspace(t *testing.T) {
 
 	h := plugintest.New(t, svc.Server(),
 		plugintest.WithAllCapabilities(),
+		plugintest.WithCapabilityHandler(pluginapi.CapProjectsList, func(_ context.Context, req pluginapi.CapabilityRequest) (pluginapi.CapabilityResult, error) {
+			if req.Action != "list" && req.Action != "" {
+				return pluginapi.CapabilityResult{}, pluginapi.NewError(pluginapi.CodeInvalidArgument, "unsupported projects.list action")
+			}
+			raw, _ := json.Marshal(pluginapi.ProjectsListResponse{
+				Projects: []pluginapi.ProjectInfo{
+					{ID: "p-a", Name: "Alpha", Path: wsA},
+					{ID: "p-b", Name: "Beta", Path: wsB},
+				},
+				Total: 2,
+			})
+			return pluginapi.CapabilityResult{Data: raw}, nil
+		}),
 		plugintest.WithCapabilityHandler(pluginapi.CapSessionsRead, func(_ context.Context, req pluginapi.CapabilityRequest) (pluginapi.CapabilityResult, error) {
 			switch req.Action {
-			case "projects":
-				raw, _ := json.Marshal(map[string]any{
-					"projects": []map[string]any{
-						{"id": "p-a", "name": "Alpha", "path": wsA},
-						{"id": "p-b", "name": "Beta", "path": wsB},
-					},
-				})
-				return pluginapi.CapabilityResult{Data: raw}, nil
 			case "active":
 				raw, _ := json.Marshal(pluginapi.ActiveSessionContext{})
 				return pluginapi.CapabilityResult{Data: raw}, nil
 			default:
-				return pluginapi.CapabilityResult{}, pluginapi.NewError(pluginapi.CodeUnsupported, "unsupported action")
+				return pluginapi.CapabilityResult{}, pluginapi.NewError(pluginapi.CodeInvalidArgument, "unsupported sessions.read action")
 			}
 		}),
 	)

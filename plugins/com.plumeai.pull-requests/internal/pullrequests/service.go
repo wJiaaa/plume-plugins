@@ -5,6 +5,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -197,36 +200,13 @@ func (s *Service) verifyAndSaveAccount(
 
 // RefreshAll 与后台单飞刷新协调实现见 service_refresh.go。
 
-// QueryRepoHead 通过宿主只读 workspace.git 能力查询工作区 origin URL 与当前分支。
-func (s *Service) QueryRepoHead(ctx context.Context, host *pluginsdk.Host, cwd string) (RepoHeadInfo, bool) {
-	if host == nil {
-		return RepoHeadInfo{}, false
-	}
-	var info RepoHeadInfo
-	if res, err := host.Workspace().Git(ctx, pluginsdk.GitRequest{
-		Op:   "remote",
-		CWD:  strings.TrimSpace(cwd),
-		Args: []string{"get-url", "origin"},
-	}); err == nil {
-		info.OriginURL = extractRemoteURLFromGitOutput(res.Output)
-		if b := cleanGitBranch(res.Branch); b != "" {
-			info.Branch = b
-		}
-	}
-	if info.Branch == "" || info.OriginURL == "" {
-		if st, err := host.Workspace().Git(ctx, pluginsdk.GitRequest{
-			Op:  "status",
-			CWD: strings.TrimSpace(cwd),
-		}); err == nil {
-			if info.Branch == "" {
-				info.Branch = cleanGitBranch(st.Branch)
-			}
-			if info.OriginURL == "" {
-				info.OriginURL = extractRemoteURLFromGitOutput(st.Output)
-			}
-		}
-	}
-	if info.OriginURL == "" && info.Branch == "" {
+const maxGitMetadataBytes = 256 * 1024
+
+// QueryRepoHead 通过只读解析本地 .git 元数据（兼容普通仓库与 worktree）获取工作区 origin URL 与当前分支，
+// 避免在非工具调用的 UI 生命周期中触发需要活跃 callId 的 workspace.git 能力校验失败。
+func (s *Service) QueryRepoHead(_ context.Context, _ *pluginsdk.Host, cwd string) (RepoHeadInfo, bool) {
+	info, ok := readLocalGitRepoHead(cwd)
+	if !ok {
 		return RepoHeadInfo{}, false
 	}
 	s.mu.Lock()
@@ -235,23 +215,155 @@ func (s *Service) QueryRepoHead(ctx context.Context, host *pluginsdk.Host, cwd s
 	return info, true
 }
 
-func extractRemoteURLFromGitOutput(output string) string {
-	for _, rawLine := range strings.Split(strings.ReplaceAll(output, "\r\n", "\n"), "\n") {
+func readLocalGitRepoHead(cwd string) (RepoHeadInfo, bool) {
+	gitDir, commonDir, ok := locateGitDirs(cwd)
+	if !ok {
+		return RepoHeadInfo{}, false
+	}
+	var info RepoHeadInfo
+	if headRaw, err := readBoundedFile(filepath.Join(gitDir, "HEAD"), maxGitMetadataBytes); err == nil {
+		info.Branch = parseGitHeadBranch(string(headRaw))
+	}
+	if cfgRaw, err := readBoundedFile(filepath.Join(commonDir, "config"), maxGitMetadataBytes); err == nil {
+		info.OriginURL = parseGitConfigOriginURL(string(cfgRaw))
+	}
+	if info.OriginURL == "" && commonDir != gitDir {
+		if cfgRaw, err := readBoundedFile(filepath.Join(gitDir, "config"), maxGitMetadataBytes); err == nil {
+			info.OriginURL = parseGitConfigOriginURL(string(cfgRaw))
+		}
+	}
+	if info.OriginURL == "" && info.Branch == "" {
+		return RepoHeadInfo{}, false
+	}
+	return info, true
+}
+
+func locateGitDirs(cwd string) (gitDir, commonDir string, ok bool) {
+	cur := strings.TrimSpace(cwd)
+	if cur == "" {
+		return "", "", false
+	}
+	abs, err := filepath.Abs(cur)
+	if err != nil {
+		return "", "", false
+	}
+	dir := filepath.Clean(abs)
+	for {
+		dotGit := filepath.Join(dir, ".git")
+		st, statErr := os.Stat(dotGit)
+		if statErr == nil {
+			if st.IsDir() {
+				return dotGit, resolveGitCommonDir(dotGit), true
+			}
+			if st.Mode().IsRegular() {
+				raw, rerr := readBoundedFile(dotGit, 16*1024)
+				if rerr != nil {
+					return "", "", false
+				}
+				for _, line := range strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n") {
+					trimmed := strings.TrimSpace(line)
+					if len(trimmed) >= 7 && strings.EqualFold(trimmed[:7], "gitdir:") {
+						target := strings.TrimSpace(trimmed[7:])
+						if target == "" {
+							return "", "", false
+						}
+						if !filepath.IsAbs(target) {
+							target = filepath.Join(dir, target)
+						}
+						target = filepath.Clean(target)
+						return target, resolveGitCommonDir(target), true
+					}
+				}
+				return "", "", false
+			}
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return "", "", false
+		}
+		dir = parent
+	}
+}
+
+func resolveGitCommonDir(gitDir string) string {
+	raw, err := readBoundedFile(filepath.Join(gitDir, "commondir"), 16*1024)
+	if err != nil {
+		return gitDir
+	}
+	rel := strings.TrimSpace(string(raw))
+	if rel == "" {
+		return gitDir
+	}
+	if filepath.IsAbs(rel) {
+		return filepath.Clean(rel)
+	}
+	return filepath.Clean(filepath.Join(gitDir, rel))
+}
+
+func readBoundedFile(path string, maxBytes int64) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return io.ReadAll(io.LimitReader(f, maxBytes))
+}
+
+func parseGitHeadBranch(content string) string {
+	for _, rawLine := range strings.Split(strings.ReplaceAll(content, "\r\n", "\n"), "\n") {
 		line := strings.TrimSpace(rawLine)
 		if line == "" {
 			continue
 		}
-		if _, _, ok := ParseGitRemote(line); ok {
-			return line
+		if len(line) >= 4 && strings.EqualFold(line[:4], "ref:") {
+			ref := strings.TrimSpace(line[4:])
+			ref = strings.TrimPrefix(ref, "refs/heads/")
+			return cleanGitBranch(ref)
 		}
-		// 兼容 git remote -v 格式（如 "origin\thttps://github.com/org/repo.git (fetch)"）。
-		for _, field := range strings.Fields(line) {
-			if _, _, ok := ParseGitRemote(field); ok {
-				return field
-			}
-		}
+		return ""
 	}
 	return ""
+}
+
+func parseGitConfigOriginURL(content string) string {
+	section := ""
+	var originURL, fallbackURL string
+	for _, rawLine := range strings.Split(strings.ReplaceAll(content, "\r\n", "\n"), "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
+			continue
+		}
+		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
+			section = strings.TrimSpace(line[1 : len(line)-1])
+			continue
+		}
+		if !strings.HasPrefix(strings.ToLower(section), "remote ") {
+			continue
+		}
+		eq := strings.IndexByte(line, '=')
+		if eq <= 0 {
+			continue
+		}
+		key := strings.ToLower(strings.TrimSpace(line[:eq]))
+		if key != "url" {
+			continue
+		}
+		val := strings.Trim(strings.TrimSpace(line[eq+1:]), `"'`)
+		if _, _, valid := ParseGitRemote(val); !valid {
+			continue
+		}
+		if strings.EqualFold(strings.TrimSpace(strings.Trim(section[len("remote"):], ` "'`)), "origin") {
+			originURL = val
+			break
+		}
+		if fallbackURL == "" {
+			fallbackURL = val
+		}
+	}
+	if originURL != "" {
+		return originURL
+	}
+	return fallbackURL
 }
 
 func cleanGitBranch(raw string) string {

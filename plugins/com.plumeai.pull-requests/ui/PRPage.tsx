@@ -63,7 +63,7 @@ import {
   type PRViewCache,
 } from "./types"
 
-const ASSISTANT_SCOPE_KEY = "pr-review"
+const ASSISTANT_PANE_ID = "pr-review"
 
 type ReviewAction = "approve" | "request_changes" | "comment"
 
@@ -214,6 +214,9 @@ export default function PRPage() {
 
   // 右侧审查助手默认隐藏，点击顶栏 Bot 图标或底部「询问 Agent」时才滑出；保留上次拖拽宽度
   const [chatOpen, setChatOpen] = createSignal<boolean>(false)
+  const [assistantSessionId, setAssistantSessionId] = createSignal<string>(
+    typeof cached?.assistantSessionId === "string" ? cached.assistantSessionId : "",
+  )
   const initChatW =
     typeof cached?.chatWidth === "number" && cached.chatWidth >= 260 && cached.chatWidth <= 760
       ? cached.chatWidth
@@ -357,6 +360,11 @@ export default function PRPage() {
       setItems(nextItems)
       setListLoaded(true)
       setEmptyHint(listResp?.emptyHint || "")
+      if (typeof listResp?.assistantSessionId === "string" && listResp.assistantSessionId.trim() !== "") {
+        const sid = listResp.assistantSessionId.trim()
+        setAssistantSessionId(sid)
+        patchPRCache({ assistantSessionId: sid })
+      }
       let pick = selectedId()
       if (pick && !nextItems.some((x) => x.id === pick)) pick = ""
       if (!pick) pick = listResp?.selectedItemId || nextItems[0]?.id || ""
@@ -459,11 +467,24 @@ export default function PRPage() {
         actionId: isAsk ? "ask_agent" : "review_with_agent",
       })) as PRActionResponse
       const prompt = (resp?.promptText || resp?.draftText || "").trim()
-      if (!prompt || disposed || !chatOpen()) return
+      let sid = (resp?.assistantSessionId || assistantSessionId() || "").trim()
+      if (!sid) {
+        try {
+          const ensured = (await PlumeHost.rpc("pr.assistant.ensure", {})) as { assistantSessionId?: string }
+          sid = (ensured?.assistantSessionId || "").trim()
+        } catch {
+          // 忽略确保会话失败，后续按空 sid 安全返回
+        }
+      }
+      if (sid && sid !== assistantSessionId()) {
+        setAssistantSessionId(sid)
+        patchPRCache({ assistantSessionId: sid })
+      }
+      if (!prompt || !sid || disposed || !chatOpen()) return
       const tryDeliver = async (allowRetry: boolean) => {
         if (disposed || !chatOpen()) return
         try {
-          const ok = await PlumeHost.draftToChatPane(ASSISTANT_SCOPE_KEY, prompt)
+          const ok = await PlumeHost.draftToChatPane(sid, prompt)
           if (ok) {
             PlumeHost.notify(copy().draftedToAssistant, "info")
             return
@@ -1682,7 +1703,8 @@ export default function PRPage() {
           <Box style={{ width: "fill", grow: 1, minHeight: 0 }}>
             <PlumeChatPane
               key="pr-assistant-pane"
-              scopeKey={ASSISTANT_SCOPE_KEY}
+              paneId={ASSISTANT_PANE_ID}
+              sessionId={assistantSessionId}
               title=""
               placeholder={() => copy().assistantPlaceholder}
               readOnly={false}

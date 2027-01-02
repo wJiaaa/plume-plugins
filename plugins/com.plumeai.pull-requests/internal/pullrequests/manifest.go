@@ -10,7 +10,7 @@ import (
 
 const (
 	// PluginVersion 为外部市场插件发行版本号。
-	PluginVersion = "0.1.5"
+	PluginVersion = "0.1.6"
 
 	pageSlotOrder      = 30
 	settingsSlotOrder  = 30
@@ -159,8 +159,12 @@ func buildManifest(id pluginapi.Identity) pluginapi.Manifest {
 				Reason: "Persist hosting account metadata, ciphertext handles, and PR read state",
 			},
 			{
-				Name:   pluginapi.CapWorkspaceGit,
-				Reason: "Inspect workspace git origin and branch to pin matching repository pull requests",
+				Name:   pluginapi.CapSessionsRead,
+				Reason: "Verify and recover existing plugin-owned PR review assistant sessions",
+			},
+			{
+				Name:   pluginapi.CapSessionsSubsession,
+				Reason: "Create a dedicated plugin-owned PR review assistant session for PlumeChatPane",
 			},
 			{
 				Name:   pluginapi.CapUIPublish,

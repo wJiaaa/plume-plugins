@@ -1,7 +1,7 @@
 {
   "manifestVersion": 2,
   "id": "com.plumeai.hooks",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "displayName": "钩子",
   "description": "在会话与工具调用的 9 个生命周期节点执行自定义命令；项目级钩子按内容指纹逐条审核后才会生效。",
   "category": "workflow",
@@ -28,8 +28,12 @@
   },
   "capabilities": [
     {
+      "name": "projects.list",
+      "reason": "读取已登记项目工作区列表，供钩子设置页选择项目范围并定位项目级配置文件"
+    },
+    {
       "name": "sessions.read",
-      "reason": "读取已登记项目工作区列表、活跃会话及工作目录，用于定位项目级钩子与按工作树独立审核"
+      "reason": "读取活跃会话及工作目录，用于定位当前会话的项目级钩子与按工作树独立审核"
     },
     {
       "name": "ui.publish",
@@ -159,8 +163,8 @@
     },
     {
       "path": "ui/HookRunsModal.tsx",
-      "sha256": "e62fd7b704fd8781329a61bf65bdaa2a71b1ade8907f1641ae816e0a301fa71f",
-      "size": 18267
+      "sha256": "a2bc28ca5a243a6dea6d177bab47c555c87d59aa5d3446c5f255a12110937a26",
+      "size": 18266
     },
     {
       "path": "ui/HooksSettings.tsx",
@@ -169,8 +173,8 @@
     },
     {
       "path": "ui/PendingHooksModal.tsx",
-      "sha256": "fb95c599ba5dfd5b3a4c43a2eb8a7ad1b02e9b652017468246b40823dc5fff65",
-      "size": 14851
+      "sha256": "c0ca81f0eeb9d8bc0a92f40763704f367715605680359c517232a7f03b55a475",
+      "size": 14850
     },
     {
       "path": "ui/i18n.ts",

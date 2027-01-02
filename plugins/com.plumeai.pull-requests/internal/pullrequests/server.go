@@ -23,15 +23,17 @@ type pluginServer struct {
 	// 锁序：actionMu（串行化账号管理 RPC 变更）-> opMu（保护 locale/revs/selectedItemID 与递增 ui.publish）。
 	// mountMu 为叶子锁（仅保护 mountedSurfaces/unmountCount），绝不在持 mountMu 时获取 opMu/actionMu 或调用 cancel。
 	// 严禁在持有 opMu 期间调用远程网络请求（Verify / RefreshAll）。
-	actionMu sync.Mutex
-	opMu     sync.Mutex
-	mountMu  sync.Mutex
+	actionMu    sync.Mutex
+	opMu        sync.Mutex
+	mountMu     sync.Mutex
+	assistantMu sync.Mutex
 
 	host               *pluginsdk.Host
 	lifeCtx            context.Context
 	locale             string
 	lastCWD            string
 	selectedItemID     string
+	assistantSessionID string
 	envMounted         bool
 	startPanePublished bool
 	lastBadgeCount     int
@@ -154,6 +156,135 @@ func (s *pluginServer) broadcastEvent(ctx context.Context, host *pluginsdk.Host,
 	s.opMu.Lock()
 	s.publishSurfaceEventLocked(ctx, targetHost, targets, eventName, raw)
 	s.opMu.Unlock()
+}
+
+const assistantSessionKVKey = "assistant_session"
+
+func sanitizeAssistantSessionID(raw string) string {
+	sid := strings.TrimSpace(raw)
+	if sid == "" || len(sid) > 128 || strings.Contains(sid, "..") {
+		return ""
+	}
+	for i := 0; i < len(sid); i++ {
+		c := sid[i]
+		if c < 0x20 || c == 0x7f || c == '/' || c == '\\' || c == ' ' || c == '\t' {
+			return ""
+		}
+	}
+	return sid
+}
+
+func (s *pluginServer) ensureAssistantSession(ctx context.Context, host *pluginsdk.Host) (string, error) {
+	targetHost := s.effectiveHost(host)
+	if targetHost == nil {
+		return "", pluginapi.NewError(pluginapi.CodeProcessExited, "host transport unavailable")
+	}
+	s.assistantMu.Lock()
+	defer s.assistantMu.Unlock()
+
+	cur := sanitizeAssistantSessionID(s.assistantSessionID)
+	if cur == "" {
+		if raw, found, err := targetHost.Store().Get(ctx, assistantSessionKVKey); err == nil && found && len(bytes.TrimSpace(raw)) > 0 {
+			var saved string
+			if json.Unmarshal(raw, &saved) == nil {
+				cur = sanitizeAssistantSessionID(saved)
+			}
+		}
+	}
+	if cur != "" && s.isLiveOwnedAssistantSession(ctx, targetHost, cur) {
+		s.assistantSessionID = cur
+		return cur, nil
+	}
+
+	resolved := s.findExistingOwnedAssistantSession(ctx, targetHost)
+	if resolved == "" {
+		launched, err := targetHost.Subsessions().Launch(ctx, pluginapi.SubsessionLaunchRequest{
+			Owner:     PluginID,
+			Title:     textsForLocale(s.currentLocale(targetHost)).assistantTitle,
+			StartTurn: false,
+		})
+		if err != nil {
+			return "", err
+		}
+		resolved = sanitizeAssistantSessionID(launched.SessionID)
+		if resolved == "" {
+			return "", pluginapi.NewError(pluginapi.CodeInvalidResult, "host returned empty assistant session id")
+		}
+	}
+	s.assistantSessionID = resolved
+	_ = targetHost.Store().Set(ctx, assistantSessionKVKey, resolved)
+	return resolved, nil
+}
+
+func (s *pluginServer) isLiveOwnedAssistantSession(ctx context.Context, host *pluginsdk.Host, sessionID string) bool {
+	sid := sanitizeAssistantSessionID(sessionID)
+	if sid == "" || host == nil {
+		return false
+	}
+	payload, err := json.Marshal(map[string]string{"sessionId": sid})
+	if err != nil {
+		return false
+	}
+	res, err := host.Capability(ctx, pluginapi.CapSessionsRead, "get", "", sid, payload)
+	if err != nil || len(bytes.TrimSpace(res.Data)) == 0 {
+		return false
+	}
+	var env struct {
+		Owner    string `json:"owner"`
+		Archived bool   `json:"archived"`
+		Session  *struct {
+			Owner    string `json:"owner"`
+			Archived bool   `json:"archived"`
+		} `json:"session"`
+	}
+	if json.Unmarshal(res.Data, &env) != nil {
+		return false
+	}
+	owner := strings.TrimSpace(env.Owner)
+	archived := env.Archived
+	if env.Session != nil {
+		if o := strings.TrimSpace(env.Session.Owner); o != "" {
+			owner = o
+		}
+		archived = env.Session.Archived
+	}
+	return !archived && strings.EqualFold(owner, PluginID)
+}
+
+func (s *pluginServer) findExistingOwnedAssistantSession(ctx context.Context, host *pluginsdk.Host) string {
+	if host == nil {
+		return ""
+	}
+	payload, err := json.Marshal(map[string]any{
+		"limit":           200,
+		"includeArchived": false,
+	})
+	if err != nil {
+		return ""
+	}
+	res, err := host.Capability(ctx, pluginapi.CapSessionsRead, "list", "", "", payload)
+	if err != nil || len(bytes.TrimSpace(res.Data)) == 0 {
+		return ""
+	}
+	var env struct {
+		Sessions []struct {
+			ID       string `json:"id"`
+			Owner    string `json:"owner"`
+			Archived bool   `json:"archived"`
+		} `json:"sessions"`
+	}
+	if json.Unmarshal(res.Data, &env) != nil {
+		return ""
+	}
+	for _, item := range env.Sessions {
+		if item.Archived || !strings.EqualFold(strings.TrimSpace(item.Owner), PluginID) {
+			continue
+		}
+		if sid := sanitizeAssistantSessionID(item.ID); sid != "" {
+			return sid
+		}
+	}
+	return ""
 }
 
 func (s *pluginServer) publishSurfaceEventLocked(

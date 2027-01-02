@@ -6,7 +6,7 @@ import { BotsStore, createBotsStore } from "./store"
 import { useFontSize, useLocale, useTheme } from "./theme"
 import { TAB_CHAT, TAB_CONFIG, isGroupID } from "./types"
 
-export function BotsHeaderBar(props: { store: BotsStore }) {
+export function BotsHeaderBar(props: { store: BotsStore; hosted?: boolean }) {
   const th = useTheme()
   const locale = useLocale()
   const fontSize = useFontSize()
@@ -23,14 +23,25 @@ export function BotsHeaderBar(props: { store: BotsStore }) {
   return (
     <Show when={() => Boolean(selBot() || selGroup())}>
       <Row
-        style={() => ({
-          width: "fill",
-          height: 40,
-          padding: [0, 16],
-          gap: 6,
-          align: "center",
-          noShrink: true,
-        })}
+        style={() =>
+          props.hosted
+            ? {
+                grow: 1,
+                minWidth: 0,
+                height: "fill",
+                gap: 6,
+                align: "center",
+                overflow: "clip",
+              }
+            : {
+                width: "fill",
+                height: 40,
+                padding: [0, 16],
+                gap: 6,
+                align: "center",
+                noShrink: true,
+              }
+        }
       >
         <Show when={() => Boolean(selBot())}>
           <Box
@@ -55,7 +66,7 @@ export function BotsHeaderBar(props: { store: BotsStore }) {
           >
             {() => selBot()?.name || ""}
           </Text>
-          <Spacer />
+          <Spacer style={{ minWidth: 4 }} />
           <PlumeIconButton
             key="bots-hdr-cfg-bot"
             icon="settings"
@@ -111,7 +122,7 @@ export function BotsHeaderBar(props: { store: BotsStore }) {
               })
             }
           </Text>
-          <Spacer />
+          <Spacer style={{ minWidth: 4 }} />
           <PlumeIconButton
             key="bots-hdr-cfg-grp"
             icon="settings"
@@ -131,5 +142,5 @@ export default function BotsHeaderEntry() {
   const store = createBotsStore()
   if (!store.loaded()) store.requestLoad()
   if (!store.groupsLoaded()) store.requestGroups()
-  return <BotsHeaderBar store={store} />
+  return <BotsHeaderBar store={store} hosted={true} />
 }

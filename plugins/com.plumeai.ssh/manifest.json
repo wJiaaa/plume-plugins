@@ -1,7 +1,7 @@
 {
   "manifestVersion": 2,
   "id": "com.plumeai.ssh",
-  "version": "0.1.6",
+  "version": "0.1.7",
   "displayName": "SSH 运维台",
   "description": "加密 SSH 主机库、原生流式终端、SFTP 文件传输、资源监控与强制人工审批运维助手。",
   "category": "workspace",
@@ -61,7 +61,11 @@
     },
     {
       "name": "sessions.read",
-      "reason": "核验运维工具与提示段仅在归属本插件的专属助手会话内生效"
+      "reason": "核验运维工具与提示段仅在归属本插件的专属助手会话内生效，并恢复既有专属助手会话"
+    },
+    {
+      "name": "sessions.subsession",
+      "reason": "创建归属本插件的专属 SSH 运维助手隐藏会话供 PlumeChatPane 挂载"
     }
   ],
   "assistantPolicy": {
@@ -244,8 +248,8 @@
     },
     {
       "path": "ui/PageBanners.tsx",
-      "sha256": "21a1f65b2d1d143e658b862f88759bee2a9152176d2ea637305e79c797531760",
-      "size": 19151
+      "sha256": "7c658434121a1a759823f111d2817590b390d3035523d9b3fe664a7ef235d512",
+      "size": 19213
     },
     {
       "path": "ui/SFTPDrawer.tsx",
@@ -259,8 +263,8 @@
     },
     {
       "path": "ui/SSHPage.tsx",
-      "sha256": "63f5c36f66e496beb7d728621224cb7767ce6ba95bd7ec924ced19e2e29c62e7",
-      "size": 29712
+      "sha256": "5252422b4f842f4f2b215026931125d2f6f91dc5de4ac7de85a203cb4ebd738a",
+      "size": 31084
     },
     {
       "path": "ui/SSHSettings.tsx",
@@ -284,8 +288,8 @@
     },
     {
       "path": "ui/i18n.ts",
-      "sha256": "43dfca992eb64ed755566555a9f4b0bdf80f3d434cfec309f825e90aaa9ee58b",
-      "size": 16938
+      "sha256": "92ee92f63080d6556401c62fe1351760909c03e177450a5d02511e1d7c37413f",
+      "size": 16968
     },
     {
       "path": "ui/theme.ts",

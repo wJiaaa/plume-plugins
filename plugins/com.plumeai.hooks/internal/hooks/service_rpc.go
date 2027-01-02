@@ -575,24 +575,13 @@ func fetchHostProjects(ctx context.Context, host *pluginsdk.Host) ([]ProjectChoi
 	if host == nil {
 		return []ProjectChoice{}, nil
 	}
-	res, err := host.Capability(ctx, pluginapi.CapSessionsRead, "projects", "", "", nil)
-	if err != nil || len(res.Data) == 0 {
+	resp, err := host.Projects().List(ctx)
+	if err != nil {
 		return []ProjectChoice{}, err
 	}
-	var env struct {
-		Projects []struct {
-			ID   string `json:"id"`
-			Name string `json:"name"`
-			Path string `json:"path"`
-			Root string `json:"root"`
-		} `json:"projects"`
-	}
-	if err := json.Unmarshal(res.Data, &env); err != nil {
-		return []ProjectChoice{}, err
-	}
-	out := make([]ProjectChoice, 0, len(env.Projects))
-	for _, p := range env.Projects {
-		root := firstNonEmpty(p.Path, p.Root)
+	out := make([]ProjectChoice, 0, len(resp.Projects))
+	for _, p := range resp.Projects {
+		root := strings.TrimSpace(p.Path)
 		if root == "" {
 			continue
 		}

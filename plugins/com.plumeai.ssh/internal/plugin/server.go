@@ -63,6 +63,8 @@ type Service struct {
 	prefsLoaded bool
 	prefsVer    uint64
 
+	assistantMu sync.Mutex
+
 	bridgeMu sync.Mutex
 	bridges  map[string]*ptyBridge
 

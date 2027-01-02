@@ -522,6 +522,7 @@ export function DisconnectedBar(props: {
 
 export function AssistantSidebarPane(props: {
   open: () => boolean
+  sessionId: () => string
   width: () => number
   defaultWidth: () => number
   copy: () => SSHCopy
@@ -599,7 +600,8 @@ export function AssistantSidebarPane(props: {
 
         <PlumeChatPane
           key="ssh-ops-chat"
-          scopeKey="ssh-ops"
+          paneId="ssh-ops"
+          sessionId={props.sessionId}
           title={() => props.copy().assistantTitle}
           hidePermission
           claimApprovals

@@ -1,7 +1,7 @@
 {
   "manifestVersion": 2,
   "id": "com.plumeai.bots",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "displayName": "拍档",
   "description": "创建带小动物头像的拍档，私聊或拉进群里协作；每个拍档有独立的指令、模型、权限、记忆与技能。",
   "category": "collaboration",
@@ -160,8 +160,8 @@
     },
     {
       "path": "ui/BotsHeader.tsx",
-      "sha256": "3c2251450f52b5013620e336bf0d414ca77828a817c634f45963545effc9650e",
-      "size": 4196
+      "sha256": "b10a2c40372a461abcdd468ad4312137dc6cbf9f7ead1d655eee8074107fdaa5",
+      "size": 4571
     },
     {
       "path": "ui/BotsPage.tsx",

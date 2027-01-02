@@ -17,7 +17,7 @@ const (
 	// PluginID 为官方市场 SSH 插件标识。
 	PluginID = "com.plumeai.ssh"
 	// PluginVersion 与 manifest.json 严格一致。
-	PluginVersion = "0.1.6"
+	PluginVersion = "0.1.7"
 	// RailPageID 为独立管理页槽位 ID。
 	RailPageID = "ssh"
 	// SidebarSlotID 为独立页侧栏槽位 ID。
@@ -108,11 +108,26 @@ const (
 )
 
 type uiPrefs struct {
-	PinnedHostIDs   []string `json:"pinnedHostIds"`
-	CollapsedGroups []string `json:"collapsedGroups"`
-	AssistantOpen   bool     `json:"assistantOpen"`
-	AssistantWidth  int      `json:"assistantWidth,omitempty"`
-	SFTPHeight      int      `json:"sftpHeight,omitempty"`
+	PinnedHostIDs      []string `json:"pinnedHostIds"`
+	CollapsedGroups    []string `json:"collapsedGroups"`
+	AssistantOpen      bool     `json:"assistantOpen"`
+	AssistantWidth     int      `json:"assistantWidth,omitempty"`
+	AssistantSessionID string   `json:"assistantSessionId,omitempty"`
+	SFTPHeight         int      `json:"sftpHeight,omitempty"`
+}
+
+func sanitizeAssistantSessionID(raw string) string {
+	sid := strings.TrimSpace(raw)
+	if sid == "" || len(sid) > 128 || strings.Contains(sid, "..") {
+		return ""
+	}
+	for i := 0; i < len(sid); i++ {
+		c := sid[i]
+		if c < 0x20 || c == 0x7f || c == '/' || c == '\\' || c == ' ' || c == '\t' {
+			return ""
+		}
+	}
+	return sid
 }
 
 func normalizeAssistantWidth(v int) int {
@@ -143,11 +158,12 @@ func normalizeSFTPHeight(v int) int {
 
 func cloneUIPrefs(in uiPrefs) uiPrefs {
 	return uiPrefs{
-		PinnedHostIDs:   slices.Clone(normalizePrefKeys(in.PinnedHostIDs, maxPinnedHosts)),
-		CollapsedGroups: slices.Clone(normalizePrefKeys(in.CollapsedGroups, maxCollapsedGroups)),
-		AssistantOpen:   in.AssistantOpen,
-		AssistantWidth:  normalizeAssistantWidth(in.AssistantWidth),
-		SFTPHeight:      normalizeSFTPHeight(in.SFTPHeight),
+		PinnedHostIDs:      slices.Clone(normalizePrefKeys(in.PinnedHostIDs, maxPinnedHosts)),
+		CollapsedGroups:    slices.Clone(normalizePrefKeys(in.CollapsedGroups, maxCollapsedGroups)),
+		AssistantOpen:      in.AssistantOpen,
+		AssistantWidth:     normalizeAssistantWidth(in.AssistantWidth),
+		AssistantSessionID: sanitizeAssistantSessionID(in.AssistantSessionID),
+		SFTPHeight:         normalizeSFTPHeight(in.SFTPHeight),
 	}
 }
 

@@ -9,12 +9,13 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
 
 	"github.com/wJiaaa/plume/pkg/pluginapi"
-	"github.com/wJiaaa/plume/pkg/pluginsdk"
 	"github.com/wJiaaa/plume/pkg/pluginsdk/plugintest"
 	"github.com/wJiaaa/plume/pkg/uischema"
 )
@@ -243,6 +244,18 @@ func TestWorkspaceOriginPinningAndReadStatePersistencePrune(t *testing.T) {
 	}
 	sealedVal := testCustomSealPrefix + base64.StdEncoding.EncodeToString([]byte(pat))
 
+	repoDir := t.TempDir()
+	dotGit := filepath.Join(repoDir, ".git")
+	if err := os.MkdirAll(dotGit, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dotGit, "HEAD"), []byte("ref: refs/heads/feat/pin\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dotGit, "config"), []byte("[remote \"origin\"]\n\turl = "+ts.URL+"/acme/current-repo.git\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
 	var sealCalls, unsealCalls atomic.Int32
 	srv, _ := NewServer(pluginapi.Identity{})
 	opts := []plugintest.Option{
@@ -251,18 +264,22 @@ func TestWorkspaceOriginPinningAndReadStatePersistencePrune(t *testing.T) {
 			accountsKVKey:          accountsKVDoc{Version: 1, Accounts: []Account{seededAcct}},
 			SealedTokenKey(acctID): sealedVal,
 		}),
-		plugintest.WithGitHandler(func(_ context.Context, req pluginsdk.GitRequest) (pluginsdk.GitResult, error) {
-			if req.Op == "remote" {
-				return pluginsdk.GitResult{Output: ts.URL + "/acme/current-repo.git\n", Branch: "feat/pin"}, nil
-			}
-			return pluginsdk.GitResult{Branch: "feat/pin"}, nil
-		}),
 	}
 	opts = append(opts, newTrackedSecretHandlers(&sealCalls, &unsealCalls)...)
 	h := plugintest.New(t, srv, opts...)
 
 	if unsealCalls.Load() != 0 {
 		t.Fatalf("启动期不应调用 secrets.unseal，实际=%d", unsealCalls.Load())
+	}
+
+	if err := h.MountUI(pluginapi.UIMountRequest{
+		SurfaceID: RailPageID,
+		SlotID:    RailPageID,
+		Kind:      pluginapi.UISlotPage,
+		MountSeq:  1,
+		Context:   mustMarshalJSON(t, map[string]string{"cwd": repoDir}),
+	}); err != nil {
+		t.Fatalf("MountUI page failed: %v", err)
 	}
 
 	listRaw, err := h.CallUIRPC(pluginapi.UIRPCRequest{

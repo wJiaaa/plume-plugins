@@ -155,6 +155,12 @@ func (s *pluginServer) handleUIRPC(ctx context.Context, req pluginapi.UIRPCReque
 		s.opMu.Unlock()
 		s.broadcastEvent(rpcCtx, targetHost, eventPRSelected, map[string]string{"itemId": itemID})
 		return encodeRPCResult(map[string]any{"ok": true, "itemId": itemID}, nil)
+	case rpcPRAssistantEnsure:
+		sid, err := s.ensureAssistantSession(rpcCtx, targetHost)
+		if err != nil {
+			return pluginapi.UIRPCResponse{}, err
+		}
+		return encodeRPCResult(map[string]any{"assistantSessionId": sid}, nil)
 	default:
 		return pluginapi.UIRPCResponse{}, pluginapi.NewError(pluginapi.CodeNotFound, "unknown ui rpc method")
 	}
@@ -208,6 +214,12 @@ func (s *pluginServer) handlePRList(ctx context.Context, req PRListRequest, host
 	cwd := s.lastCWD
 	selectedID := s.selectedItemID
 	s.opMu.Unlock()
+
+	if cwd == "" && host != nil {
+		if active, err := host.Sessions().Active(ctx); err == nil {
+			cwd = strings.TrimSpace(active.CWD)
+		}
+	}
 
 	repoHead := s.service.LastRepoHead()
 	if req.Refresh || repoHead.OriginURL == "" {
@@ -317,19 +329,22 @@ func (s *pluginServer) handlePRList(ctx context.Context, req PRListRequest, host
 		fetchedUnix = snap.FetchedAt.UTC().Unix()
 	}
 
+	assistantSID, _ := s.ensureAssistantSession(ctx, host)
+
 	return PRListResponse{
-		Items:          items,
-		Total:          total,
-		Offset:         offset,
-		Limit:          limit,
-		HasMore:        hasMore,
-		NextCursor:     nextCursor,
-		Unread:         totalUnread,
-		Filters:        []string{"all", string(GroupWaitingReview), string(GroupAuthored), string(GroupReviewed), "unread"},
-		EmptyHint:      emptyHint,
-		SelectedItemID: selectedID,
-		AccountErrors:  s.formatAccountErrors(snap.AccountErrors, host),
-		FetchedAtUnix:  fetchedUnix,
+		Items:              items,
+		Total:              total,
+		Offset:             offset,
+		Limit:              limit,
+		HasMore:            hasMore,
+		NextCursor:         nextCursor,
+		Unread:             totalUnread,
+		Filters:            []string{"all", string(GroupWaitingReview), string(GroupAuthored), string(GroupReviewed), "unread"},
+		EmptyHint:          emptyHint,
+		SelectedItemID:     selectedID,
+		AssistantSessionID: assistantSID,
+		AccountErrors:      s.formatAccountErrors(snap.AccountErrors, host),
+		FetchedAtUnix:      fetchedUnix,
 	}, nil
 }
 
@@ -478,10 +493,12 @@ func (s *pluginServer) handlePRAction(ctx context.Context, req PRActionRequest, 
 
 	case prActionReviewAgent, prActionAskAgent:
 		prompt := buildAgentHandoffPrompt(s.currentLocale(host), coord.Summary, req.ActionID == prActionAskAgent, req.Body)
+		assistantSID, _ := s.ensureAssistantSession(ctx, host)
 		return PRActionResponse{
-			OK:         true,
-			PromptText: prompt,
-			DraftText:  prompt,
+			OK:                 true,
+			PromptText:         prompt,
+			DraftText:          prompt,
+			AssistantSessionID: assistantSID,
 		}, nil
 
 	case prActionOpenBrowser:

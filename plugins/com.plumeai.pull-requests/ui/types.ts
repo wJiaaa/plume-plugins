@@ -51,6 +51,7 @@ export interface PRListResponse {
   filters?: string[]
   emptyHint?: string
   selectedItemId?: string
+  assistantSessionId?: string
   accountErrors?: Record<string, string>
   fetchedAtUnix?: number
 }
@@ -138,6 +139,7 @@ export interface PRActionResponse {
   openUrl?: string
   draftText?: string
   promptText?: string
+  assistantSessionId?: string
   refreshList?: boolean
   refreshDetail?: boolean
   unread?: boolean
@@ -153,6 +155,7 @@ export interface PRViewCache {
   emptyHint?: string
   fetchedAtUnix?: number
   chatWidth?: number
+  assistantSessionId?: string
 }
 
 export const PR_VIEW_CACHE_KEY = "pr-workspace-v2"

@@ -22,7 +22,9 @@ func (s *Service) handleUIRPC(ctx context.Context, req pluginapi.UIRPCRequest, h
 	target := s.resolveHost(host)
 	switch strings.TrimSpace(req.Method) {
 	case "ssh.state":
-		return s.rpcState(req.Args, target)
+		return s.rpcState(ctx, req.Args, target)
+	case "ssh.assistant.ensure":
+		return s.rpcAssistantEnsure(ctx, target)
 	case "ssh.connect":
 		return s.rpcConnect(ctx, req.Args, target)
 	case "ssh.connect.cancel":
@@ -139,11 +141,12 @@ func (s *Service) stateSnapshot(preferredConn, group, query string, host *plugin
 		"collapsedGroups":    prefs.CollapsedGroups,
 		"assistantOpen":      prefs.AssistantOpen,
 		"assistantWidth":     prefs.AssistantWidth,
+		"assistantSessionId": prefs.AssistantSessionID,
 		"sftpHeight":         prefs.SFTPHeight,
 	}
 }
 
-func (s *Service) rpcState(raw json.RawMessage, host *pluginsdk.Host) (pluginapi.UIRPCResponse, error) {
+func (s *Service) rpcState(ctx context.Context, raw json.RawMessage, host *pluginsdk.Host) (pluginapi.UIRPCResponse, error) {
 	var in struct {
 		Group        string `json:"group,omitempty"`
 		Query        string `json:"query,omitempty"`
@@ -152,7 +155,134 @@ func (s *Service) rpcState(raw json.RawMessage, host *pluginsdk.Host) (pluginapi
 	if err := decodeStrictArgs(raw, &in); err != nil {
 		return pluginapi.UIRPCResponse{}, err
 	}
+	_, _ = s.ensureAssistantSession(ctx, host)
 	return marshalRPC(s.stateSnapshot(in.ConnectionID, in.Group, in.Query, host))
+}
+
+func (s *Service) rpcAssistantEnsure(ctx context.Context, host *pluginsdk.Host) (pluginapi.UIRPCResponse, error) {
+	sid, err := s.ensureAssistantSession(ctx, host)
+	if err != nil {
+		return pluginapi.UIRPCResponse{}, err
+	}
+	return marshalRPC(map[string]any{"assistantSessionId": sid})
+}
+
+func (s *Service) ensureAssistantSession(ctx context.Context, host *pluginsdk.Host) (string, error) {
+	if host == nil {
+		return "", pluginapi.NewError(pluginapi.CodeProcessExited, "host transport unavailable")
+	}
+	s.assistantMu.Lock()
+	defer s.assistantMu.Unlock()
+
+	s.prefsMu.Lock()
+	cur, _ := s.ensurePrefsLoadedLocked(ctx, host)
+	s.prefsMu.Unlock()
+
+	if existing := sanitizeAssistantSessionID(cur.AssistantSessionID); existing != "" {
+		if s.isLiveOwnedAssistantSession(ctx, host, existing) {
+			return existing, nil
+		}
+	}
+
+	resolved := s.findExistingOwnedAssistantSession(ctx, host)
+	if resolved == "" {
+		launched, err := host.Subsessions().Launch(ctx, pluginapi.SubsessionLaunchRequest{
+			Owner:     PluginID,
+			Title:     copyForLocale(s.currentLocale(host)).assistantTitle,
+			StartTurn: false,
+		})
+		if err != nil {
+			return "", err
+		}
+		resolved = sanitizeAssistantSessionID(launched.SessionID)
+		if resolved == "" {
+			return "", pluginapi.NewError(pluginapi.CodeInvalidResult, "host returned empty assistant session id")
+		}
+	}
+
+	snap, ver, changed, err := s.mutatePrefs(ctx, host, func(p *uiPrefs) bool {
+		if p.AssistantSessionID == resolved {
+			return false
+		}
+		p.AssistantSessionID = resolved
+		return true
+	})
+	if err == nil && changed {
+		s.publishEvent(ctx, "ssh.ui_prefs_updated", uiPrefsPayload(ver, snap))
+	}
+	return resolved, nil
+}
+
+func (s *Service) isLiveOwnedAssistantSession(ctx context.Context, host *pluginsdk.Host, sessionID string) bool {
+	sid := sanitizeAssistantSessionID(sessionID)
+	if sid == "" || host == nil {
+		return false
+	}
+	payload, err := json.Marshal(map[string]string{"sessionId": sid})
+	if err != nil {
+		return false
+	}
+	res, err := host.Capability(ctx, pluginapi.CapSessionsRead, "get", "", sid, payload)
+	if err != nil || len(bytes.TrimSpace(res.Data)) == 0 {
+		return false
+	}
+	var env struct {
+		Owner    string `json:"owner"`
+		Archived bool   `json:"archived"`
+		Session  *struct {
+			Owner    string `json:"owner"`
+			Archived bool   `json:"archived"`
+		} `json:"session"`
+	}
+	if json.Unmarshal(res.Data, &env) != nil {
+		return false
+	}
+	owner := strings.TrimSpace(env.Owner)
+	archived := env.Archived
+	if env.Session != nil {
+		if o := strings.TrimSpace(env.Session.Owner); o != "" {
+			owner = o
+		}
+		archived = env.Session.Archived
+	}
+	return !archived && strings.EqualFold(owner, PluginID)
+}
+
+func (s *Service) findExistingOwnedAssistantSession(ctx context.Context, host *pluginsdk.Host) string {
+	if host == nil {
+		return ""
+	}
+	includeArchived := false
+	payload, err := json.Marshal(map[string]any{
+		"limit":           200,
+		"includeArchived": includeArchived,
+	})
+	if err != nil {
+		return ""
+	}
+	res, err := host.Capability(ctx, pluginapi.CapSessionsRead, "list", "", "", payload)
+	if err != nil || len(bytes.TrimSpace(res.Data)) == 0 {
+		return ""
+	}
+	var env struct {
+		Sessions []struct {
+			ID       string `json:"id"`
+			Owner    string `json:"owner"`
+			Archived bool   `json:"archived"`
+		} `json:"sessions"`
+	}
+	if json.Unmarshal(res.Data, &env) != nil {
+		return ""
+	}
+	for _, item := range env.Sessions {
+		if item.Archived || !strings.EqualFold(strings.TrimSpace(item.Owner), PluginID) {
+			continue
+		}
+		if sid := sanitizeAssistantSessionID(item.ID); sid != "" {
+			return sid
+		}
+	}
+	return ""
 }
 
 func (s *Service) rpcDisconnect(raw json.RawMessage, host *pluginsdk.Host) (pluginapi.UIRPCResponse, error) {
@@ -410,12 +540,13 @@ func (s *Service) prunePinnedHost(ctx context.Context, host *pluginsdk.Host, hos
 
 func uiPrefsPayload(ver uint64, snap uiPrefs) map[string]any {
 	return map[string]any{
-		"version":         ver,
-		"pinnedHostIds":   snap.PinnedHostIDs,
-		"collapsedGroups": snap.CollapsedGroups,
-		"assistantOpen":   snap.AssistantOpen,
-		"assistantWidth":  snap.AssistantWidth,
-		"sftpHeight":      snap.SFTPHeight,
+		"version":            ver,
+		"pinnedHostIds":      snap.PinnedHostIDs,
+		"collapsedGroups":    snap.CollapsedGroups,
+		"assistantOpen":      snap.AssistantOpen,
+		"assistantWidth":     snap.AssistantWidth,
+		"assistantSessionId": snap.AssistantSessionID,
+		"sftpHeight":         snap.SFTPHeight,
 	}
 }
 

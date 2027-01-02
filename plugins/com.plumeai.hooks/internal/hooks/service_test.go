@@ -706,3 +706,55 @@ func TestClearBannerAndReplyActionDocumentsPassUISchemaValidation(t *testing.T) 
 		return sawBannerDisabled && sawReplyDisabled
 	})
 }
+
+func TestHooksListUsesProjectsListCapability(t *testing.T) {
+	wsA := t.TempDir()
+	wsB := t.TempDir()
+	svc, err := NewService(ServiceOptions{DataDir: t.TempDir(), Executor: &fakeExecutor{}})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	var projectsListCalls atomic.Int32
+	h := plugintest.New(t, svc.Server(),
+		plugintest.WithCapabilities(pluginapi.CapProjectsList, pluginapi.CapSessionsRead, pluginapi.CapUIPublish, pluginapi.CapUIHostAction),
+		plugintest.WithCapabilityHandler(pluginapi.CapProjectsList, func(_ context.Context, req pluginapi.CapabilityRequest) (pluginapi.CapabilityResult, error) {
+			if req.Action != "list" && req.Action != "" {
+				return pluginapi.CapabilityResult{}, pluginapi.NewError(pluginapi.CodeInvalidArgument, "unexpected projects.list action")
+			}
+			projectsListCalls.Add(1)
+			raw, _ := json.Marshal(pluginapi.ProjectsListResponse{
+				Projects: []pluginapi.ProjectInfo{
+					{ID: "p-a", Name: "Alpha", Path: wsA},
+					{ID: "p-b", Name: "Beta", Path: wsB},
+				},
+				Total: 2,
+			})
+			return pluginapi.CapabilityResult{Data: raw}, nil
+		}),
+		plugintest.WithCapabilityHandler(pluginapi.CapSessionsRead, func(_ context.Context, req pluginapi.CapabilityRequest) (pluginapi.CapabilityResult, error) {
+			if req.Action == "projects" {
+				t.Errorf("retired sessions.read action %q must not be called", req.Action)
+				return pluginapi.CapabilityResult{}, pluginapi.NewError(pluginapi.CodeInvalidArgument, "unknown sessions.read action projects")
+			}
+			return pluginapi.CapabilityResult{Data: json.RawMessage(`{}`)}, nil
+		}),
+	)
+
+	resp, err := h.CallUIRPC(pluginapi.UIRPCRequest{
+		SurfaceID: "hooks-settings",
+		Method:    rpcHooksList,
+		Args:      json.RawMessage(`{"scope":"project"}`),
+	})
+	if err != nil {
+		t.Fatalf("hooks.list: %v", err)
+	}
+	var out struct {
+		Projects []ProjectChoice `json:"projects"`
+	}
+	if err := json.Unmarshal(resp.Result, &out); err != nil {
+		t.Fatalf("unmarshal hooks.list: %v", err)
+	}
+	if projectsListCalls.Load() == 0 || len(out.Projects) != 2 || out.Projects[0].RootPath != wsA {
+		t.Fatalf("expected projects from projects.list (calls=%d), got %+v", projectsListCalls.Load(), out.Projects)
+	}
+}
