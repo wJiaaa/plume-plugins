@@ -197,6 +197,35 @@
       "license": "MIT"
     },
     {
+      "id": "com.plumeai.voice",
+      "kind": "plugin",
+      "source": "./plugins/com.plumeai.voice",
+      "author": "Plume",
+      "category": "工具",
+      "keywords": [
+        "voice",
+        "tts",
+        "stt",
+        "speech",
+        "audio",
+        "read-aloud",
+        "flashcard",
+        "dictation",
+        "openai",
+        "siliconflow",
+        "groq",
+        "语音",
+        "朗读",
+        "单词卡",
+        "发音",
+        "语音转文字",
+        "云端语音",
+        "本地部署"
+      ],
+      "homepage": "https://github.com/wJiaaa/plume-plugins/tree/main/plugins/com.plumeai.voice",
+      "license": "MIT"
+    },
+    {
       "id": "com.plumeai.chatgpt",
       "kind": "plugin",
       "source": "./plugins/com.plumeai.chatgpt",

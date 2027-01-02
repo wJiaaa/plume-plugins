@@ -1,0 +1,13 @@
+# Plume Voice 服务端核心依赖（PyTorch 请由 install.sh / install.ps1 或 Dockerfile 按平台安装）
+fastapi>=0.115.0
+uvicorn[standard]>=0.32.0
+websockets>=13.0
+httpx>=0.27.0
+python-multipart>=0.0.12
+numpy>=1.26.0
+soundfile>=0.12.1
+transformers>=4.51.0
+accelerate>=1.0.0
+qwen-asr>=0.0.6
+voxcpm>=2.0.0
+huggingface-hub>=0.28.0
